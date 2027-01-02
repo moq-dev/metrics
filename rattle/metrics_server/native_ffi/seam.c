@@ -1,4 +1,4 @@
-// TLS, zstd and a Landlock version probe, which Rattle's library has no code for. ../src/foreign.rt has the other half, whose contracts are axioms.
+// TLS and a Landlock version probe, which Rattle's library has no code for. ../src/foreign.rt has the other half, whose contracts are axioms.
 //
 // Nothing here opens a file, a socket or a descriptor, or waits. Bytes go in and out through the slices of a call, and no
 // pointer to them is kept. A session is named by a number and not by a pointer, so a wrong or old one is only refused.
@@ -19,8 +19,6 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
-#include <zstd.h>
-#include <zstd_errors.h>
 
 // Rattle's landlock_create_ruleset wrapper only admits flags == 0. VERSION takes no
 // descriptor or user buffer. No Landlock support (including a disabled LSM) fails closed.
@@ -332,61 +330,4 @@ int64_t metrics_tls_peer(uint64_t number, uint8_t *out, size_t len) {
 	}
 	leave(session);
 	return given;
-}
-
-// How long the bytes may be once they are compressed, or 0 if they are too many.
-uint64_t metrics_zstd_bound(uint64_t len) {
-	size_t bound = ZSTD_compressBound(len);
-	return ZSTD_isError(bound) ? 0 : bound;
-}
-
-// The one-shot calls reset the session for every frame. Only the workspace
-// survives. A pthread key also reclaims it when a worker exits.
-static pthread_once_t zstd_once = PTHREAD_ONCE_INIT;
-static pthread_key_t encoder, decoder;
-static bool zstd_ready;
-
-static void free_encoder(void *ctx) { ZSTD_freeCCtx(ctx); }
-static void free_decoder(void *ctx) { ZSTD_freeDCtx(ctx); }
-
-static void zstd_start(void) {
-	if (pthread_key_create(&encoder, free_encoder) != 0) return;
-	if (pthread_key_create(&decoder, free_decoder) != 0) {
-		pthread_key_delete(encoder);
-		return;
-	}
-	zstd_ready = true;
-}
-
-// Compresses all of the bytes into one frame at the start of the buffer. Gives its length, or `FAILED`.
-int64_t metrics_zstd_compress(const uint8_t *from, size_t from_len, uint8_t *out, size_t len, int32_t level) {
-	if (pthread_once(&zstd_once, zstd_start) != 0 || !zstd_ready) return FAILED;
-	ZSTD_CCtx *ctx = pthread_getspecific(encoder);
-	if (ctx == NULL) {
-		ctx = ZSTD_createCCtx();
-		if (ctx == NULL) return FAILED;
-		if (pthread_setspecific(encoder, ctx) != 0) {
-			ZSTD_freeCCtx(ctx);
-			return FAILED;
-		}
-	}
-	size_t given = ZSTD_compressCCtx(ctx, out, len, from, from_len, level);
-	return ZSTD_isError(given) || given > len || given > INT64_MAX ? FAILED : (int64_t)given;
-}
-
-// Returns the decoded length, -3 if the destination is too small, or FAILED on other errors.
-int64_t metrics_zstd_decompress(const uint8_t *from, size_t from_len, uint8_t *out, size_t len) {
-	if (pthread_once(&zstd_once, zstd_start) != 0 || !zstd_ready) return FAILED;
-	ZSTD_DCtx *ctx = pthread_getspecific(decoder);
-	if (ctx == NULL) {
-		ctx = ZSTD_createDCtx();
-		if (ctx == NULL) return FAILED;
-		if (pthread_setspecific(decoder, ctx) != 0) {
-			ZSTD_freeDCtx(ctx);
-			return FAILED;
-		}
-	}
-	size_t given = ZSTD_decompressDCtx(ctx, out, len, from, from_len);
-	if (ZSTD_isError(given)) return ZSTD_getErrorCode(given) == ZSTD_error_dstSize_tooSmall ? -3 : FAILED;
-	return given > len || given > INT64_MAX ? FAILED : (int64_t)given;
 }

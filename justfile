@@ -44,9 +44,11 @@ test-crate crate test_base mode="":
         exit 0
     fi
     mode=${3:-}
+    js_flags=()
     if [[ $crate == metrics_sdk ]]; then
         # Quest fetches MIR in setup. Keep even the Rust/WASM parity files private to this run.
         export SNEK_NO_DOWNLOAD=1
+        js_flags+=(--offline)
         mode=${mode:---include-tests}
         mkdir -p "$out"
         out=$(mktemp -d "$out/run.XXXXXXXX")
@@ -79,13 +81,13 @@ test-crate crate test_base mode="":
     rm -f "$out/parity.bin"
     "$out/rs/test"
     if [[ ${3:-} == --native-only ]]; then exit 0; fi
-    snek js --size --out "$out/wasm32" ${mode:+"$mode"} "$crate"
+    snek js "${js_flags[@]}" --size --out "$out/wasm32" ${mode:+"$mode"} "$crate"
     node "tests/$base.mjs" "${out#.tmp/crates/}"
     if [[ "$crate" == metrics_sdk ]]; then
         # The shipped package has no test exports. Recreate its layout for the SDK's relative fixture imports.
         sdk="$out/js/metrics"
         mkdir -p "$sdk" "$out/tests/fixtures"
-        snek js --size --out "$sdk/generated" "$crate"
+        snek js --offline --size --out "$sdk/generated" "$crate"
         if ! diff -r js/metrics/generated "$sdk/generated"; then
             echo "js/metrics/generated is stale. Run just generate-sdk and commit it" >&2
             exit 1

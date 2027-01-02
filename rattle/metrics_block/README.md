@@ -2,12 +2,12 @@
 
 `metrics_block` writes and reads the immutable blocks that metrics and events rest in once they leave memory. A block is one byte string for a local disk or an object store. Its footer says where everything is, so a query reads the footer, picks chunks without decoding any, and fetches only their pages.
 
-It uses the [shared scopes, time ranges, finite values and `DataQuality`](../metrics_core/README.md) and the [sparse exponential histogram](../metrics_sketch/README.md). It does no I/O and doesn't compress: [a small zstd binding](ffi/zstd.rs) sits outside the proven core.
+It uses the [shared scopes, time ranges, finite values and `DataQuality`](../metrics_core/README.md) and the [sparse exponential histogram](../metrics_sketch/README.md). It does no I/O. The [page codec](src/zstd.rt) uses the shared Rattle [snek_zstd](https://github.com/kixel-ai/snek/tree/1ed31b3553280501f3dc062ffc127fd85ed25720/rattle/snek_zstd) implementation.
 
 ## Writing and reading
 
 1. Give `BlockBuilder` every `Series`, `Event` and quality mark, in any order. Scopes are a parsed `metrics_core::Scope`, or `None` for the root. `build` sorts them, names their text by a dictionary and refuses what no reader would take.
-2. For `Codec::Raw`, `Draft::seal` makes the block. For `Codec::Zstd`, compress each `Draft::page` and give them all to `Draft::seal_stored`.
+2. For `Codec::Raw`, `Draft::seal` makes the block. For `Codec::Zstd`, reuse one `ZstdEncoder` to compress each `Draft::page` and give them all to `Draft::seal_stored`.
 3. To read, fetch the last bytes of a block. `Trailer::read` takes 40 of them. Check its hash against the object name and bound its footer length before requesting more bytes. `Index::open(tail, total)` authenticates the footer and checks that the page lengths, footer and trailer exactly fill the object.
 4. `Index::select` answers a `ScopeSelector`, class, metric, labels and half-open `TimeRange` from the footer, and `Index::place` says which page has a chunk. `Index::select_events` uses the same typed scope and range boundary to pick pages that may have events. `None` selects every scope, including root overflow. `Index::extent` says which bytes a page is.
 5. Check the bytes with `Page::holds`, or let `Index::stored` cut them out of a whole block and check them. Decompress them to exactly `Page::raw_len` bytes, then call `Index::chunks` or `Index::events`.
@@ -26,6 +26,8 @@ It uses the [shared scopes, time ranges, finite values and `DataQuality`](../met
 Unsigned integers are LEB128 varints, as in `metrics_core::varint`, and signed ones are zigzag varints. A `u128` is its high and its low half. Tags and `bool`s take a byte. A number that takes more bytes than it needs is refused. Each list starts with its length. Text is UTF-8 without control characters, by `metrics_core::valid_text`.
 
 **Upgrade.** The first flush with write ordinals is a one-way upgrade. Older readers reject the new MB04 tags as unsupported. This reader still accepts all four resolution tags. Tags 1 and 2 are minutes and hours. Tag 3 denotes raw data followed by two unsigned varints, the first write ordinal and the difference from first to last inclusive. The first must be positive and the addition must fit in 64 bits. Tag 0 is legacy raw data with no span. Only readers accept that form. The encoded directory includes the span before page compression, so its full size counts toward footer admission.
+
+**Zstandard pages.** Each page is a single frame with a declared content size equal to `Page::raw_len`. Readers check this before allocating and reject trailing bytes, even another complete frame. Both lengths must fit in 64 MiB. Level 3 writers emit checksummed frames and need at most 1,048,592 scratch bytes. The reusable vector can reserve extra capacity as it grows. Readers still accept pages without a frame checksum. The independent stored-page digest covers the entire frame.
 
 **The footer** has these in order:
 
@@ -90,28 +92,36 @@ The builder ends a page before what it holds could pass 64 MiB, so only a single
 
 ## Size and speed
 
-For 1,440 minute buckets of a drifting integer gauge flushed once a minute, `just bench-block` measured 17,302 bytes before write ordinals and 21,625 bytes with them. At zstd level 3 the page grew from 3,187 to 3,273 bytes, an extra 86 bytes (2.7%).
+For 1,440 minute buckets of a drifting integer gauge flushed once a minute, `just bench-block` measured 17,302 bytes before write ordinals and 21,625 bytes with them. With the previous libzstd level 3 writer the page grew from 3,187 to 3,273 bytes, an extra 86 bytes (2.7%). The Rattle level 3 writer stores the 21,625-byte page in 4,430 bytes.
 
-The measurements below predate MB04. See [cold reads](../metrics_store/README.md#cold-read-measurements) for the new format. `just bench-block` measured this on an x86-64 server that also had other work, with zstd at level 3. The target is at most 2 bytes a sample for steady counters and gauges. All sizes include the footer.
+Five alternating pairs of `just bench-block` runs compared libzstd with the Rattle writer on a shared Intel Core Ultra 7 270K Plus running Linux. Both used MB04 and level 3. Sizes include the footer. Scans are millions of samples per second on one core, shown as median [minimum–maximum] across the five runs. Each run reports the fastest of five scans.
 
-| Series | 1 s for an hour | With 5 ms jitter |
-| --- | --- | --- |
-| A counter near 1,000/s | 0.95 | 1.73 |
-| A counter that mostly rests | 0.05 | 0.73 |
-| A float counter in milliseconds | 0.92 | 1.68 |
-| An integer gauge that drifts | 0.46 | 1.14 |
-| A memory gauge in 4 KiB pages | 0.46 | 1.16 |
-| A float gauge of two decimals | 0.61 | 1.28 |
-| A float gauge that rests | 0.02 | 0.66 |
-| A noisy float gauge of all 53 bits | 6.46 | 7.38 |
+| Mix of all eight series | Bytes/sample, libzstd → Rattle | Scan, libzstd | Scan, Rattle |
+| --- | ---: | ---: | ---: |
+| 800 series, 1 s for an hour | 1.24 → 1.45 | 68 [67–69] | 64 [45–65] |
+| The same with 5 ms jitter | 1.97 → 2.22 | 57 [55–57] | 51 [37–53] |
+| 40,000 series, 10 s for ten minutes | 1.94 → 2.07 | 56 [55–57] | 53 [37–54] |
 
-| Mix of all eight | Bytes a sample | Footer | Open | Scan, on one core | Select a label |
-| --- | --- | --- | --- | --- | --- |
-| 800 series, 1 s for an hour | 1.24 | 0.7% | 0.1 ms | 95 M samples/s | 1 µs |
-| The same with 5 ms jitter | 1.97 | 0.5% | 0.1 ms | 82 M samples/s | 1 µs |
-| 40,000 series of short broadcasts, 10 s for ten minutes | 1.94 | 22.3% | 3.9 ms | 76 M samples/s | 39 µs |
+The target is at most 2 bytes a sample for steady counters and gauges. The steady mix meets it. The jittered mix and short broadcasts now exceed 2 bytes a sample. On the steady mix the stored pages alone grew from 3,539,493 to 4,149,237 bytes. In separate timings on the same pages, compression throughput fell from 781 [619–795] to 178 [128–183] MB/s and decompression throughput fell from 2,063 [1,782–2,110] to 1,355 [1,008–1,373] MB/s. The benchmark's synthetic 1 MiB string compresses much better than metrics data and favors the new encoder. See [the comparison](https://github.com/moq-dev/metrics/pull/209) for the other workloads and [the server soak](../metrics_server/README.md#soak) for the effect under load.
 
-**Floats aren't packed by the bit** as Gorilla does. Whole bytes repeat where the values do, which zstd then folds: for the gauge of two decimals, Gorilla's bits take 2.55 bytes a value after zstd, and whole bytes 1.77. Noise takes 6.39 and 6.43.
+| Rattle blocks | Footer | Open (ms) | Select a label (µs) |
+| --- | ---: | ---: | ---: |
+| 800 series | 0.7% | 0.2 [0.2–0.2] | 0.49 [0.44–0.67] |
+| With jitter | 0.4% | 0.2 [0.2–0.2] | 0.47 [0.45–0.72] |
+| Short broadcasts | 20.9% | 6.1 [5.7–7.9] | 6.75 [6.74–7.24] |
+
+| Series, Rattle bytes/sample | 1 s for an hour | With 5 ms jitter |
+| --- | ---: | ---: |
+| A counter near 1,000/s | 1.39 | 2.16 |
+| A counter that mostly rests | 0.08 | 0.80 |
+| A float counter in milliseconds | 1.46 | 2.20 |
+| An integer gauge that drifts | 0.72 | 1.44 |
+| A memory gauge in 4 KiB pages | 0.70 | 1.43 |
+| A float gauge of two decimals | 0.68 | 1.45 |
+| A float gauge that rests | 0.02 | 0.73 |
+| A noisy float gauge of all 53 bits | 6.59 | 7.55 |
+
+**Floats** use whole bytes for XOR differences. Repeated bytes compress well. With the Rattle encoder the two-decimal gauge takes 2.85 bytes a value for whole-byte XOR and 3.51 for Gorilla's bit packing. Noise takes 6.60 and 6.52 respectively.
 
 ## Proven vs. tested
 
@@ -134,7 +144,7 @@ The measurements below predate MB04. See [cold reads](../metrics_store/README.md
 | Decimal floats come back bit for bit. | **Tested** with 80,000 values. The code compares the bits of each before it picks this form. |
 | Every cut and every flipped bit of a block is refused, and a hostile footer or page behind valid hashes does no harm. | The harm is **proven** absent. The refusals are **tested** on [one block](src/cases.rt), as is reading on after 30,000 changed footers and changed pages. |
 | Rust and wasm32 write the same block and read the same values from it, and the interpreter agrees. | **Tested** by the [recorded cases](mir/cases.txt) and both contract suites, in [Rust](../../tests/metrics_block.rs) and [Node.js](../../tests/metrics_block.mjs). |
-| zstd gives back what it compressed, stays inside its buffers and never yields more than a page's raw length. | **Assumed** of libzstd, and **tested**. The native binding refuses oversized output, empty input and frames without the exact advertised size before allocating. A wrong page is an error or wrong samples, but no unsafety of the proven core. |
+| Successful Zstandard decoding returns exactly the requested length, at most 64 MiB. Successful compression returns at most 64 MiB. | **Proven** for 64-bit MIR by the [page codec contracts](src/zstd.rt). Frame validation before allocation, round trips, checksum handling and reference interoperability are **tested** with [fixtures](../../tests/fixtures/zstd/README.md). |
 | Without memory, the builder and every reader give `Allocation`, change nothing and leak nothing. | **Tested** by refusing each allocation in turn in [Rust](../../tests/metrics_block.rs). |
 | Mutated footers and pages fail, or read as values that build a block which reads the same. Rust and wasm32 agree on each. | **Tested** by seeded mutations in [Rust](../../tests/metrics_block.rs), whose answers [Node.js](../../tests/metrics_block.mjs) repeats. |
 <!-- /proven -->

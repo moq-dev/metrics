@@ -1,6 +1,6 @@
 # Native server
 
-`moq-metrics` is a collector for x86-64 Linux in one static program. It keeps metrics and events in the [live window](../metrics_ring/README.md) and in [blocks on disk](../metrics_store/README.md), and answers questions over HTTPS. Rattle compiles all of it except TLS, zstd and the Landlock version probe.
+`moq-metrics` is a collector for x86-64 Linux in one static program. It keeps metrics and events in the [live window](../metrics_ring/README.md) and in [blocks on disk](../metrics_store/README.md), and answers questions over HTTPS. Rattle compiles all of it except TLS and the Landlock version probe.
 
 This crate has the threads, system calls and foreign code. What the server decides is in [metrics_server_core](../metrics_server_core/README.md), which does no I/O.
 
@@ -97,7 +97,7 @@ On a cache miss the [range cursor](../metrics_store/src/fetch.rt) asks for a 64 
 
 Use a filesystem that supports hard links and directory `fsync`. The operator’s `data-dir` path may contain symlinks. The server syncs each parent on that path and refuses symlinks when opening store directories below it. Each log segment open syncs its directory before the first append. Later appends reuse the descriptor until rotation or a failed write or sync. Every append waits for `fdatasync` in frame-log mode.
 
-Flush files and checkpoints replace their previous names with `renameat`. Immutable blocks use `linkat` in the same directory after syncing an exclusively created staging file. If another publisher wins, only identical bytes count as success. The server syncs existing and new parent entries, including the directory after removing a staging name, expired block or retired segment. Recovery and queries accept raw and zstd pages. The writer continues to use zstd.
+Flush files and checkpoints replace their previous names with `renameat`. Immutable blocks use `linkat` in the same directory after syncing an exclusively created staging file. If another publisher wins, only identical bytes count as success. The server syncs existing and new parent entries, including the directory after removing a staging name, expired block or retired segment. Recovery and queries accept raw and zstd pages. The flush writer and compactor each reuse a [Zstandard encoder](../metrics_block/src/zstd.rt) across pages.
 
 Each partition, including `%root`, keeps `blocks/<tenant>/expired` even after its last block goes. The server preallocates 8192 bytes before publishing the first block. On upgrade it creates missing files before serving and reports the total space needed on failure. Some older gaps can be inferred from incomplete rollups. See the [upgrade limitations](../metrics_store/README.md#which-tier-answers). Each 4096-byte slot contains an `EXP1` header, a little-endian generation, three counted lists of millisecond spans, zero padding and CRC-32C. The newest valid slot wins. If both fail, restore the file from backup or remove it to give up its history. A downgrade that deletes blocks without recording them also loses that protection.
 
@@ -132,7 +132,7 @@ The query pool visits tenants in round-robin order and runs each tenant's oldest
 
 The shared JSON budget is 256 MiB, equal to the default block cache. A reader reserves 64 MiB before evaluation, then charges only the allocated body capacity until it drains or is discarded. At most 512 jobs can await processing and delivery, bounding request body copies to another 64 MiB at 128 KiB per request. A full queue or insufficient room in the tenant's own retained-answer allowance for one evaluation gives HTTP 503 (`query_busy`). A job can wait for global answer space without holding any itself. Each connection also has bounded request and TLS buffers. OpenSSL's BIO pair holds one [maximum TLS 1.3 record](https://www.rfc-editor.org/rfc/rfc8446#section-5.2) per direction (16,645 bytes each). The worker drains ciphertext in 16 KiB chunks before sealing more. The JSON budget excludes query working memory, TLS, request buffers and small HTTP headers, errors and health responses.
 
-Native ingest at `POST /v1/ingest` requires `push` permission. Send one metrics_wire v4 frame as `application/x-moq-metrics-v4` or `application/octet-stream`, with identity or `zstd` content encoding. The frame must fit in 1 MiB both before and after decompression. Include a stable `X-Moq-Emitter-Id` for Delta series. Use a distinct ID for each sender sharing a credential.
+Native ingest at `POST /v1/ingest` requires `push` permission. Send one metrics_wire v4 frame as `application/x-moq-metrics-v4` or `application/octet-stream`, with identity or `zstd` content encoding. The request body must fit in 1 MiB both before and after decompression. Zstandard accepts unknown content sizes, skippable frames and concatenated frames under a single decoded budget. Nonzero dictionary IDs are unsupported. Windows over 128 MiB return HTTP 413 even for small bodies. The decoder can also return 413 when a block expands beyond the frame’s declared content size, even below the request budget. Include a stable `X-Moq-Emitter-Id` for Delta series. Use a distinct ID for each sender sharing a credential.
 
 The credential file admits up to `max-push-tenants` distinct push namespaces. Revoked credentials consume no share and unrestricted writers count together. Changing the setting requires a restart. At startup and on reload, an over-limit policy reports the actual count and the configured limit. A rejected reload keeps the entire previous policy, including credentials the edit would have revoked.
 
@@ -158,7 +158,7 @@ A peer has 10 seconds to send its request or make progress receiving an answer a
 
 ## Foreign code
 
-[seam.c](native_ffi/seam.c) joins OpenSSL and zstd to the program and asks Linux for its Landlock ABI. The pinned Rattle wrapper accepts only flags zero. Rattle reads and writes the sockets and files. [metrics_server.verdict.axioms](metrics_server.verdict.axioms) has what the proof takes on trust from each of its functions, and why it holds. Each must stay within the memory it receives and leave the process running. Alongside memory and locks, OpenSSL needs random bytes, the time and its process number. The probe makes only the version syscall.
+[seam.c](native_ffi/seam.c) joins OpenSSL to the program and asks Linux for its Landlock ABI. The pinned Rattle wrapper accepts only flags zero. Rattle reads and writes the sockets and files. [metrics_server.verdict.axioms](metrics_server.verdict.axioms) has what the proof takes on trust from each of its functions, and why it holds. Each must stay within the memory it receives and leave the process running. Alongside memory and locks, OpenSSL needs random bytes, the time and its process number. The probe makes only the version syscall.
 
 | Axioms | What they do |
 | --- | --- |
@@ -168,7 +168,6 @@ A peer has 10 seconds to send its request or make progress receiving an answer a
 | `feed`, `drain` | Take what the peer sent, and give what goes to it |
 | `read`, `write`, `finish` | Open and seal data |
 | `peer` | Gives the SHA-256 of a client certificate that was verified |
-| `bound`, `compress`, `decompress` | zstd |
 
 TLS is version 1.3 only. A new certificate needs a restart.
 
@@ -177,8 +176,9 @@ TLS is version 1.3 only. A new certificate needs a restart.
 <!-- proven -->
 | Claim | How we know |
 | --- | --- |
-| Nothing in `src` panics or has undefined behavior, whatever peers send and disks return. | **Proven** by Rattle for the MIR of [src](src), if the 13 axioms above hold. The loops of the threads don't end by themselves, so they are `#[partial]`. |
+| Nothing in `src` panics or has undefined behavior, whatever peers send and disks return. | **Proven** by Rattle for the MIR of [src](src), if the 10 axioms above hold. The loops of the threads don't end by themselves, so they are `#[partial]`. |
 | What serves peers, keeps the store and compacts it makes only the system calls that are listed for its module. None of them can run a program, connect, bind a port, or send a signal. | **Proven** for all modules but the start in [main.rt](src/main.rt), beside calls for memory and locks. The lists are in [Allows.antt](specs/Allows.antt). It relies on the foreign contracts. |
+| Successful HTTP Zstandard decoding returns at most the supplied byte budget. | **Proven** by [decompress_bounded](src/zstd.rt) for 64-bit MIR. The [HTTPS suite](../../tests/metrics_server.mjs) tests admission, frame handling and status codes. |
 | No failed allocation aborts. | **Proven** for the functions that [Allows.antt](specs/Allows.antt) gives `fallible_allocations`. A list of system calls doesn't rule it out for the others: they allocate by `try_` calls too, but that is by review. Threads and locks of `std` may abort. |
 | Leveled mutex acquisition has no cycle. | **Proven** with the store at level 1 and credentials, queue and cache at level 0. Condition-variable wakeups and writer handoff are checked by review and tests. |
 | Nothing starts with settings that contradict each other, or without its certificates, credentials or durability. | **Tested** with the program, for each such setting. |
@@ -201,24 +201,32 @@ TLS is version 1.3 only. A new certificate needs a restart.
 | An answer over the window, blocks and merged blocks is what the load has sent. | **Tested** by reckoning it again in JavaScript. |
 <!-- /proven -->
 
-The proof ends at MIR. It covers neither Rattle's x86-64 backend, nor musl, OpenSSL, zstd, `seam.c` and the linker, nor the kernel. On ARM64 the proofs are checked too, but the program isn't built.
+The proof ends at MIR. It covers neither Rattle's x86-64 backend, nor musl, OpenSSL, `seam.c` and the linker, nor the kernel. On ARM64 the proofs are checked too, but the program isn't built.
 
 ## Soak
 
 `just soak` runs the program for 5 minutes with 10,000 series that have 10 samples a second each. They go through the engine as batches of a peer would, with a synced log. At the same time a client asks three questions a second over HTTPS and checks each answer against the load, one reader follows a live plan, and blocks are flushed and merged every 5 seconds. After three fifths of the time the program is killed and started again. The window is 2 minutes, and the ring may have 4 GiB.
 
-| 300 s on an AMD Ryzen 9 9950X with 32 threads, Linux 7.3, XFS and NVMe. Other work kept the load average near 33 | |
-| --- | --- |
-| Samples | 30,680,560, at 100,000 a second. No tick was skipped and none was refused |
-| A tick, over the last 123 s | p50 31 ms, p99 185 ms, the longest 526 ms |
-| Answers over HTTPS | 882, all right and exact. p50 226 ms, p99 1,361 ms, the longest 2,113 ms |
-| Flushes and compactions | 60 and 98 |
-| From the start after `SIGKILL` until it serves | 1.6 s. None of the last 108 ticks that a query had shown was gone |
-| Memory of the process | p50 877 MiB, at most 1,594 MiB |
-| The window | 1,330 MiB for 120 s, which is 116 bytes a sample |
-| Blocks on disk | 13 MiB, which is 0.44 bytes a sample, with the rollups of a minute |
+We alternated five pairs of runs on a shared Intel Core Ultra 7 270K Plus running Linux. **Three of five runs completed with each codec.** [The regional counter assertion](https://github.com/moq-dev/metrics/issues/211) failed on both builds. The table shows median [minimum–maximum] for completed runs only. All six completed runs had zero refusals and recovered every checked tick. Failed runs and concurrent load limit what these timings say about the codec.
 
-The samples are regular, so real ones take more room in blocks.
+| 300 s, including restart | libzstd | Rattle |
+| --- | ---: | ---: |
+| Samples | 30,630,520 [30,500,460–30,660,500] | 30,630,520 [30,630,520–30,660,500] |
+| Tick p50 after restart (ms) | 31.4 [28.3–37.6] | 32.6 [30.9–34.7] |
+| Tick p99 after restart (ms) | 177.9 [129.9–221.0] | 193.9 [193.8–212.1] |
+| Peak RSS (MiB) | 1,853 [1,714–1,906] | 1,797 [1,756–1,941] |
+| Flushes | 204 [204–205] | 205 [205–205] |
+| Compactions | 273 [270–277] | 287 [256–297] |
+| Queries | 900 [894–900] | 900 [900–900] |
+| Query p50 ms | 83 [67–105] | 89 [80–92] |
+| Query p99 ms | 702 [343–849] | 392 [365–642] |
+| Recovery ms | 812 [708–1,209] | 720 [657–729] |
+| Blocks MiB | 23 [22–25] | 17 [16–27] |
+| Stored B/sample | 0.79 [0.74–0.85] | 0.59 [0.55–0.92] |
+
+In a separate five-pair comparison on the same CPU, an in-memory 3,200-point flush took 297 [289–744] µs with libzstd and 320 [289–543] µs with Rattle. Compaction of eight blocks of 128 series × 128 points at 4,096 items per page took 23.39 [22.86–23.73] ms and 26.90 [26.20–27.19] ms respectively. See the [block measurements](../metrics_block/README.md#size-and-speed) for stored sizes by workload.
+
+The on-disk total includes the minute rollups and depends on which compactions have finished. The samples are regular, so real ones can take more room in blocks.
 
 A tick is all 10,000 samples of one moment, from when they are offered until the log is synced. That includes the wait for a flush. The load is in the same process, so memory and processor time include it.
 

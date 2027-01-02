@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { load } from "../.tmp/crates/metrics_block/wasm32/index.mjs";
 import { bits, replay } from "./common/parity.mjs";
 
@@ -52,7 +51,7 @@ const raw = (index, at, block) => {
 	const stored = types.Slice_u8.split(result(own.Index.stored(index, BigInt(at), lend(block)))).slice();
 	if (own.Codec.split(own.Index.codec(index)).tag === "Raw") return stored;
 	const { raw_len } = fields("Page", option(own.Index.page(index, BigInt(at))));
-	return new Uint8Array(zstdDecompressSync(stored, { maxOutputLength: raw_len }));
+	return types.Vec_u8.split(result(own.decompress(lend(stored), raw_len))).slice();
 };
 
 const bins = (histogram) => {
@@ -182,6 +181,29 @@ api.arena(() => {
 	assert.deepEqual([...types.Vec_i64.split(units)], [BigInt(odd), -BigInt(odd), 0n, 0n, 1n, -1n]);
 });
 
+// Decode reference frames and match the same reference-checked encoder vector as Rust.
+api.arena(() => {
+	const fixture = (name) => fromHex(readFileSync(new URL(`./fixtures/${name}.hex`, import.meta.url), "utf8").trim());
+	const batch = fixture("metrics_sdk_batch");
+	batch[21]++;
+	const encoder = own.ZstdEncoder.new();
+	for (const [name, count] of [["batch", 1], ["wide-size", 1], ["medium", 2], ["multi-block", 1024]]) {
+		const stored = fixture(`zstd/${name}`);
+		const expected = new Uint8Array(Buffer.concat(Array(count).fill(batch)));
+		const decoded = result(own.decompress(lend(stored), expected.length));
+		assert.deepEqual(types.Vec_u8.split(decoded), expected);
+		assert.equal(inner(own.decompress(lend(stored), expected.length + 1)).tag, "Err");
+		const encoded = types.Vec_u8.split(result(own.ZstdEncoder.compress(encoder, lend(expected), 3))).slice();
+		if (count === 1024) assert.deepEqual(encoded, fixture("zstd/encoded"));
+		encoded[encoded.length - 1] ^= 1;
+		assert.equal(inner(own.decompress(lend(encoded), expected.length)).tag, "Err");
+	}
+	assert.equal(inner(own.decompress(lend(fixture("zstd/stream")), batch.length)).tag, "Err");
+	const wide = fixture("zstd/wide-size");
+	wide[14] = 1; // The low 32 bits still match.
+	assert.equal(inner(own.decompress(lend(wide), batch.length)).tag, "Err");
+});
+
 // A block that JavaScript builds and compresses.
 api.arena(() => {
 	const none = (type) => types[`Vec_metrics_block_model_${type}`].make([]);
@@ -201,7 +223,8 @@ api.arena(() => {
 		assert.equal(result(own.BlockBuilder.push_series(builder, series)), null);
 	}
 	const draft = result(own.BlockBuilder.build(builder));
-	const compress = (bytes) => types.Vec_u8.make(zstdCompressSync(types.Slice_u8.split(bytes)));
+	const encoder = own.ZstdEncoder.new();
+	const compress = (bytes) => result(own.ZstdEncoder.compress(encoder, lend(types.Slice_u8.split(bytes)), 3));
 	const pages = [0n, 1n, 2n].map((at) => compress(option(own.Draft.page(draft, at))));
 	assert.equal(option(own.Draft.page(draft, 3n)), null);
 	const sealed = result(own.Draft.seal_stored(draft, types.Vec_Vec_u8.make(pages)));

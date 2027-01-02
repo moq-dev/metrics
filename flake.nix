@@ -59,8 +59,8 @@
           # of this shell, so the flags are in here.
           imageCc = pkgs.writeShellScriptBin "metrics-image-cc" ''
             exec ${static.stdenv.cc}/bin/${static.stdenv.cc.targetPrefix}cc -static \
-              -I${static.openssl.dev}/include -I${static.zstd.dev}/include "$@" \
-              -L${static.openssl.out}/lib -L${static.zstd.out}/lib -lssl -lcrypto -lzstd
+              -I${static.openssl.dev}/include "$@" \
+              -L${static.openssl.out}/lib -lssl -lcrypto
           '';
         in
         {
@@ -84,8 +84,6 @@
               pkgs.binaryen
               pkgs.nodejs_24
               pkgs.webpack-cli
-              # rattle/metrics_block/ffi/zstd.rs links it.
-              pkgs.zstd
               # tests/metrics_promql.mjs compares PromQL answers with Prometheus through promtool.
               pkgs.prometheus.cli
               # tests/metrics_server.rs makes certificates with it.

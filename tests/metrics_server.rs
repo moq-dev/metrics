@@ -258,6 +258,7 @@ fn only_its_own_half_written_files_are_removed() {
     let own = [
         "log/checkpoint.tmp".to_owned(),
         format!("log/{number}.flush.tmp"),
+        format!("blocks/acme/{number}.expired.tmp"),
         format!("blocks/acme/raw/{number}.tmp"),
         format!("blocks/acme/1m/{number}.tmp"),
         format!("blocks/acme/1h/{number}.tmp"),
@@ -268,6 +269,7 @@ fn only_its_own_half_written_files_are_removed() {
         "blocks/acme/raw/report.tmp".to_owned(),
         "blocks/acme/raw/7.tmp".to_owned(),
         format!("blocks/acme/{number}.tmp"),
+        "blocks/acme/7.expired.tmp".to_owned(),
         format!("blocks/acme/raw/{number}.tmp.old"),
     ];
     put(&own);

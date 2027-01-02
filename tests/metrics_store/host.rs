@@ -99,7 +99,23 @@ impl StoreDriver {
         key0: u64,
         key1: u64,
     ) -> Result<Self, DriverError> {
-        let engine = Engine::new(config, key0, key1, now_ms)?;
+        let mut engine = Engine::new(config, key0, key1, now_ms)?;
+        {
+            let mut state = objects.state();
+            let state = &mut *state;
+            for key in state.objects.keys() {
+                if let Some((name, _)) = key.split_once('/') {
+                    if let std::collections::btree_map::Entry::Vacant(slot) =
+                        state.expired.entry(format!("{name}/"))
+                    {
+                        slot.insert(metrics_store::Expired::initial()?);
+                    }
+                }
+            }
+            for (prefix, bytes) in &state.expired {
+                engine.load_expired(prefix, bytes)?;
+            }
+        }
         let mut driver = Self {
             engine,
             objects,
@@ -435,7 +451,16 @@ impl StoreDriver {
             compactor.verified(at, reply)?;
         }
         let mut deleted = 0;
-        for at in compactor.expired(now_ms, &leased)? {
+        let expiry = compactor.expired(now_ms, &leased, &self.engine)?;
+        let written_slot = expiry.write().map(|(_, offset, _)| offset);
+        if let Some((prefix, offset, bytes)) = expiry.write() {
+            self.objects.record(prefix, offset, bytes)?;
+        }
+        let gone = expiry.recorded(&mut self.engine)?;
+        self.objects
+            .state()
+            .check_expiry(&compactor, &gone, written_slot);
+        for at in gone {
             deleted += u32::from(
                 self.objects
                     .delete(compactor.key(at).ok_or(StoreError::Invalid)?)?,
@@ -451,7 +476,10 @@ impl StoreDriver {
     /// Deletes every stored block of a tenant, and gives how many there were. What is live or waits for a flush goes on.
     pub fn delete_tenant(&mut self, tenant: &str, cache_budget: u64) -> Result<u32, DriverError> {
         let cache = BlockCache::new(cache_budget)?;
-        let deleted = self.objects.delete_prefix(&partition(Some(tenant))?)?;
+        let prefix = partition(Some(tenant))?;
+        let deleted = self.objects.delete_prefix(&prefix)?;
+        self.objects.state().expired.remove(&prefix);
+        self.engine.clear_expired(&prefix)?;
         self.cache = cache;
         Ok(deleted)
     }

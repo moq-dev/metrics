@@ -14,6 +14,7 @@ use crate::cold::{BlockCache, Directory, PageSpan, ROOT_PARTITION, partition, re
 use crate::gather::{Gather, Gathering, MAX_ANSWER_BYTES, Name};
 use crate::source::tenant_of;
 use crate::table::Table;
+use crate::expiry::{Expired, Intact};
 use crate::tiers::{Block, RetentionHorizons, choose, is_lacking, overlaps};
 
 /// Names of one listing. A tenant has far fewer blocks, as compaction merges them.
@@ -29,6 +30,7 @@ struct Listed { key: String, partition: usize, resolution: Resolution, start_ms:
 struct Partition {
     /// Whether it only says what the selected scopes may lack. That is the root, whose overflow may be of any tenant.
     is_aside: bool,
+    intact: Intact,
     blocks: Vec<usize>,
 }
 
@@ -75,17 +77,30 @@ impl Hull {
 }
 
 impl Reader {
-    pub(crate) fn new(ask: Ask<'_>, range: TimeRange, horizons: RetentionHorizons) -> Result<Reader, QueryError> {
+    pub(crate) fn new(ask: Ask<'_>, range: TimeRange, horizons: RetentionHorizons, records: &Table<Expired>, now: u64) -> Result<Reader, QueryError> {
         let selector = ask.selector();
         let mut prefixes = Vec::new();
         let first = match selector { Some(selector) => partition(Some(tenant_of(selector.prefix()))).map_err(of_store)?, None => String::new() };
         prefixes.try_push(first).map_err(|_| QueryError::Allocation)?;
         if selector.is_some() && ask.includes_root() { prefixes.try_push(partition(None).map_err(of_store)?).map_err(|_| QueryError::Allocation)?; }
-        Ok(Reader {
+        let mut reader = Reader {
             range, horizons, prefixes, places: Table::new(), partitions: Vec::new(), listed: Vec::new(), next_listed: 0, tiers: Vec::new(),
             blocks: Vec::new(), footer_bytes: 0, work: Vec::new(), next: 0, is_planned: false, resolution: Resolution::Raw, gather: Gather::new(),
             has_counted: false, has_mismatched: false,
-        })
+        };
+        // Include records even for partitions without blocks. A scoped read
+        // needs at most two lookups, never a walk of other tenants.
+        if selector.is_none() {
+            for (id, record) in records.items() {
+                reader.include(*id, false, Intact::of(record, range, now))?;
+            }
+        } else if !records.is_empty() {
+            for at in 0..reader.prefixes.len() {
+                let id = BlockHash::of(reader.prefix(at).ok_or(QueryError::Invalid)?.as_bytes()).map_err(of_block)?;
+                if let Some(record) = records.get(id) { reader.include(id, at != 0, Intact::of(record, range, now))?; }
+            }
+        }
+        Ok(reader)
     }
 
     pub(crate) fn restrict(&mut self, series: usize, points: usize) { self.gather.restrict(series, points); }
@@ -96,10 +111,12 @@ impl Reader {
     fn partition(&mut self, name: &str) -> Result<usize, QueryError> {
         let id = BlockHash::of(name.as_bytes()).map_err(of_block)?;
         if let Some(at) = self.places.get(id) { return Ok(*at); }
+        self.include(id, name == ROOT_PARTITION && self.prefixes.len() > 1, Intact::all())
+    }
+
+    fn include(&mut self, id: BlockHash, is_aside: bool, intact: Intact) -> Result<usize, QueryError> {
         let at = self.partitions.len();
-        // A reader of all scopes has the root among them.
-        let is_aside = name == ROOT_PARTITION && self.prefixes.len() > 1;
-        self.partitions.try_push(Partition { is_aside, blocks: Vec::new() }).map_err(|_| QueryError::Allocation)?;
+        self.partitions.try_push(Partition { is_aside, intact, blocks: Vec::new() }).map_err(|_| QueryError::Allocation)?;
         self.places.insert(id, at).map_err(of_store)?;
         Ok(at)
     }
@@ -136,6 +153,7 @@ impl Reader {
             let width = width_ms(tier);
             let is_aligned = self.range.start_ms() % width == 0 && self.range.end_ms().map_or(true, |end_ms| end_ms % width == 0);
             if !is_aligned || !ask.allows_width(width) || self.range.start_ms() < self.horizons.from_ms(tier) { continue; }
+            if self.partitions.iter().any(|part| !part.is_aside && part.intact.at(tier).is_none()) { continue; }
             self.tiers.try_push(tier).map_err(|_| QueryError::Allocation)?;
         }
         self.want()
@@ -209,7 +227,9 @@ impl Reader {
         if self.is_planned || self.next_listed < self.listed.len() { return Err(QueryError::Invalid); }
         let Some(tier) = self.tiers.last().copied() else { return Err(QueryError::Invalid); };
         for partition in &self.partitions {
-            if partition.is_aside || !is_lacking(&self.blocks, &partition.blocks, tier, &self.range, self.horizons.from_ms(tier))? { continue; }
+            if partition.is_aside || partition.blocks.is_empty() { continue; }
+            let (from, until) = partition.intact.at(tier).ok_or(QueryError::Invalid)?;
+            if !is_lacking(&self.blocks, &partition.blocks, tier, &self.range, self.horizons.from_ms(tier).max(from), until)? { continue; }
             let _ = self.tiers.pop();
             self.want()?;
             return Ok(false);
@@ -225,6 +245,10 @@ impl Reader {
         for at in 0..self.partitions.len() {
             let Some(partition) = self.partitions.get(at) else { break; };
             let is_aside = partition.is_aside;
+            if is_aside && partition.intact.at(tier).is_none() {
+                self.gather.mark(ask.selector().ok_or(QueryError::Invalid)?.prefix(), DataQuality::LATE_OR_LAGGED)?;
+            }
+            if partition.blocks.is_empty() { continue; }
             let choice = choose(&self.blocks, &partition.blocks, tier, ask.wants() == Wants::Events)?;
             if is_aside {
                 for block in &choice.taken { if self.is_in_range(*block) { self.judge(ask, *block)?; } }

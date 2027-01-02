@@ -391,15 +391,13 @@ fn a_crashed_merge_with_a_corrupt_page_cannot_retire_its_sources() {
     let mut compactor = Compactor::new(Some("a"), config).unwrap();
     compactor.add(&source, &original).unwrap();
     compactor.add_tail(&replacement, tail, len).unwrap();
-    let leased = Engine::new(small(LOGGED), 1, 2, END)
-        .unwrap()
-        .leased()
-        .unwrap();
+    let mut engine = Engine::new(small(LOGGED), 1, 2, END).unwrap();
+    let leased = engine.leased().unwrap();
     assert_eq!(compactor.to_verify(END, &leased).unwrap(), [1]);
-    assert!(compactor.expired(END, &leased).is_err());
+    assert!(compactor.expired(END, &leased, &engine).is_err());
     merged[4] ^= 1;
     assert!(compactor.verify_block(1, &merged).is_err());
-    assert!(compactor.expired(END, &leased).is_err());
+    assert!(compactor.expired(END, &leased, &engine).is_err());
     let world = World::default();
     world.state().objects = BTreeMap::from([
         (source.clone(), original.clone()),
@@ -416,7 +414,9 @@ fn a_crashed_merge_with_a_corrupt_page_cannot_retire_its_sources() {
     }
     merged[4] ^= 1;
     compactor.verify_block(1, &merged).unwrap();
-    assert_eq!(compactor.expired(END, &leased).unwrap(), vec![0]);
+    let expiry = compactor.expired(END, &leased, &engine).unwrap();
+    assert!(expiry.write().is_none(), "a merge lost no sources");
+    assert_eq!(expiry.recorded(&mut engine).unwrap(), vec![0]);
     world.state().objects.insert(replacement, merged);
     assert_eq!(
         world
@@ -888,17 +888,131 @@ fn raw_expiry_checks_its_cover_and_one_newer_block() {
             .add_tail(name, &block[4..], block.len() as u64)
             .unwrap();
     }
+    let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
     assert!(compactor.to_verify(NOW, &leased).unwrap().is_empty());
-    assert!(compactor.expired(NOW, &leased).unwrap().is_empty());
+    assert!(
+        compactor
+            .expired(NOW, &leased, &engine)
+            .unwrap()
+            .recorded(&mut engine)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(compactor.to_verify(now, &leased).unwrap(), [1, 2]);
-    assert!(compactor.expired(now, &leased).is_err());
+    assert!(compactor.expired(now, &leased, &engine).is_err());
     compactor.verify_block(2, recent.1).unwrap();
     assert_eq!(compactor.to_verify(now, &leased).unwrap(), [1]);
     let mut damaged = minute.1.clone();
     damaged[4] ^= 1;
     assert!(compactor.verify_block(1, &damaged).is_err());
-    assert!(compactor.expired(now, &leased).is_err());
+    assert!(compactor.expired(now, &leased, &engine).is_err());
     compactor.verify_block(1, minute.1).unwrap();
     assert!(compactor.to_verify(now, &leased).unwrap().is_empty());
-    assert_eq!(compactor.expired(now, &leased).unwrap(), [0]);
+    let fresh = || Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+    let prepare = |engine: &Engine| compactor.expired(now, &leased, engine);
+    let pending = |engine: &Engine| prepare(engine).unwrap().write().is_some();
+    let oom = |error: &StoreError| *error == StoreError::Allocation;
+    alloc::sweep(
+        "prepare expiry",
+        fresh,
+        || (),
+        |engine, ()| prepare(engine),
+        oom,
+        |engine, result| {
+            (
+                pending(engine),
+                result.map(|expiry| expiry.write().unwrap().2.to_vec()),
+            )
+        },
+    );
+    alloc::sweep(
+        "install expiry",
+        fresh,
+        || prepare(&engine).unwrap(),
+        |engine, expiry| expiry.recorded(engine),
+        oom,
+        |engine, result| (pending(engine), result),
+    );
+
+    let expiry = prepare(&engine).unwrap();
+    let (prefix, offset, slot) = expiry.write().unwrap();
+    let mut file = Expired::initial().unwrap();
+    file[offset..offset + slot.len()].copy_from_slice(slot);
+    // Even with a valid older slot, a failed allocation must not lose the new span.
+    alloc::sweep_opaque(
+        "load expiry",
+        fresh,
+        |engine| engine.load_expired(prefix, &file),
+        oom,
+        |engine| pending(&engine),
+    );
+    for at in (0..file.len()).step_by(127) {
+        file[at] ^= 1;
+        let mut loaded = fresh();
+        loaded.load_expired(prefix, &file).unwrap();
+        assert_eq!(
+            pending(&loaded),
+            (offset..offset + slot.len()).contains(&at)
+        );
+        file[at] ^= 1;
+    }
+    assert_eq!(expiry.recorded(&mut engine).unwrap(), [0]);
+    assert!(!pending(&engine));
+}
+
+#[test]
+fn stranded_sources_are_lost_only_for_their_own_tenant() {
+    let world = World::default();
+    let config = CompactConfig {
+        raw_ms: HOUR,
+        ..CompactConfig::new()
+    };
+    let (key, first) = input_block(64, 0, 1, vec![]);
+    world.put_if_absent(&key, &first).unwrap();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    driver.compact(Some("a"), config, NOW + HOUR).unwrap();
+    // The rollups cover cursor 1. A repeated flush with cursor 2 as well
+    // cannot be added to them without double-counting cursor 1.
+    let (key, repeated) = input_block(64, 0, 2, vec![]);
+    world.put_if_absent(&key, &repeated).unwrap();
+    let high = NOW + 2 * HOUR;
+    driver.advance_clock(high);
+    commit(
+        &mut driver,
+        high,
+        &system(1),
+        &Frame::new(2, 1)
+            .delta(high, "a", "hits", 2)
+            .delta(NOW, "b", "hits", 3)
+            .encode(),
+    );
+    driver.flush(high).unwrap();
+    assert!(driver.compact(Some("a"), config, high).unwrap().stranded > 0);
+    assert!(!world.state().objects.contains_key(&key));
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), high).unwrap();
+    for width in [MINUTE, HOUR] {
+        let start = NOW - NOW % width;
+        let range = TimeRange::closed(start, start + width).unwrap();
+        let scan = |name| {
+            RawScan::new(
+                Grant::root(),
+                Some(ScopeSelector::new(ScopeKind::Recursive, name).unwrap()),
+                Some("hits".to_owned()),
+                Vec::new(),
+                width,
+                width,
+                RawOperator::Increase,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            driver.scan_raw_series(scan("a"), range, config, high),
+            Err(DriverError::Query(QueryError::ResolutionUnavailable))
+        ));
+        let frame = driver
+            .scan_raw_series(scan("b"), range, config, high)
+            .unwrap();
+        assert_eq!((frame.series_count(), frame.quality_count()), (1, 0));
+    }
 }

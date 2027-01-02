@@ -126,6 +126,41 @@ export function storage() {
 		assert.ok(!existsSync(stage) && existsSync(join(data, "log/checkpoint")));
 	});
 
+	test("upgrade preallocates every missing expiry record and rejects two damaged slots", async () => {
+		const data = fresh("upgrade");
+		for (const tenant of ["soak0", "%root"]) mkdirSync(join(data, "blocks", tenant, "raw"), { recursive: true });
+		const calls = fresh("allocation");
+		const trace = ["strace", "--kill-on-exit", "-y", "-s", "64", "-o", calls, "-e", "trace=write,fsync,linkat"];
+		await recover(data, trace);
+		const lines = readFileSync(calls, "utf8").split("\n");
+		const writes = lines.filter((line) => line.startsWith("write("));
+		const at = writes.findIndex((line) => /blocks\/[^/]+\/\d+\.expired\.tmp>.*8192\) += 8192/.test(line)) + 1;
+		assert.ok(at > 0, writes.join("\n"));
+		const file = join(data, "blocks/soak0/expired");
+		for (const name of [file, join(data, "blocks/%root/expired")]) {
+			assert.equal(statSync(name).size, 8192);
+			assert.ok(statSync(name).blocks >= 16);
+			rmSync(name);
+		}
+		await refused(data, [...trace, "-e", `inject=write:error=ENOSPC:when=${at}`], /expired .*8192 bytes.*Free 16384 bytes/);
+		await recover(data, trace);
+		// A process may have died between writing a valid slot and syncing it.
+		// The next start must finish that sync before relying on the slot.
+		await recover(data, trace);
+		const syncs = readFileSync(calls, "utf8").split("\n").filter((line) => line.startsWith("fsync("));
+		const sync = syncs.findIndex((line) => line.includes("/expired>")) + 1;
+		assert.ok(sync > 0, syncs.join("\n"));
+		await refused(data, [...trace, "-e", `inject=fsync:error=EIO:when=${sync}`], /cannot read blocks\/.*\/expired/);
+		const bytes = readFileSync(file);
+		bytes[12] ^= 1;
+		writeFileSync(file, bytes);
+		await recover(data, trace);
+		bytes[4096 + 12] ^= 1;
+		writeFileSync(file, bytes);
+		await refused(data, trace, /blocks\/soak0\/expired .*8192 bytes.*remove a damaged file/);
+		assert.deepEqual(readFileSync(file), bytes);
+	});
+
 	test("expiration syncs the tier containing the deleted block", async () => {
 		const data = fresh("expire");
 		// The newest block stays even after its retention horizon, so give
@@ -136,14 +171,14 @@ export function storage() {
 		const gone = once(events, "change");
 		const logs = fresh("expiration");
 		mkdirSync(logs);
-		const by = ["strace", "--kill-on-exit", "-ff", "-y", "-s", "256", "-o", join(logs, "calls"), "-e", "trace=unlinkat,fsync"];
+		const by = ["strace", "--kill-on-exit", "-ff", "-y", "-s", "256", "-o", join(logs, "calls"), "-e", "trace=write,unlinkat,fsync"];
 		try {
 			const server = await run([...args(data), "--compact-every-ms", "10"], data, by);
 			await Promise.race([gone, server.ended.then(({ said }) => assert.fail(said))]);
 			process.kill(tracedPid(server), "SIGTERM");
 			assert.equal((await server.ended).code, 0);
 			assert.ok(!existsSync(old));
-			ordered(tracesOf(logs, data), /unlinkat.*\/raw>.*\.blk".* = 0/, /fsync.*\/raw>\) += 0/);
+			ordered(tracesOf(logs, data), /write.*\/expired>.* = 4096$/, /fsync.*\/expired>\) += 0/, /unlinkat.*\/raw>.*\.blk".* = 0/, /fsync.*\/raw>\) += 0/);
 		} finally {
 			events.close();
 		}

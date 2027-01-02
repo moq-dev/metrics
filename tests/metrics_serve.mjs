@@ -150,7 +150,8 @@ class Host {
 			objects.set(name, bytes);
 		}
 		const leased = inner(store.Engine.leased(this.engine));
-		for (const at of types.Vec_usize.split(inner(Compactor.expired(compactor, now, leased)))) objects.delete(text(Compactor.key(compactor, at)));
+		const expiry = inner(Compactor.expired(compactor, now, leased, this.engine));
+		for (const at of types.Vec_usize.split(inner(store.Expiry.recorded(expiry, this.engine)))) objects.delete(text(Compactor.key(compactor, at)));
 	}
 
 	history(id) {

@@ -185,6 +185,7 @@ impl Catalog {
         let Some(input) = below(output) else { return refused(CompactError::Invalid); };
         let done = self.done(output)?;
         let mut picked = Provenance::empty();
+        let mut partition = None;
         let mut inputs: Vec<usize> = Vec::new();
         let mut bytes = 0u64;
         let mut at = 0usize;
@@ -192,6 +193,11 @@ impl Catalog {
             let is_closed = match stamp(block.start_ms, width_ms(output)) { Some(last) => last < now_ms, None => false };
             let is_free = block.resolution == input && self.is_own(at) && !done.shares_with(&block.provenance);
             if is_closed && is_free && !deferred.has(block.hash) && !picked.shares_with(&block.provenance) {
+                // As with merges, never bridge distant partitions in one block.
+                // Expiry records its whole time range, including any clock jump.
+                let here = block.start_ms.checked_div(partition_ms(output)).ok_or(CompactError::Invalid)?;
+                if partition.is_some() && partition != Some(here) { break; }
+                partition = Some(here);
                 let more = bytes.checked_add(block.bytes);
                 if !inputs.is_empty() && (inputs.len() as u64 >= limits.inputs as u64 || more.map_or(true, |size| size > limits.bytes)) { break; }
                 bytes = more.ok_or(CompactError::Limit)?;

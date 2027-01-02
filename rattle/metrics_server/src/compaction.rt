@@ -153,9 +153,9 @@ fn expire(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor) -> Resul
     verify(store_of, rest, compactor)?;
     if rest.sleep(0) { return Ok(()); }
     let mut gone = Vec::new();
-    let held = store_of.take();
+    let mut held = store_of.take();
     let result = match held.engine.retention_time() {
-        Some(now) => delete(store_of, rest, compactor, &held, now, &mut gone),
+        Some(now) => delete(store_of, rest, compactor, &mut held, now, &mut gone),
         None => Ok(()),
     };
     store_of.give(held);
@@ -165,9 +165,13 @@ fn expire(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor) -> Resul
 
 #[partial]
 #[unconfined]
-fn delete(store_of: &Store, rest: &mut Rest, compactor: &Compactor, held: &Held, now_ms: u64, gone: &mut Vec<String>) -> Result<(), Fault> {
+fn delete(store_of: &Store, rest: &mut Rest, compactor: &Compactor, held: &mut Held, now_ms: u64, gone: &mut Vec<String>) -> Result<(), Fault> {
     let leased = held.leased()?;
-    for at in compactor.expired(now_ms, &leased).map_err(store)? {
+    let expiry = compactor.expired(now_ms, &leased, held.engine.store()).map_err(store)?;
+    if let Some((prefix, offset, bytes)) = expiry.write() {
+        store_of.objects().record(prefix, offset, bytes).map_err(disk)?;
+    }
+    for at in expiry.recorded(held.engine.store_mut()).map_err(store)? {
         if rest.sleep(0) { break; }
         let key = join(&[compactor.key(at).ok_or(Fault::Store(StoreError::Invalid))?]).map_err(disk)?;
         gone.try_reserve(1).map_err(|_| Fault::Store(StoreError::Allocation))?;

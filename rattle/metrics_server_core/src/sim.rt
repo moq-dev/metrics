@@ -83,7 +83,7 @@ impl Server {
     }
 
     /// Rolls up and merges the blocks of a tenant, deletes those that nobody needs, and says how many steps that took.
-    pub fn compact(&mut self, tenant: &str) -> Result<usize, Refusal> { compact(&self.engine, &mut self.objects, tenant).map_err(refusal) }
+    pub fn compact(&mut self, tenant: &str) -> Result<usize, Refusal> { compact(&mut self.engine, &mut self.objects, tenant).map_err(refusal) }
 
     pub fn block_count(&self) -> usize { self.objects.len() }
     pub fn reader_count(&self) -> usize { self.engine.store().reader_count() }
@@ -116,7 +116,7 @@ impl Server {
     }
 }
 
-fn compact(engine: &Engine, objects: &mut MockStore, tenant: &str) -> Result<usize, StoreError> {
+fn compact(engine: &mut Engine, objects: &mut MockStore, tenant: &str) -> Result<usize, StoreError> {
     let Some(now) = engine.retention_time() else { return Ok(0); };
     let prefix = metrics_store::partition(Some(tenant))?;
     let keys = objects.list(prefix.as_str(), None)?;
@@ -166,7 +166,8 @@ fn compact(engine: &Engine, objects: &mut MockStore, tenant: &str) -> Result<usi
                     let reply = objects.read(key, compactor.verification(at)?)?;
                     compactor.verified(at, reply)?;
                 }
-                for at in compactor.expired(now, &leased)? { objects.delete(compactor.key(at).ok_or(StoreError::Invalid)?); }
+                let expiry = compactor.expired(now, &leased, engine.store())?;
+                for at in expiry.recorded(engine.store_mut())? { objects.delete(compactor.key(at).ok_or(StoreError::Invalid)?); }
                 return Ok(steps);
             }
         }

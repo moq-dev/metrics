@@ -296,3 +296,52 @@ pub fn in_write_order(blocks: &[(&Provenance, u64)]) -> Result<Vec<usize>, Compa
     for it in &written { places.try_push(it.at).map_err(|_| CompactError::Allocation)?; }
     Ok(places)
 }
+
+/// Certify a gap by its two neighbors. The search itself need not be trusted.
+fn gap_at(all: &[Stretch], at: usize, source: &Source, cursor: u64) -> bool
+    ensures { result ≡ true → specs.gap_at all.now at (specs.code source.now) cursor ≡ true }
+{
+    if at != 0 {
+        let Some(left) = all.get(at.saturating_sub(1)) else { return false; };
+        if !precedes(&left.source, source) && !(is_same(&left.source, source) && left.last < cursor) { return false; }
+    }
+    match all.get(at) {
+        None => true,
+        Some(right) => precedes(source, &right.source) || (is_same(source, &right.source) && cursor < right.first),
+    }
+}
+
+/// Find the first missing cursor of this stretch. Adjacent stretches in the
+/// survivor set have already been joined.
+fn gap(all: &[Stretch], inner: &Stretch) -> Option<u64>
+    ensures {
+        (c : _) → result ≡ Some c → specs.apart all.now ≡ true
+        → (specs.spans inner.now (specs.code inner.now.source) c ≡ true)
+        × (specs.has all.now (specs.code inner.now.source) c ≡ false)
+    }
+{
+    let at = all.partition_point(|it| (it.source, it.first) <= (inner.source, inner.first));
+    let mut cursor = inner.first;
+    if let Some(left) = at.checked_sub(1).and_then(|i| all.get(i)) {
+        if is_same(&left.source, &inner.source) && cursor <= left.last { cursor = left.last.checked_add(1)?; }
+    }
+    if inner.first <= cursor && cursor <= inner.last && gap_at(all, at, &inner.source, cursor) { Some(cursor) } else { None }
+}
+
+impl Provenance {
+    pub(crate) fn ordered(&self) -> bool
+        ensures { result ≡ specs.apart self.now.stretches }
+    { are_apart(&self.stretches) }
+
+    pub(crate) fn missing(&self, other: &Provenance) -> bool
+        ensures {
+            result ≡ true → specs.apart self.now.stretches ≡ true → (source : ℕ) × (cursor : ℕ)
+            × (specs.has other.now.stretches source cursor ≡ true) × (specs.has self.now.stretches source cursor ≡ false)
+        }
+    {
+        for inner in &other.stretches {
+            if let Some(_) = gap(&self.stretches, inner) { return true; }
+        }
+        false
+    }
+}

@@ -162,6 +162,7 @@ pub struct Engine {
     /// Whether something went wrong in the middle of a change, so that only the log has all of it.
     is_halted: bool,
     readers: Readers,
+    pub(crate) expired: crate::table::Table<crate::expiry::Expired>,
 }
 
 pub(crate) fn of_outcome(outcome: IngestOutcome) -> StoreError {
@@ -204,6 +205,7 @@ impl Engine {
             covered: 0,
             is_halted: false,
             readers,
+            expired: crate::table::Table::new(),
         })
     }
 
@@ -666,6 +668,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Load each partition's independent record before serving reads.
+    pub fn load_expired(&mut self, prefix: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        crate::expiry::load(&mut self.expired, prefix, bytes)
+    }
+
+    /// Only after explicit tenant deletion, never when the listing becomes empty.
+    pub fn clear_expired(&mut self, prefix: &str) -> Result<(), StoreError> {
+        crate::expiry::clear(&mut self.expired, prefix)
+    }
+
     /// Whether something isn't in the ring and may not be stored either: history that waits for a flush, or a flush that
     /// isn't done. No reader can start before `commit` is through with it.
     pub fn has_unread(&self) -> bool { self.append.is_some() || self.pending.is_some() || !self.staged.is_empty() }
@@ -674,7 +686,7 @@ impl Engine {
     fn read(&mut self, ask: Ask<'_>, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<(Reader, u64), QueryError> {
         if self.is_halted || self.has_unread() { return Err(QueryError::Invalid); }
         let selector = ask.selector();
-        let mut reader = Reader::new(ask, range, RetentionHorizons::new(config, now_ms)?)?;
+        let mut reader = Reader::new(ask, range, RetentionHorizons::new(config, now_ms)?, &self.expired, now_ms)?;
         if let Some(boundary) = &mut self.boundary { boundary.promote(self.window.get()); }
         let token = self.window.idle().ok_or(QueryError::Invalid)?.seal();
         if token.cursor() <= self.window.get().flushed_cursor() { return Ok((reader, token.cursor())); }

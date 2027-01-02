@@ -210,3 +210,73 @@ pub(crate) fn sources(blocks: &[BlockInfo], tier: Resolution) -> Result<Provenan
     for block in blocks { if block.resolution == tier { all.add(&block.provenance)?; } }
     all.joined()
 }
+
+/// A tier may answer from any finer block. Walk prune's increasing indices alongside
+/// the listing, excluding the whole decision even if only some unlinks will succeed.
+fn usable(input: Resolution, tier: Resolution) -> bool
+    ensures { result ≡ specs.usable input tier }
+{
+    match input {
+        Resolution::Raw => true,
+        Resolution::OneMinute => tier != Resolution::Raw,
+        Resolution::OneHour => tier == Resolution::OneHour,
+    }
+}
+
+fn skip<'a>(gone: &'a [usize], at: usize) -> (bool, &'a [usize])
+    ensures { (result.0 ≡ specs.removed gone.now at) × (result.1.now ≡ specs.after gone.now at) }
+{
+    match gone { [next, rest @ ..] if *next == at => (true, rest), _ => (false, gone) }
+}
+
+#[derive(Drop)]
+pub struct Survivors {
+    sources: Provenance,
+    tier: Resolution,
+    ghost ordered: { specs.apart sources.stretches ≡ true },
+}
+
+pub fn surviving(blocks: &[BlockInfo], gone: &[usize], tier: Resolution) -> Result<Survivors, CompactError>
+    ensures tier_of { (kept : _) → result ≡ Ok kept → kept.tier ≡ tier }
+    ensures {
+        (kept : _) → result ≡ Ok kept → (source cursor : ℕ) → specs.has kept.sources.stretches source cursor
+        ≡ specs.remaining blocks.now gone.now 0 tier source cursor
+    }
+{
+    let mut all = Provenance::empty();
+    let mut pending = gone;
+    let mut at = 0usize;
+    for block in blocks {
+        let (removed, rest) = skip(pending, at);
+        if !removed && usable(block.resolution, tier) { all.add(&block.provenance)?; }
+        pending = rest;
+        at = at.checked_add(1).ok_or(CompactError::Limit)?;
+    }
+    if !pending.is_empty() { return refused(CompactError::Invalid); }
+    let sources = all.joined()?;
+    if !sources.ordered() { return refused(CompactError::Invalid); }
+    Ok(Survivors { sources, tier })
+}
+
+impl Survivors {
+    pub fn covers(&self, block: &BlockInfo) -> bool { self.sources.covers(&block.provenance) }
+
+    /// Return exactly the deleted block's span, with a witness for the lost
+    /// cursor. A failed search without a certified gap cannot authorize expiry.
+    pub fn loss(&self, block: &BlockInfo) -> Result<Option<(u64, u64)>, CompactError>
+        ensures kept {
+            result ≡ Ok None → specs.usable block.now.resolution self.now.tier ≡ true → (source cursor : ℕ)
+            → specs.has block.now.provenance.stretches source cursor ≡ true → specs.has self.now.sources.stretches source cursor ≡ true
+        }
+        ensures lost {
+            (span : _) → result ≡ Ok (Some span) → (span.0 ≡ block.now.start_ms) × (span.1 ≡ block.now.end_ms)
+            × (specs.usable block.now.resolution self.now.tier ≡ true)
+            × (source : ℕ) × (cursor : ℕ) × (specs.has block.now.provenance.stretches source cursor ≡ true)
+            × (specs.has self.now.sources.stretches source cursor ≡ false)
+        }
+    {
+        if !usable(block.resolution, self.tier) || self.sources.covers(&block.provenance) { return Ok(None); }
+        if !self.sources.missing(&block.provenance) { return refused(CompactError::Invalid); }
+        Ok(Some((block.start_ms, block.end_ms)))
+    }
+}

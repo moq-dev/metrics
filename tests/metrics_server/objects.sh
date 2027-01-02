@@ -58,3 +58,45 @@ for call in openat fsync write fdatasync; do
     test -s "$call/data/append/log/00000000000000000001.log"
 done
 echo "confined append fault tests passed"
+
+expiry() {
+    local name=$1
+    shift
+    mkdir -p "$name/data/expiry" "$name/certs"
+    (
+        cd "$name"
+        strace -y -o trace -e trace=openat,write,fsync,unlinkat "$@" ../.tmp/proofs/metrics_server >output
+    )
+}
+expiry reference
+grep -q 'refused all three expired tiers' reference/output
+record=reference/data/expiry/blocks/soak0/expired
+test "$(stat -c %s "$record")" = 8192
+test "$(stat -c %b "$record")" -ge 16
+for call in write fsync; do
+    at=$(awk -v call="$call" '
+        $0 ~ ("^" call "\\(") { count++ }
+        /^write\(.*\/expired>/ { writing = 1 }
+        writing && $0 ~ ("^" call "\\(") && /\/expired>/ { print count; exit }
+    ' reference/trace)
+    test -n "$at"
+    expiry "failed-$call" -e "inject=$call:error=EIO:when=$at"
+    grep -q 'errno 5 deleted nothing' "failed-$call/output"
+done
+# The next rollup cannot allocate. Its raw predecessor can still release
+# space by overwriting the preallocated record before its first unlink.
+at=$(awk '
+    /^write\(/ { count++ }
+    /before expiry/ { began = 1 }
+    began && /^write\(.*\/1m\/.*\.tmp>/ { print count; exit }
+' reference/trace)
+test -n "$at"
+expiry full -e "inject=write:error=ENOSPC:when=$at"
+grep -q 'errno 28 freed space' full/output
+awk '
+    /^write\(.*\/expired>/ && / = 4096$/ { written = 1 }
+    /^fsync\(.*\/expired>/ && / = 0$/ && written { durable = 1 }
+    /^unlinkat\(.*\.blk"/ { if (!durable) exit 1; removed++ }
+    END { if (!removed) exit 1 }
+' full/trace
+echo "confined expiry and full-disk tests passed"

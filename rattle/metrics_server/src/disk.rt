@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sys::{Descriptor, Directory, EXISTS, Errno, INVALID, Kind, NO_MEMORY, NOT_FOUND, sync_data, write_all};
 
-use metrics_store::{ByteRange, RangeResponse};
+use metrics_store::{ByteRange, RangeResponse, Engine, Expired};
+use crate::tell::{plain, tell};
 use metrics_store::driver::{STAGING, filename, numbered};
 /// The directories of a tenant.
 const TIERS: [&str; 3] = ["raw", "1m", "1h"];
+const EXPIRY_STAGING: &str = ".expired.tmp";
 
 pub fn join(parts: &[&str]) -> Result<String, Errno> {
     let mut joined = String::new();
@@ -141,12 +143,66 @@ impl Objects {
             if kind != Kind::Directory { continue; }
             let tenant = root.child(tenant.as_str())?;
             for (tier, kind) in tenant.list()? {
+                if kind == Kind::File && numbered(tier.as_str(), EXPIRY_STAGING).is_some() { tenant.remove(tier.as_str())?; }
                 if kind != Kind::Directory || !TIERS.contains(&tier.as_str()) { continue; }
                 let tier = tenant.child(tier.as_str())?;
                 for (name, kind) in tier.list()? { if kind == Kind::File && numbered(name.as_str(), STAGING).is_some() { tier.remove(name.as_str())?; } }
             }
         }
         Ok(Objects { root, staged: AtomicU64::new(0) })
+    }
+
+    /// Existing directories may predate the record. Count the entire upgrade
+    /// before allocating any space, so an operator can free enough in one go.
+    #[partial]
+    #[unconfined]
+    pub fn load_expired(&self, engine: &mut Engine) -> Result<(), Errno> {
+        let tenants = self.tenants()?;
+        let mut needed = 0_u64;
+        for name in &tenants {
+            let tenant = self.root.child(name.as_str())?;
+            match tenant.read_expired() {
+                Err(NOT_FOUND) => needed = needed.saturating_add(metrics_store::expiry::SIZE as u64),
+                result => {
+                    // Complete a directory sync that may have failed on a previous upgrade.
+                    tenant.sync()?;
+                    let prefix = join(&[name.as_str(), "/"])?;
+                    if let Err(error) = result.and_then(|bytes| engine.load_expired(prefix.as_str(), &bytes).map_err(|error| match error {
+                        metrics_store::StoreError::Allocation => NO_MEMORY, _ => INVALID,
+                    })) {
+                        tell(&["cannot read blocks/", prefix.as_str(), "expired (8192 bytes). Restore it, or remove a damaged file to give up its expiry record"]);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        if needed != 0 {
+            for name in &tenants {
+                let tenant = self.root.child(name.as_str())?;
+                if let Err(error) = self.ensure_expired(&tenant) {
+                    tell(&["cannot allocate blocks/", name.as_str(), "/expired (8192 bytes). Free ", plain(needed).as_str(), " bytes for all missing records"]);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    fn ensure_expired(&self, tenant: &Directory) -> Result<(), Errno> {
+        if tenant.present("expired")? { return Ok(()); }
+        let turn = number(self.staged.fetch_add(1, Ordering::Relaxed))?;
+        let staged = join(&[turn.as_str(), EXPIRY_STAGING])?;
+        tenant.allocate_expired(staged.as_str(), &Expired::initial().map_err(|_| NO_MEMORY)?)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn record(&self, prefix: &str, offset: usize, bytes: &[u8]) -> Result<(), Errno> {
+        let name = prefix.strip_suffix('/').ok_or(INVALID)?;
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') { return Err(INVALID); }
+        self.root.child(name)?.write_expired(offset, bytes)
     }
 
     /// The directories of tenants.
@@ -197,6 +253,11 @@ impl Objects {
         for key in self.list(prefix, None)? {
             if self.delete(key.as_str())? { count = count.checked_add(1).ok_or(INVALID)?; }
         }
+        match self.root.child(prefix.strip_suffix('/').unwrap_or(prefix)) {
+            Ok(tenant) => { tenant.remove("expired")?; }
+            Err(NOT_FOUND) => {}
+            Err(error) => return Err(error),
+        }
         Ok(count)
     }
 
@@ -231,6 +292,7 @@ impl Objects {
         let (tenant, tier, name) = components(key)?;
         self.root.make_child(tenant)?;
         let parent = self.root.child(tenant)?;
+        self.ensure_expired(&parent)?;
         parent.make_child(tier)?;
         let directory = parent.child(tier)?;
         // Replaying an already published flush needs no room for a second copy.

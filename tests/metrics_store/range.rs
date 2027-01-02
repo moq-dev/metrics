@@ -2796,3 +2796,693 @@ fn one_envelope_can_outgrow_the_delta_queue_without_lagging_a_reader() {
     let frame = host.engine.poll(id, NOON + 2 * SECOND).unwrap().unwrap();
     assert_eq!(Answer::of(&frame).total(), 5 * 1024);
 }
+
+fn event_plan(tenant: &str) -> AuthorizedPlan {
+    plan_of(
+        selector(ScopeKind::Recursive, tenant),
+        events(None, false),
+        Vec::new(),
+        MINUTE,
+    )
+}
+
+fn send_event(driver: &mut StoreDriver, ts: u64, seq: u64) {
+    send(driver, ts, (1, seq), &[event(ts, "a/x", 1, seq)]);
+    driver.flush(ts).unwrap();
+}
+
+#[test]
+fn backward_restart_raw_event() {
+    let world = World::default();
+    let config = CompactConfig::new();
+    let old = NOON + 30 * SECOND;
+    let high = NOON + 7 * DAY + 50 * SECOND;
+    let corrected = high - 30 * SECOND;
+    let range = TimeRange::closed(old, old + SECOND).unwrap();
+    let mut driver = world.open(small(LOGGED), old).unwrap();
+    send_event(&mut driver, old, 1);
+    assert_eq!(
+        driver
+            .query(event_plan("a"), range, config, old + SECOND)
+            .unwrap()
+            .event_count(),
+        1
+    );
+    send_event(&mut driver, high, 2);
+    driver.compact(Some("a"), config, high).unwrap();
+    assert_eq!(
+        refusal(driver.query(event_plan("a"), range, config, high)),
+        QueryError::ResolutionUnavailable
+    );
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), corrected).unwrap();
+    assert_eq!(
+        refusal(driver.query(event_plan("a"), range, config, corrected)),
+        QueryError::ResolutionUnavailable
+    );
+    let current = TimeRange::closed(high, high + SECOND).unwrap();
+    assert_eq!(
+        driver
+            .query(event_plan("a"), current, config, corrected)
+            .unwrap()
+            .event_count(),
+        1
+    );
+    assert_eq!(
+        driver
+            .query(event_plan("b"), range, config, corrected)
+            .unwrap()
+            .quality_count(),
+        0
+    );
+    let root = RawScan::new(
+        Grant::root(),
+        None,
+        None,
+        vec![],
+        SECOND,
+        SECOND,
+        RawOperator::Raw,
+    )
+    .unwrap();
+    assert_eq!(
+        refusal(driver.scan_raw_series(root, range, config, corrected)),
+        QueryError::ResolutionUnavailable
+    );
+    // The only warning left for a scoped read lives in the root directory, with no blocks.
+    drop(driver);
+    let bytes = world.state().expired.remove("a/").unwrap();
+    world.state().expired.insert("%root/".to_owned(), bytes);
+    let mut driver = world.open(small(LOGGED), corrected).unwrap();
+    let frame = driver
+        .query(event_plan("b"), range, config, corrected)
+        .unwrap();
+    assert_eq!(frame.quality_count(), 1);
+    assert_eq!(frame.quality_scope(0), Some("b"));
+}
+
+#[test]
+fn backward_restart_at_each_tier_and_exact_cutoff() {
+    let config = tiers();
+    let world = World::default();
+    world.state().check_fresh_expiry = true;
+    let mut driver = world.open(small(LOGGED), NOON).unwrap();
+    for (seq, start) in [(1, NOON), (2, NOON + 2 * HOUR)] {
+        send_event(&mut driver, start + 30 * SECOND, seq);
+        driver.compact(Some("a"), config, start + HOUR).unwrap();
+    }
+    for (tier, width, window) in [
+        ("raw", SECOND, config.raw_ms),
+        ("1m", MINUTE, config.minute_ms),
+        ("1h", HOUR, config.hour_ms),
+    ] {
+        let old = blocks(&world)
+            .into_iter()
+            .find(|block| block.0 == tier && block.1 < NOON + HOUR)
+            .unwrap();
+        let high = old.2 + window;
+        driver.compact(Some("a"), config, high).unwrap();
+        assert!(!world.state().objects.contains_key(&old.3));
+        let ask = || {
+            plan_of(
+                selector(ScopeKind::Recursive, "a"),
+                events(None, width != SECOND),
+                vec![],
+                width,
+            )
+        };
+        let cutoff = TimeRange::closed(old.2, old.2 + width).unwrap();
+        assert_eq!(
+            driver
+                .query(ask(), cutoff, config, high)
+                .unwrap()
+                .quality_count(),
+            0
+        );
+        drop(driver);
+        let corrected = NOON + window;
+        driver = world.open(small(LOGGED), corrected).unwrap();
+        let range = TimeRange::closed(NOON, NOON + HOUR).unwrap();
+        assert_eq!(
+            refusal(driver.query(ask(), range, config, corrected)),
+            QueryError::ResolutionUnavailable
+        );
+        if tier != "1h" {
+            let frame = driver
+                .query(
+                    plan_of(
+                        selector(ScopeKind::Recursive, "a"),
+                        events(None, true),
+                        vec![],
+                        HOUR,
+                    ),
+                    range,
+                    config,
+                    corrected,
+                )
+                .unwrap();
+            assert_eq!(frame.series_count(), 1);
+        }
+    }
+}
+
+#[test]
+fn backward_restart_after_a_week_in_the_future() {
+    let world = World::default();
+    let config = tiers();
+    let future = NOON + 365 * DAY;
+    let mut driver = world.open(small(LOGGED), future).unwrap();
+    for day in 0..=7 {
+        let ts = future + day * DAY;
+        send_event(&mut driver, ts, day + 1);
+        driver.compact(Some("a"), config, ts + HOUR).unwrap();
+    }
+    assert!(
+        world
+            .state()
+            .deleted
+            .keys()
+            .any(|key| key.starts_with("a/raw/"))
+    );
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), NOON).unwrap();
+    send(&mut driver, NOON, (2, 1), &[event(NOON + 1, "a/x", 2, 10)]);
+    let range = TimeRange::closed(NOON, NOON + SECOND).unwrap();
+    assert_eq!(
+        driver
+            .query(event_plan("a"), range, config, NOON)
+            .unwrap()
+            .event_count(),
+        1
+    );
+    let id = driver
+        .subscribe(
+            event_plan("a"),
+            TimeRange::live(NOON - SECOND),
+            config,
+            NOON,
+        )
+        .unwrap();
+    let history = driver.next_frame(id, NOON).unwrap().unwrap();
+    assert!((0..history.event_count()).any(|at| history.event_ts_ms(at) == Some(NOON + 1)));
+}
+
+#[test]
+fn backward_restart_at_every_expiry_write() {
+    let config = tiers();
+    for (at, loss) in [
+        (1, Loss::Nothing),
+        (1, Loss::Part),
+        (1, Loss::Answer),
+        (2, Loss::Nothing),
+        (2, Loss::Answer),
+    ] {
+        let world = World::default();
+        let mut driver = world.open(small(LOGGED), NOON).unwrap();
+        for (seq, ts) in [(1, NOON), (2, NOON + HOUR)] {
+            send_event(&mut driver, ts, seq);
+            driver.compact(Some("a"), config, ts + HOUR).unwrap();
+        }
+        let before = world.state().objects.clone();
+        world.state().writes.clear();
+        world.arm(Some(Fault {
+            at,
+            loss,
+            is_crash: true,
+        }));
+        assert!(
+            driver
+                .compact(Some("a"), config, NOON + 3 * HOUR + SECOND)
+                .is_err()
+        );
+        assert_eq!(world.state().writes[0], "a/expired");
+        if at == 1 || loss == Loss::Nothing {
+            assert_eq!(world.state().objects, before);
+        } else {
+            assert_eq!(world.state().objects.len(), before.len() - 1);
+        }
+        drop(driver);
+        world.arm(None);
+        let mut driver = world.open(small(LOGGED), NOON + HOUR).unwrap();
+        let range = TimeRange::closed(NOON, NOON + SECOND).unwrap();
+        let result = driver.query(event_plan("a"), range, config, NOON + HOUR);
+        if at == 1 && loss != Loss::Answer {
+            assert_eq!(result.unwrap().event_count(), 1);
+        } else {
+            assert_eq!(refusal(result), QueryError::ResolutionUnavailable);
+        }
+        drop(driver);
+        world.state().expired.get_mut("a/").unwrap().fill(0);
+        assert!(matches!(
+            world.open(small(LOGGED), NOON),
+            Err(DriverError::Store(StoreError::Corrupt))
+        ));
+    }
+}
+
+#[test]
+fn backward_restart_preserves_the_closest_gap_join_and_distant_islands() {
+    let config = CompactConfig {
+        fanout: 128,
+        max_inputs: 128,
+        ..tiers()
+    };
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOON).unwrap();
+    let mut sent = Vec::new();
+    // Only the first gap is shorter than a second. The 65th expired block
+    // forces precisely that gap to be filled, leaving even the next gap open.
+    for seq in 0..65 {
+        let ts = NOON
+            + if seq == 0 {
+                0
+            } else {
+                (seq - 1) * SECOND + 100
+            };
+        send_event(&mut driver, ts, seq + 1);
+        sent.push(ts);
+    }
+    let high = NOON + 4 * HOUR;
+    send_event(&mut driver, high, 66);
+    driver.compact(Some("a"), config, high).unwrap();
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), NOON + HOUR).unwrap();
+    for at in sent.into_iter().chain([NOON + 50]) {
+        let range = TimeRange::closed(at, at + 1).unwrap();
+        assert_eq!(
+            refusal(driver.query(event_plan("a"), range, config, NOON + HOUR)),
+            QueryError::ResolutionUnavailable
+        );
+    }
+    let gap = TimeRange::closed(NOON + 101, NOON + SECOND).unwrap();
+    assert_eq!(
+        driver
+            .query(event_plan("a"), gap, config, NOON + HOUR)
+            .unwrap()
+            .event_count(),
+        0
+    );
+    driver.delete_tenant("a", 1 << 20).unwrap();
+    assert!(!world.state().expired.contains_key("a/"));
+    assert_eq!(
+        driver
+            .query(
+                event_plan("a"),
+                TimeRange::closed(NOON, NOON + SECOND).unwrap(),
+                config,
+                NOON + HOUR
+            )
+            .unwrap()
+            .event_count(),
+        0
+    );
+}
+
+#[test]
+fn minutes_keep_the_hour_available_while_the_hour_writer_is_blocked() {
+    let config = CompactConfig {
+        raw_ms: 20 * MINUTE,
+        minute_ms: 2 * HOUR,
+        ..tiers()
+    };
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOON).unwrap();
+    send_event(&mut driver, NOON, 1);
+    send_event(&mut driver, NOON + 30 * MINUTE, 2);
+    driver
+        .compact(Some("a"), config, NOON + 31 * MINUTE)
+        .unwrap();
+    assert!(!blocks(&world).iter().any(|b| b.0 == "raw" && b.1 == NOON));
+    world.arm(Some(Fault {
+        at: 1,
+        loss: Loss::Nothing,
+        is_crash: false,
+    }));
+    assert!(driver.compact(Some("a"), config, NOON + HOUR).is_err());
+    assert!(!blocks(&world).iter().any(|b| b.0 == "1h"));
+    let range = TimeRange::closed(NOON, NOON + HOUR).unwrap();
+    let ask = || {
+        plan_of(
+            selector(ScopeKind::Recursive, "a"),
+            events(None, true),
+            vec![],
+            HOUR,
+        )
+    };
+    let frame = driver.query(ask(), range, config, NOON + HOUR).unwrap();
+    assert_eq!(Answer::of(&frame).total(), 2);
+    send_event(&mut driver, NOON + 2 * HOUR, 3);
+    let high = NOON + 4 * HOUR;
+    for _ in 0..2 {
+        driver.compact(Some("a"), config, high).unwrap();
+    }
+    assert!(
+        !blocks(&world)
+            .iter()
+            .any(|b| b.0 == "1m" && b.1 < NOON + HOUR)
+    );
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), high).unwrap();
+    let frame = driver.query(ask(), range, config, high).unwrap();
+    assert_eq!(
+        (frame.meta().resolution, Answer::of(&frame).total()),
+        (Resolution::OneHour, 2)
+    );
+}
+
+#[test]
+fn first_expiry_repairs_either_damaged_slot() {
+    let config = tiers();
+    for offset in [0, 4096] {
+        let world = World::default();
+        let mut driver = world.open(small(LOGGED), NOON).unwrap();
+        send_event(&mut driver, NOON, 1);
+        send_event(&mut driver, NOON + HOUR, 2);
+        drop(driver);
+        world.state().expired.get_mut("a/").unwrap()[offset] ^= 1;
+        let high = NOON + 4 * HOUR;
+        let mut driver = world.open(small(LOGGED), high).unwrap();
+        driver.compact(Some("a"), config, high).unwrap();
+        drop(driver);
+        assert!(!blocks(&world).iter().any(|b| b.0 == "raw" && b.1 == NOON));
+        let mut driver = world.open(small(LOGGED), NOON + HOUR).unwrap();
+        let range = TimeRange::closed(NOON, NOON + SECOND).unwrap();
+        assert_eq!(
+            refusal(driver.query(event_plan("a"), range, config, NOON + HOUR)),
+            QueryError::ResolutionUnavailable
+        );
+        // Destroy the newly written slot. The original empty one must still be valid.
+        world.state().expired.get_mut("a/").unwrap()[offset] ^= 1;
+        drop(driver);
+        world.open(small(LOGGED), NOON).unwrap();
+    }
+}
+
+#[test]
+fn a_rollup_across_a_clock_jump_must_not_expire_the_gap() {
+    let world = World::default();
+    let config = tiers();
+    let future = NOON + 365 * DAY;
+    let mut driver = world.open(small(LOGGED), NOON - DAY).unwrap();
+    send_event(&mut driver, NOON - DAY, 1);
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), future).unwrap();
+    send_event(&mut driver, future, 2);
+    driver.compact(Some("a"), config, future + HOUR).unwrap();
+    send_event(&mut driver, future + DAY, 3);
+    for _ in 0..2 {
+        driver
+            .compact(Some("a"), config, future + DAY + HOUR)
+            .unwrap();
+    }
+    assert!(world.state().deleted.keys().any(|k| k.starts_with("a/1m/")));
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), NOON).unwrap();
+    send(&mut driver, NOON, (2, 1), &[event(NOON, "a/x", 2, 4)]);
+    let ask = plan_of(
+        selector(ScopeKind::Recursive, "a"),
+        events(None, true),
+        vec![],
+        MINUTE,
+    );
+    let range = TimeRange::closed(NOON, NOON + MINUTE).unwrap();
+    let frame = driver.query(ask, range, config, NOON + 4 * HOUR).unwrap();
+    assert_eq!(Answer::of(&frame).total(), 1);
+}
+
+#[test]
+fn a_new_loss_does_not_hide_an_older_gap_in_the_same_rollup() {
+    let world = World::default();
+    let config = tiers();
+    let first = NOON + 10 * SECOND;
+    let second = NOON + 40 * SECOND;
+    let mut driver = world.open(small(LOGGED), NOON).unwrap();
+    send_event(&mut driver, first, 1);
+    send_event(&mut driver, second, 2);
+    driver.compact(Some("a"), config, NOON + MINUTE).unwrap();
+    send_event(&mut driver, NOON + HOUR, 3);
+    driver
+        .compact(Some("a"), config, first + config.raw_ms + SECOND)
+        .unwrap();
+    drop(driver);
+    assert!(blocks(&world).iter().any(|b| b.0 == "raw" && b.1 == second));
+    // An older server expired the first flush without writing a record.
+    world.state().expired.clear();
+    let range = TimeRange::closed(first, first + SECOND).unwrap();
+    for upgrade in [true, false] {
+        let mut driver = world.open(small(LOGGED), NOON + HOUR).unwrap();
+        assert_eq!(
+            refusal(driver.query(event_plan("a"), range, config, NOON + HOUR)),
+            QueryError::ResolutionUnavailable,
+        );
+        if upgrade {
+            driver
+                .compact(Some("a"), config, second + config.raw_ms + SECOND)
+                .unwrap();
+            assert!(!blocks(&world).iter().any(|b| b.0 == "raw" && b.1 == second));
+        }
+    }
+}
+
+// Each group is rolled up separately into a minute-tier block. At the hour
+// boundary they all go into the same hour block. Keep the raw flushes separate.
+fn before_upgrade(groups: &[&[u64]]) -> World {
+    let world = World::default();
+    let config = tiers();
+    let mut driver = world.open(small(LOGGED), NOON).unwrap();
+    let mut seq = 0;
+    for group in groups {
+        for ts in *group {
+            seq += 1;
+            send_event(&mut driver, *ts, seq);
+        }
+        driver
+            .compact(Some("a"), config, group.last().unwrap() + MINUTE)
+            .unwrap();
+    }
+    driver.compact(Some("a"), config, NOON + HOUR).unwrap();
+    let listing = blocks(&world);
+    assert_eq!(listing.iter().filter(|b| b.0 == "1m").count(), groups.len());
+    assert_eq!(listing.iter().filter(|b| b.0 == "1h").count(), 1);
+    assert_eq!(
+        listing.iter().filter(|b| b.0 == "raw").count(),
+        seq as usize
+    );
+    world
+}
+
+fn raw_after_restart(world: &World, now: u64, refused: &[u64], present: &[u64]) {
+    let mut driver = world.open(small(LOGGED), now).unwrap();
+    let mut read = |at| {
+        driver.query(
+            event_plan("a"),
+            TimeRange::closed(at, at + 1).unwrap(),
+            tiers(),
+            now,
+        )
+    };
+    for &at in refused {
+        assert_eq!(refusal(read(at)), QueryError::ResolutionUnavailable, "{at}");
+    }
+    for &at in present {
+        assert_eq!(read(at).unwrap().event_ts_ms(0), Some(at));
+    }
+}
+
+#[test]
+fn upgraded_minutes_locate_raw_gaps_more_precisely_than_the_hour() {
+    let first = NOON + 10 * SECOND;
+    let second = NOON + 10 * MINUTE + 10 * SECOND;
+    let third = second + 30 * SECOND;
+    let world = before_upgrade(&[&[first], &[second, third]]);
+    let config = tiers();
+    let restart = NOON + config.raw_ms + 5 * MINUTE;
+    let mut old = world.open(small(LOGGED), restart).unwrap();
+    old.compact(Some("a"), config, restart).unwrap();
+    drop(old);
+    world.state().expired.clear();
+    let high = second + config.raw_ms + SECOND;
+    let mut upgraded = world.open(small(LOGGED), high).unwrap();
+    upgraded.compact(Some("a"), config, high).unwrap();
+    drop(upgraded);
+    raw_after_restart(&world, restart, &[first, second], &[third]);
+    raw_after_restart(&world, NOON + config.raw_ms, &[first, second], &[third]);
+}
+
+#[test]
+fn upgraded_wide_minutes_preserve_an_earlier_gap_before_the_new_cutoff() {
+    let first = NOON + 10 * SECOND;
+    let lost = NOON + 7 * MINUTE + 10 * SECOND;
+    let second = NOON + 10 * MINUTE + 10 * SECOND;
+    let third = NOON + 29 * MINUTE + 10 * SECOND;
+    let world = before_upgrade(&[&[first, lost, second, third]]);
+    assert!(
+        blocks(&world)
+            .iter()
+            .any(|b| b.0 == "1m" && b.1 == NOON && b.2 == NOON + 30 * MINUTE)
+    );
+    let config = tiers();
+    let old_now = lost + config.raw_ms + SECOND;
+    world
+        .open(small(LOGGED), old_now)
+        .unwrap()
+        .compact(Some("a"), config, old_now)
+        .unwrap();
+    world.state().expired.clear();
+    let high = second + config.raw_ms + SECOND;
+    world
+        .open(small(LOGGED), high)
+        .unwrap()
+        .compact(Some("a"), config, high)
+        .unwrap();
+    raw_after_restart(
+        &world,
+        NOON + config.raw_ms + 5 * MINUTE,
+        &[lost, second],
+        &[third],
+    );
+}
+
+#[test]
+fn upgraded_separate_minutes_do_not_refuse_a_leased_raw_block() {
+    let first = NOON + 10 * SECOND;
+    let held = NOON + 8 * MINUTE;
+    let second = NOON + 10 * MINUTE + 10 * SECOND;
+    let world = before_upgrade(&[&[first], &[held]]);
+    let config = tiers();
+    let restart = NOON + config.raw_ms + 5 * MINUTE;
+    world
+        .open(small(LOGGED), restart)
+        .unwrap()
+        .compact(Some("a"), config, restart)
+        .unwrap();
+    world.state().expired.clear();
+    let mut driver = world.open(small(LOGGED), restart).unwrap();
+    let _lease = driver
+        .subscribe(event_plan("a"), TimeRange::live(held), config, restart)
+        .unwrap();
+    assert!(driver.engine().lease_count() > 0);
+    send(&mut driver, restart, (2, 1), &[event(second, "a/x", 2, 3)]);
+    driver.flush(restart).unwrap();
+    send(&mut driver, restart, (2, 2), &[event(restart, "a/x", 2, 4)]);
+    driver.flush(restart).unwrap();
+    driver
+        .compact(Some("a"), config, second + config.raw_ms + SECOND)
+        .unwrap();
+    drop(driver);
+    raw_after_restart(&world, restart, &[second], &[held]);
+}
+
+#[test]
+fn upgraded_hour_without_minutes_stops_at_the_raw_cutoff() {
+    let first = NOON + 10 * SECOND;
+    let second = NOON + 10 * MINUTE + 10 * SECOND;
+    let cutoff = second + SECOND;
+    let world = before_upgrade(&[&[first], &[second, cutoff]]);
+    // Model an old store whose minute window has already passed, reopened
+    // with a corrected clock. Only the hour can witness the first loss.
+    for (tier, start, _, key) in blocks(&world) {
+        if (tier == "1m" && start == NOON) || (tier == "raw" && start == first) {
+            world.state().objects.remove(&key).unwrap();
+        }
+    }
+    world.state().expired.clear();
+    let config = tiers();
+    let high = cutoff + config.raw_ms;
+    world
+        .open(small(LOGGED), high)
+        .unwrap()
+        .compact(Some("a"), config, high)
+        .unwrap();
+    raw_after_restart(
+        &world,
+        NOON + config.raw_ms,
+        &[first, second, cutoff - 1],
+        &[cutoff],
+    );
+    raw_after_restart(&world, high, &[], &[cutoff]);
+}
+
+#[test]
+fn upgraded_later_loss_can_intersect_a_previously_untouched_rollup() {
+    let earlier = NOON + MINUTE + 10 * SECOND;
+    let lost = NOON + 10 * MINUTE + 10 * SECOND;
+    let second = lost + 30 * SECOND;
+    let latest = NOON + 20 * MINUTE;
+    let world = before_upgrade(&[&[earlier], &[lost, second], &[latest]]);
+    // The earlier block was held across the old deletion. The clock then
+    // moves back so the old gap is still inside the window at the first loss.
+    let key = blocks(&world)
+        .into_iter()
+        .find(|b| b.0 == "raw" && b.1 == lost)
+        .unwrap()
+        .3;
+    world.state().objects.remove(&key).unwrap();
+    world.state().expired.clear();
+    let config = tiers();
+    let restart = NOON + config.raw_ms + 5 * MINUTE;
+    for high in [restart, second + config.raw_ms + SECOND] {
+        world
+            .open(small(LOGGED), high)
+            .unwrap()
+            .compact(Some("a"), config, high)
+            .unwrap();
+        raw_after_restart(&world, restart, &[lost], &[latest]);
+    }
+}
+
+#[test]
+fn upgraded_minutes_stop_at_the_cutoff_inside_an_incomplete_hour() {
+    let first = NOON + 10 * SECOND;
+    let second = NOON + 10 * MINUTE;
+    let cutoff = second + MINUTE;
+    let world = before_upgrade(&[&[first], &[second], &[cutoff]]);
+    let config = tiers();
+    let mut driver = world.open(small(LOGGED), NOON + 2 * HOUR).unwrap();
+    send(
+        &mut driver,
+        NOON + 2 * HOUR,
+        (2, 1),
+        &[event(NOON + 2 * HOUR, "a/x", 2, 4)],
+    );
+    driver.flush(NOON + 2 * HOUR).unwrap();
+    let old_now = NOON + config.minute_ms + 5 * MINUTE;
+    for _ in 0..2 {
+        driver.compact(Some("a"), config, old_now).unwrap();
+    }
+    drop(driver);
+    world.state().expired.clear();
+    let high = cutoff + config.minute_ms;
+    let mut driver = world.open(small(LOGGED), high).unwrap();
+    driver.compact(Some("a"), config, high).unwrap();
+    let read = |driver: &mut StoreDriver, at, now| {
+        driver.query(
+            plan_of(
+                selector(ScopeKind::Recursive, "a"),
+                events(None, true),
+                vec![],
+                MINUTE,
+            ),
+            TimeRange::closed(at, at + MINUTE).unwrap(),
+            config,
+            now,
+        )
+    };
+    assert_eq!(
+        Answer::of(&read(&mut driver, cutoff, high).unwrap()).total(),
+        1
+    );
+    drop(driver);
+    let restart = NOON + config.minute_ms;
+    let mut driver = world.open(small(LOGGED), restart).unwrap();
+    for at in [NOON, second] {
+        assert_eq!(
+            refusal(read(&mut driver, at, restart)),
+            QueryError::ResolutionUnavailable
+        );
+    }
+    assert_eq!(
+        Answer::of(&read(&mut driver, cutoff, restart).unwrap()).total(),
+        1
+    );
+}

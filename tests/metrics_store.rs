@@ -1530,12 +1530,16 @@ fn damage_is_refused_and_never_cut_off() {
         (last, at) = (at, record.next);
     }
     let published = world.state().objects.clone();
+    // Restore the entire published partition. Replaying a torn log on a
+    // current store should not also measure migration of an old directory.
+    let expired = world.state().expired.clone();
     for len in last..whole[log].len() {
         let world = World::default();
         let mut files = whole.clone();
         files.get_mut(log).unwrap().truncate(len);
         world.state().files = files;
         world.state().objects = published.clone();
+        world.state().expired = expired.clone();
         let driver = recover(&world).unwrap();
         assert_eq!(
             (driver.engine().logged(), driver.engine().covered()),

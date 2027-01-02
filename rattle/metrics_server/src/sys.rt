@@ -178,6 +178,57 @@ impl Directory {
         Self::contents(&file)
     }
 
+    /// The retention record has a fixed size. Check the open descriptor before
+    /// allocating or writing, including that a hard link cannot alias another file.
+    #[partial]
+    #[unconfined]
+    fn expired(&self, writing: bool) -> Result<Descriptor, Errno> {
+        let base = CLOSE_ON_EXEC | NO_TERMINAL | NONBLOCK | NO_FOLLOW;
+        let flags = if writing { base | WRITE_ONLY } else { base };
+        let file = Descriptor::of(linux::openat(self.number(), Name::new(&["expired"])?.bytes(), flags, 0))?;
+        let mut status = [0; 144];
+        check(linux::fstat(file.number(), &mut status))?;
+        let mode = u16::from_le_bytes([status[24], status[25]]);
+        let links = u64::from_le_bytes(status.get(16..24).ok_or(INVALID)?.try_into().map_err(|_| INVALID)?);
+        if mode & 0o170000 != 0o100000 || links != 1 || check(linux::lseek(file.number(), 0, 2))? != metrics_store::expiry::SIZE { return Err(INVALID); }
+        Ok(file)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn read_expired(&self) -> Result<Vec<u8>, Errno> {
+        let file = self.expired(false)?;
+        // After a process crash a complete slot may still be dirty in the page
+        // cache. A later prune covered by that slot need not write it again.
+        check(linux::fsync(file.number()))?;
+        Self::contents(&file)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn write_expired(&self, offset: usize, bytes: &[u8]) -> Result<(), Errno> {
+        if (offset != 0 && offset != metrics_store::expiry::SLOT) || bytes.len() != metrics_store::expiry::SLOT { return Err(INVALID); }
+        let file = self.expired(true)?;
+        check(linux::lseek(file.number(), offset, 0))?;
+        file.store(bytes)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn allocate_expired(&self, staged: &str, initial: &[u8]) -> Result<(), Errno> {
+        let file = self.create(staged)?;
+        let mut cleanup = Ok(());
+        do {
+            write_all(file.number(), &[0; metrics_store::expiry::SIZE])?;
+            check(linux::lseek(file.number(), 0, 0))?;
+            file.store(initial)?;
+            match self.link(staged, "expired") { Ok(()) | Err(EXISTS) => {} Err(error) => return Err(error) }
+        } finally {
+            cleanup = self.remove(staged).map(|_| ());
+        }
+        cleanup
+    }
+
     /// Block reads run outside the writer and may block on storage.
     #[partial]
     #[unconfined]

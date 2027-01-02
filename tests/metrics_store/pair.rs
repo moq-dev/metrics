@@ -164,6 +164,7 @@ struct Collector {
 impl Collector {
     fn new(rng: &mut Rng, mode: DurabilityMode) -> Self {
         let world = World::seeded(rng);
+        world.state().check_fresh_expiry = true;
         let driver = world.open(small(mode), START).unwrap();
         Self {
             hit: Hit::default(),
@@ -315,7 +316,10 @@ impl Collector {
                 self.arm(rng);
             }
             let failures = self.world.state().failures;
-            match self.world.open(small(self.mode), now_ms) {
+            // Recover on either side of the previous wall time. Advance to the
+            // sender's time on the usual next tick, independently on each peer.
+            let back = self.next as u64 * SECOND % MINUTE;
+            match self.world.open(small(self.mode), now_ms - back) {
                 // A log that it couldn't remove waits for the next flush, unless that was its end.
                 Ok(driver) if !self.world.is_down() => {
                     self.driver = Some(driver);
@@ -482,6 +486,58 @@ impl Collector {
         }
     }
 
+    /// The senders give every event a unique sequence number. Read the remaining
+    /// raw files independently to classify a sent event as expired. Check both
+    /// sides of a backward restart without consulting the store's expiry file.
+    fn rewind(&mut self, now_ms: u64) -> usize {
+        let present: BTreeSet<_> = self
+            .world
+            .stored()
+            .events
+            .keys()
+            .map(|entry| entry.5)
+            .collect();
+        let mut expired = 0;
+        let mut current = false;
+        for sent in &self.all {
+            let Sent::Event((scope, _, _, seq), ts, _) = sent else {
+                continue;
+            };
+            let missing = !present.contains(seq);
+            if !missing && (current || *ts < now_ms - tiers().raw_ms) {
+                continue;
+            }
+            let ask = Question {
+                scope: ScopeKind::Recursive,
+                prefix: if scope.starts_with('a') { "a" } else { "b" },
+                ask: What::Events,
+                every_ms: SECOND,
+                start_ms: *ts,
+                end_ms: Some(ts + 1),
+                code: None,
+            };
+            let earlier = *ts + 1;
+            let mut reopened = self.world.open(small(self.mode), earlier).unwrap();
+            let answer = reopened.query(ask.plan(), ask.range(), tiers(), earlier);
+            if missing {
+                assert_eq!(
+                    refusal(answer),
+                    QueryError::ResolutionUnavailable,
+                    "{ask:?}"
+                );
+                expired += 1;
+            } else {
+                assert_eq!(
+                    Answer::of(&answer.unwrap()),
+                    ask.answer(&self.all),
+                    "{ask:?}"
+                );
+                current = true;
+            }
+        }
+        expired
+    }
+
     fn follow(&mut self, rng: &mut Rng, now_ms: u64) {
         let question = Question {
             scope: ScopeKind::Recursive,
@@ -537,6 +593,7 @@ impl Collector {
 fn two_collectors_owe_what_they_acknowledged(name: &'static str, mode: DurabilityMode) {
     let mut hits = [Hit::default(), Hit::default()];
     let mut both_lost = 0;
+    let mut expired = 0;
     fuzz::cases(name, CASES, |rng| {
         let mut senders = Senders::default();
         let mut pair = [Collector::new(rng, mode), Collector::new(rng, mode)];
@@ -623,6 +680,7 @@ fn two_collectors_owe_what_they_acknowledged(name: &'static str, mode: Durabilit
             collector.compact(now_ms);
             assert!(collector.check(None, now_ms));
             collector.check_blocks(now_ms);
+            expired += collector.rewind(now_ms);
             // All generations of every block at once.
             collector.world.show_deleted();
             assert!(collector.check(None, now_ms));
@@ -643,6 +701,7 @@ fn two_collectors_owe_what_they_acknowledged(name: &'static str, mode: Durabilit
     eprintln!("{hits:?} both_lost={both_lost}");
     // A few cases or a single one can't reach everything.
     if std::env::var("METRICS_FUZZ_SEED").is_err() && fuzz::iterations(CASES) >= CASES {
+        assert!(expired > 0, "no backward restart crossed an expiry");
         for hit in &hits {
             assert!(hit.all(mode).iter().all(|count| *count >= 5), "{hits:?}");
         }

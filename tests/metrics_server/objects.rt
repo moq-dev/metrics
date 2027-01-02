@@ -95,6 +95,7 @@ fn run() -> Result<(), Errno> {
     confine::confine(&data, &certificates, false)?;
     if !confine::is_confined(&data) { return Err(INVALID); }
     if let Ok(root) = data.child("append") { return append(&root); }
+    if let Ok(root) = data.child("expiry") { return expiry(&root); }
     journal(&data)?;
     let log = Log::open(data.child("log")?)?;
     let objects = Objects::open(data.child("blocks")?)?;
@@ -148,6 +149,63 @@ fn append(root: &Directory) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Drive the compiled writer and compaction worker under explicit clock readings.
+/// No system clock changes and no background thread races with fault injection.
+#[partial]
+#[unconfined]
+fn expiry(root: &Directory) -> Result<(), Errno> {
+    let mut settings = Vec::new();
+    for (name, value) in [("listen", "127.0.0.1:0"), ("data-dir", "data"), ("cert-dir", "certs"), ("durability", "ha-micro-block"), ("ha-confirmed", "true")] {
+        settings.try_push((join(&[name])?, join(&[value])?)).map_err(|_| INVALID)?;
+    }
+    let config = metrics_server_core::config::ServerConfig::read(&settings).map_err(|_| INVALID)?;
+    let tiers = config.compact;
+    let start = 1_699_920_000_000_u64;
+    let hour = 3_600_000_u64;
+    let bell = crate::net::Bell::new()?;
+    let mut rest = crate::net::Rest::new(&bell)?;
+    let open = |time: u64| crate::store::Store::open(&config, root, (time, 2), metrics_server_core::clock::Reading::new(time, 0)).map_err(|_| INVALID);
+    for time in [start + 30_000, start + 2 * hour + 30_000] {
+        let store = open(time)?;
+        let load = crate::soak::Load { series: 4, tenants: 1, every_ms: 100, seconds: 0, ago_seconds: 0, has_reader: false };
+        let envelope = crate::soak::tick_of(load, time / 100).map_err(|_| INVALID)?;
+        let mut held = store.take();
+        held.engine.store_mut().apply(time, &envelope).map_err(|_| INVALID)?;
+        store.give(held);
+        store.finish().map_err(|_| INVALID)?;
+        drop(store);
+        if time < start + hour {
+            let store = open(start + hour)?;
+            crate::compaction::Compaction::new(tiers).round(&store, &mut rest);
+            if store.health().1.is_some() { return Err(INVALID); }
+        }
+    }
+    tell::report(&["before expiry"]);
+    for (window, step) in [(tiers.raw_ms, 1000_u64), (tiers.minute_ms, 60_000), (tiers.hour_ms, hour)] {
+        let now = start.checked_add(window).ok_or(INVALID)?;
+        let store = open(now.checked_add(hour).ok_or(INVALID)?)?;
+        let before = store.objects().list("", None)?;
+        crate::compaction::Compaction::new(tiers).round(&store, &mut rest);
+        if let Some(fault) = store.health().1 {
+            let after = store.objects().list("", None)?;
+            let removed = before.iter().any(|name| !after.contains(name));
+            tell::report(&[fault.explain().as_str(), if removed { " freed space" } else { " deleted nothing" }]);
+            return Ok(());
+        }
+        drop(store);
+
+        let store = open(now)?;
+        let mut held = store.take();
+        let scan = metrics_store::RawScan::new(metrics_core::Grant::Root, None, None, Vec::new(), step, step, metrics_store::RawOperator::Increase).map_err(|_| INVALID)?;
+        let range = metrics_core::TimeRange::closed(start, start + hour).ok_or(INVALID)?;
+        let id = held.engine.store_mut().open_scan(scan, range, tiers, now).map_err(|_| INVALID)?;
+        let answer = held.offer(&store, id);
+        store.give(held);
+        if !matches!(answer, Err(crate::fault::Fault::Query(metrics_query::QueryError::ResolutionUnavailable))) { return Err(INVALID); }
+    }
+    tell::report(&["refused all three expired tiers"]);
+    Ok(())
+}
 /// Feed SDK frames to the live server before its first query. Only this
 /// test binary reads the fixture. Production reopens its log after a crash.
 #[partial]

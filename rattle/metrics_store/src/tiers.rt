@@ -124,7 +124,7 @@ pub(crate) fn choose(blocks: &[Block], members: &[usize], wanted: Resolution, is
 
 /// Whether a coarser block of the range has sources that a tier and the finer ones lack by now, though the tier still
 /// keeps that time. Then they can't answer for it.
-pub(crate) fn is_lacking(blocks: &[Block], members: &[usize], wanted: Resolution, range: &TimeRange, from_ms: u64) -> Result<bool, QueryError> {
+pub(crate) fn is_lacking(blocks: &[Block], members: &[usize], wanted: Resolution, range: &TimeRange, from_ms: u64, until_ms: u64) -> Result<bool, QueryError> {
     let members = visible(blocks, members)?;
     let mut all = Provenance::empty();
     for at in &members {
@@ -134,7 +134,10 @@ pub(crate) fn is_lacking(blocks: &[Block], members: &[usize], wanted: Resolution
     let all = all.joined().map_err(of_compact)?;
     for at in &members {
         let block = block(blocks, *at)?;
-        let is_kept = block.resolution() > wanted && block.overlaps(range) && block.index.meta().start_ms() >= from_ms;
+        // A rollup crossing a cutoff or a recorded loss can be missing
+        // sources outside the query. It cannot establish a gap inside it.
+        let (start, end) = block.index.time_range();
+        let is_kept = block.resolution() > wanted && block.overlaps(range) && start >= from_ms && end <= until_ms;
         if is_kept && !all.covers(&block.provenance) { return Ok(true); }
     }
     Ok(false)

@@ -292,7 +292,8 @@ impl World {
             self.objects.insert(key, block);
         }
         let leased = self.store.leased().unwrap();
-        for at in compactor.expired(self.now, &leased).unwrap() {
+        let expiry = compactor.expired(self.now, &leased, &self.store).unwrap();
+        for at in expiry.recorded(&mut self.store).unwrap() {
             self.objects.remove(compactor.key(at).unwrap());
         }
     }

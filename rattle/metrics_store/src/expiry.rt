@@ -1,0 +1,310 @@
+//! Losses in a partition, independent of the checkpoint and of the next start's clock.
+
+use metrics_block::{BlockHash, Resolution};
+use metrics_block::digest::crc32c;
+use metrics_compact::BlockInfo;
+use metrics_compact::retain::{Retention, surviving};
+use metrics_core::TimeRange;
+use crate::codec::{Fields, of_block, put_raw, put_u32, put_u64};
+use crate::engine::Engine;
+use crate::error::StoreError;
+use crate::staged::of_compact;
+use crate::table::Table;
+
+/// Three lists of 64 pairs take 3072 bytes, leaving room for the header and CRC.
+const LIMIT: usize = 64;
+pub const SLOT: usize = 4096;
+pub const SIZE: usize = SLOT * 2;
+const TIERS: [Resolution; 3] = [Resolution::Raw, Resolution::OneMinute, Resolution::OneHour];
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+struct Span { start: u64, end: u64 }
+
+/// Carry one pending interval. Emit the earlier interval only if there is a gap.
+fn combine(a: Span, b: Span) -> (Option<Span>, Span)
+    ensures {
+        (t : ℕ) → specs.inside a t || specs.inside b t ≡ true
+        → specs.emitted result.0 t || specs.inside result.1 t ≡ true
+    }
+{
+    if a.end < b.start { return (Some(a), b); }
+    if b.end < a.start { return (Some(b), a); }
+    (None, Span { start: a.start.min(b.start), end: a.end.max(b.end) })
+}
+
+/// The same operation inserts a real loss and fills a gap when the slot is full.
+fn insert(spans: &[Span], extra: Span) -> Result<Vec<Span>, StoreError>
+    ensures {
+        (out : _) → result ≡ Ok out → (t : ℕ) → specs.inside extra t || specs.recorded spans.now t ≡ true
+        → specs.recorded out t ≡ true
+    }
+{
+    let mut out = Vec::new();
+    out.try_reserve_exact(spans.len().saturating_add(1)).map_err(|_| StoreError::Allocation)?;
+    let mut pending = extra;
+    for span in spans {
+        let (emit, next) = combine(pending, *span);
+        if let Some(done) = emit { out.try_push(done).map_err(|_| StoreError::Allocation)?; }
+        pending = next;
+    }
+    out.try_push(pending).map_err(|_| StoreError::Allocation)?;
+    Ok(out)
+}
+
+fn bounded(spans: &[Span], extra: Span) -> Result<Vec<Span>, StoreError>
+    ensures {
+        (out : _) → result ≡ Ok out → (t : ℕ) → specs.inside extra t || specs.recorded spans.now t ≡ true
+        → specs.recorded out t ≡ true
+    }
+{
+    let out = insert(spans, extra)?;
+    if out.len() <= LIMIT { return Ok(out); }
+    let mut gap = Span { start: 0, end: u64::MAX };
+    let mut last = out.first().ok_or(StoreError::Invalid)?.end;
+    for span in out.iter().skip(1) {
+        if span.start.saturating_sub(last) < gap.end.saturating_sub(gap.start) { gap = Span { start: last, end: span.start }; }
+        last = span.end;
+    }
+    insert(&out, gap)
+}
+
+#[derive(Drop)]
+pub struct Expired {
+    generation: u64,
+    raw: Vec<Span>,
+    minutes: Vec<Span>,
+    hours: Vec<Span>,
+}
+
+fn overlaps(spans: &[Span], block: &BlockInfo) -> bool {
+    spans.iter().any(|span| span.start < block.end_ms && block.start_ms < span.end)
+}
+
+impl Expired {
+    fn empty(generation: u64) -> Expired {
+        Expired { generation, raw: Vec::new(), minutes: Vec::new(), hours: Vec::new() }
+    }
+
+    fn spans(&self, tier: Resolution) -> &[Span] {
+        match tier { Resolution::Raw => &self.raw, Resolution::OneMinute => &self.minutes, Resolution::OneHour => &self.hours }
+    }
+
+    fn list(&mut self, tier: Resolution) -> &mut Vec<Span> {
+        match tier { Resolution::Raw => &mut self.raw, Resolution::OneMinute => &mut self.minutes, Resolution::OneHour => &mut self.hours }
+    }
+
+    fn add(&mut self, tier: Resolution, span: Span) -> Result<(), StoreError> {
+        let spans = self.list(tier);
+        *spans = bounded(spans, span)?;
+        Ok(())
+    }
+
+    /// The loss-free interval containing the query, if any. A rollup crossing
+    /// either edge can lack sources outside the query, just as at a normal cutoff.
+    fn intact(&self, tier: Resolution, range: TimeRange, now: u64) -> Option<(u64, u64)> {
+        let (start, end) = (range.start_ms(), range.end_ms().unwrap_or(now));
+        let mut from = 0;
+        for span in self.spans(tier) {
+            if span.end <= start { from = span.end; continue; }
+            if start < end && span.start < end { return None; }
+            return Some((from, span.start));
+        }
+        Some((from, u64::MAX))
+    }
+
+    fn collect(&mut self, old: &Expired, blocks: &[BlockInfo], gone: &[usize], retention: Retention, now_ms: u64) -> Result<(), StoreError> {
+        for tier in TIERS {
+            let kept = surviving(blocks, gone, tier).map_err(of_compact)?;
+            let mut lost = false;
+            for at in gone {
+                let block = blocks.get(*at).ok_or(StoreError::Invalid)?;
+                if let Some((start, end)) = kept.loss(block).map_err(of_compact)? {
+                    self.add(tier, Span { start, end })?;
+                    lost = true;
+                }
+            }
+            if !lost || tier == Resolution::OneHour { continue; }
+
+            // An older writer could have removed sources without recording the
+            // loss. Only consider evidence that predates this entire decision.
+            let cutoff = now_ms.saturating_sub(retention.window_ms(tier));
+            let before = surviving(blocks, &[], tier).map_err(of_compact)?;
+            let mut minutes = None;
+            for block in blocks {
+                if block.resolution <= tier || overlaps(old.spans(tier), block) || before.covers(block) { continue; }
+                if tier == Resolution::Raw && block.resolution == Resolution::OneHour {
+                    // Let the minutes locate a raw gap more precisely if possible.
+                    if minutes.is_none() { minutes = Some(surviving(blocks, &[], Resolution::OneMinute).map_err(of_compact)?); }
+                    if minutes.as_ref().ok_or(StoreError::Invalid)?.covers(block) { continue; }
+                }
+                // A rollup inside the window remains a provenance witness unless
+                // a new loss intersects it. Outside, stop exactly at the cutoff.
+                let start = block.start_ms;
+                let end = if start < cutoff { block.end_ms.min(cutoff) }
+                    else if overlaps(self.spans(tier), block) { block.end_ms }
+                    else { continue; };
+                self.add(tier, Span { start, end })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fixed length including padding. Never treat a zeroed slot as a valid empty record.
+    fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(SLOT).map_err(|_| StoreError::Allocation)?;
+        put_raw(&mut out, b"EXP1")?;
+        put_u64(&mut out, self.generation)?;
+        for tier in TIERS {
+            let spans = self.spans(tier);
+            if spans.len() > LIMIT { return Err(StoreError::Limit); }
+            put_u32(&mut out, spans.len() as u32)?;
+            for span in spans { put_u64(&mut out, span.start)?; put_u64(&mut out, span.end)?; }
+        }
+        out.try_resize(SLOT - 4, 0).map_err(|_| StoreError::Allocation)?;
+        let crc = crc32c(&out);
+        put_u32(&mut out, crc)?;
+        Ok(out)
+    }
+
+    fn decode(bytes: &[u8], slot: usize) -> Result<Expired, StoreError> {
+        let mut input = Fields::new(bytes);
+        let body = input.raw(SLOT - 4)?;
+        if crc32c(body) != input.u32()? { return Err(StoreError::Corrupt); }
+        input.finish()?;
+        let mut fields = Fields::new(body);
+        if fields.raw(4)? != b"EXP1" { return Err(StoreError::Corrupt); }
+        let generation = fields.u64()?;
+        if generation % 2 != slot as u64 { return Err(StoreError::Corrupt); }
+        let mut out = Expired::empty(generation);
+        for tier in TIERS {
+            let spans = out.list(tier);
+            let count = fields.u32()? as usize;
+            if count > LIMIT || (generation == 0 && count != 0) { return Err(StoreError::Corrupt); }
+            for _ in 0..count {
+                let span = Span { start: fields.u64()?, end: fields.u64()? };
+                if span.start >= span.end || spans.last().map_or(false, |prev| prev.end >= span.start) { return Err(StoreError::Corrupt); }
+                spans.try_push(span).map_err(|_| StoreError::Allocation)?;
+            }
+        }
+        if fields.rest().iter().any(|byte| *byte != 0) { return Err(StoreError::Corrupt); }
+        Ok(out)
+    }
+
+    /// A failed allocation must never select an older generation.
+    pub fn open(bytes: &[u8]) -> Result<Expired, StoreError> {
+        if bytes.len() != SIZE { return Err(StoreError::Corrupt); }
+        let (a, b) = bytes.split_at_checked(SLOT).ok_or(StoreError::Corrupt)?;
+        match (Expired::decode(a, 0), Expired::decode(b, 1)) {
+            (Ok(first), Ok(second)) => Ok(if first.generation > second.generation { first } else { second }),
+            (Ok(one), Err(StoreError::Corrupt)) | (Err(StoreError::Corrupt), Ok(one)) => Ok(one),
+            (Err(StoreError::Allocation), _) | (_, Err(StoreError::Allocation)) => Err(StoreError::Allocation),
+            _ => Err(StoreError::Corrupt),
+        }
+    }
+
+    pub fn initial() -> Result<Vec<u8>, StoreError> {
+        let mut out = Expired::empty(0).encode()?;
+        put_raw(&mut out, &Expired::empty(1).encode()?)?;
+        Ok(out)
+    }
+}
+
+/// Before authorizing a deletion, pass the encoded slot through the actual reader.
+/// Even a future writer change cannot silently narrow what that reader remembers.
+fn same_record(expected: &Expired, decoded: &Expired) -> bool
+    ensures { result ≡ true → expected.now ≡ decoded.now }
+{
+    expected.generation == decoded.generation && same(&expected.raw, &decoded.raw)
+        && same(&expected.minutes, &decoded.minutes) && same(&expected.hours, &decoded.hours)
+}
+
+fn same(a: &[Span], b: &[Span]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    match (a, b) {
+        ([], []) => true,
+        ([x, xs @ ..], [y, ys @ ..]) => x.start == y.start && x.end == y.end && same(xs, ys),
+        _ => false,
+    }
+}
+
+fn digest(prefix: &str) -> Result<BlockHash, StoreError> { BlockHash::of(prefix.as_bytes()).map_err(of_block) }
+
+/// Snapshot at the cut. None means the tier has a loss in the query.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Intact { raw: Option<(u64, u64)>, minutes: Option<(u64, u64)>, hours: Option<(u64, u64)> }
+
+impl Intact {
+    pub(crate) fn at(&self, tier: Resolution) -> Option<(u64, u64)> {
+        match tier { Resolution::Raw => self.raw, Resolution::OneMinute => self.minutes, Resolution::OneHour => self.hours }
+    }
+
+    pub(crate) fn all() -> Intact {
+        let all = Some((0, u64::MAX));
+        Intact { raw: all, minutes: all, hours: all }
+    }
+
+    pub(crate) fn of(record: &Expired, range: TimeRange, now: u64) -> Intact {
+        Intact {
+            raw: record.intact(Resolution::Raw, range, now),
+            minutes: record.intact(Resolution::OneMinute, range, now),
+            hours: record.intact(Resolution::OneHour, range, now),
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Update { prefix: String, id: BlockHash, record: Expired, bytes: Vec<u8> }
+
+/// The host must make the requested write durable before calling recorded.
+/// Keep the previous generation until then, even when sync failed after a full write.
+#[derive(Drop)]
+pub struct Expiry { update: Option<Update>, gone: Vec<usize> }
+
+impl Expiry {
+    pub(crate) fn prepare(engine: &Engine, prefix: String, blocks: &[BlockInfo], gone: Vec<usize>, retention: Retention, now_ms: u64) -> Result<Expiry, StoreError> {
+        if gone.is_empty() { return Ok(Expiry { update: None, gone }); }
+        let id = digest(prefix.as_str())?;
+        let empty = Expired::empty(1);
+        let old = engine.expired.get(id).unwrap_or(&empty);
+        let mut record = Expired::empty(old.generation);
+        for tier in TIERS {
+            record.list(tier).try_extend_from_copies(old.spans(tier)).map_err(|_| StoreError::Allocation)?;
+        }
+        record.collect(old, blocks, &gone, retention, now_ms)?;
+        if same_record(old, &record) { return Ok(Expiry { update: None, gone }); }
+        record.generation = old.generation.checked_add(1).ok_or(StoreError::Limit)?;
+        let bytes = record.encode()?;
+        let decoded = Expired::decode(&bytes, (record.generation % 2) as usize)?;
+        if !same_record(&record, &decoded) { return Err(StoreError::Invalid); }
+        Ok(Expiry { update: Some(Update { prefix, id, record, bytes }), gone })
+    }
+
+    pub fn write(&self) -> Option<(&str, usize, &[u8])> {
+        let update = self.update.as_ref()?;
+        Some((update.prefix.as_str(), (update.record.generation % 2) as usize * SLOT, &update.bytes))
+    }
+
+    pub fn recorded(self, engine: &mut Engine) -> Result<Vec<usize>, StoreError> {
+        if let Some(update) = self.update {
+            let previous = engine.expired.get(update.id).map_or(1, |record| record.generation);
+            if previous.checked_add(1) != Some(update.record.generation) { return Err(StoreError::Invalid); }
+            engine.expired.insert(update.id, update.record)?;
+        }
+        Ok(self.gone)
+    }
+}
+
+pub(crate) fn load(records: &mut Table<Expired>, prefix: &str, bytes: &[u8]) -> Result<(), StoreError> {
+    let record = Expired::open(bytes)?;
+    // Only the usual initial state is implicit. If slot 1 was damaged, the
+    // first loss after recovering slot 0 is itself a generation 1 record.
+    if !same_record(&record, &Expired::empty(1)) { records.insert(digest(prefix)?, record)?; }
+    Ok(())
+}
+
+pub(crate) fn clear(records: &mut Table<Expired>, prefix: &str) -> Result<(), StoreError> {
+    if let Some(record) = records.get_mut(digest(prefix)?) { *record = Expired::empty(1); }
+    Ok(())
+}

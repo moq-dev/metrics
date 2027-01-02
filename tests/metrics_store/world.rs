@@ -55,6 +55,8 @@ pub struct Fault {
 pub struct State {
     pub files: BTreeMap<String, Vec<u8>>,
     pub objects: BTreeMap<String, Vec<u8>>,
+    pub expired: BTreeMap<String, Vec<u8>>,
+    pub check_fresh_expiry: bool,
     /// Every block that was deleted. An object store may show one again after a crash.
     pub deleted: BTreeMap<String, Vec<u8>>,
     /// Successful requests and response sizes, including whole reads.
@@ -73,6 +75,107 @@ pub struct State {
 }
 
 impl State {
+    // For small fresh simulations only. Expand the footers into plain cursor
+    // sets, independently of the store's provenance and interval algorithms.
+    pub fn check_expiry(
+        &self,
+        compactor: &store::Compactor,
+        gone: &[usize],
+        written: Option<usize>,
+    ) {
+        if !self.check_fresh_expiry || gone.is_empty() {
+            return;
+        }
+        #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+        enum Source {
+            Ring(u128, u64),
+            Import(u128, u128),
+        }
+        let mut listing = Vec::new();
+        for at in 0..compactor.len() {
+            let key = compactor.key(at).unwrap();
+            let bytes = &self.objects[key];
+            let index = block::Index::open(bytes, bytes.len() as u64).unwrap();
+            let cursors: BTreeSet<_> = (0..)
+                .map_while(|i| index.cursor_span(i))
+                .flat_map(|span| {
+                    (span.min_cursor..=span.max_cursor)
+                        .map(move |cursor| Source::Ring(span.ring_epoch, cursor))
+                })
+                .chain(
+                    (0..)
+                        .map_while(|i| index.import_batch_hash(i))
+                        .map(|hash| Source::Import(hash.high, hash.low)),
+                )
+                .collect();
+            let tier = match index.resolution() {
+                block::Resolution::Raw => 0,
+                block::Resolution::OneMinute => 1,
+                block::Resolution::OneHour => 2,
+            };
+            listing.push((tier, index.time_range(), cursors));
+        }
+        let key = compactor.key(0).unwrap();
+        let prefix = &key[..=key.find('/').unwrap()];
+        let file = &self.expired[prefix];
+        let slot = |offset: usize| {
+            let mut bytes = &file[offset + 12..offset + 4092];
+            fn take<const N: usize>(bytes: &mut &[u8]) -> [u8; N] {
+                let (value, rest) = bytes.split_first_chunk().unwrap();
+                *bytes = rest;
+                *value
+            }
+            let mut spans = [Vec::new(), Vec::new(), Vec::new()];
+            for tier in &mut spans {
+                let n = u32::from_le_bytes(take(&mut bytes));
+                for _ in 0..n {
+                    let start = u64::from_le_bytes(take(&mut bytes));
+                    let end = u64::from_le_bytes(take(&mut bytes));
+                    tier.push((start, end));
+                }
+            }
+            spans
+        };
+        let latest = written.unwrap_or_else(|| {
+            [0, 4096]
+                .into_iter()
+                .filter(|&at| {
+                    block::crc32c(&file[at..at + 4092]).to_le_bytes() == file[at + 4092..at + 4096]
+                })
+                .max_by_key(|&at| u64::from_le_bytes(file[at + 4..at + 12].try_into().unwrap()))
+                .unwrap()
+        });
+        let mut expected = slot(written.map_or(latest, |at| 4096 - at));
+        for (tier, spans) in expected.iter_mut().enumerate() {
+            let kept: BTreeSet<_> = listing
+                .iter()
+                .enumerate()
+                .filter(|(at, (kind, _, _))| *kind <= tier && !gone.contains(at))
+                .flat_map(|(_, (_, _, cursors))| cursors.iter().copied())
+                .collect();
+            for &at in gone {
+                let (kind, range, cursors) = &listing[at];
+                if *kind <= tier && !cursors.is_subset(&kept) {
+                    spans.push(*range);
+                }
+            }
+            spans.sort();
+            spans.dedup_by(|next, prev| {
+                if next.0 > prev.1 {
+                    return false;
+                }
+                prev.1 = prev.1.max(next.1);
+                true
+            });
+            assert!(spans.len() <= 64, "simulation reached gap bridging");
+        }
+        assert_eq!(
+            slot(latest),
+            expected,
+            "unexpected inferred expiry for {prefix}"
+        );
+    }
+
     fn up(&self) -> io::Result<()> {
         if self.is_down {
             Err(io::Error::other("the process is gone"))
@@ -268,8 +371,27 @@ impl World {
     pub fn range(&self, key: &str, range: ByteRange) -> Result<RangeResponse, ObjectStoreError> {
         self.read_object(key, Some(range))
     }
+    pub fn record(&self, prefix: &str, offset: usize, bytes: &[u8]) -> io::Result<()> {
+        let mut state = self.state();
+        let loss = state.write(&format!("{prefix}expired"))?;
+        let len = match loss {
+            Some(Loss::Nothing) => 0,
+            Some(Loss::Part) => bytes.len() / 2,
+            _ => bytes.len(),
+        };
+        let file = state.expired.get_mut(prefix).expect("preallocated");
+        file[offset..offset + len].copy_from_slice(&bytes[..len]);
+        answer(loss)
+    }
+
     pub fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool, ObjectStoreError> {
         let mut state = self.state();
+        if let Some((tenant, _)) = key.split_once('/') {
+            state
+                .expired
+                .entry(format!("{tenant}/"))
+                .or_insert_with(|| store::Expired::initial().unwrap());
+        }
         let loss = state.write(key).map_err(ObjectStoreError::Io)?;
         let is_new = !state.objects.contains_key(key);
         // Object stores show nothing of a put that was cut off.

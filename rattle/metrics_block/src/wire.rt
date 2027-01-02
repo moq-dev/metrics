@@ -16,7 +16,7 @@ pub(crate) fn refused<T: Drop>(error: BlockError) -> Result<T, BlockError>
 
 /// The bytes that are left to read.
 #[derive(Drop)]
-pub(crate) struct Reader<'a> { bytes: &'a [u8] }
+pub(crate) struct Reader<'a> { pub(crate) bytes: &'a [u8] }
 
 impl<'a> Model for Reader<'a> {
     ghost Value = { List ℕ };
@@ -135,19 +135,44 @@ pub(crate) fn put_all<C: Column>(mut column: C, items: &[C::Item], out: &mut Vec
 /// (kind, five list lengths, value tag and latest flag). Even an empty label set takes one byte.
 const SLOT_BYTES_PER_BYTE: usize = 280 / 8;
 
-pub(crate) fn get_all<C: Column>(mut column: C, count: u32, input: &mut Reader<'_>) -> Result<Vec<C::Item>, BlockError>
+#[inline(always)]
+fn get_all_reserved<C: Column>(mut column: C, count: u32, input: &mut Reader<'_>) -> Result<Vec<C::Item>, BlockError>
+    ensures { Reads (specs.chain C-Column.format C-Column.after column count) result input.old input.new }
+{
+    let mut local = Reader::new(input.bytes);
+    let mut items = Vec::new();
+    items.try_reserve_exact(count as usize).map_err(|_| BlockError::Allocation)?;
+    for _ in 0..count {
+        let item = column.get(&mut local)?;
+        items.push_within_capacity(item).map_err(|_| BlockError::Allocation)?;
+    }
+    input.bytes = local.bytes;
+    Ok(items)
+}
+
+#[cold]
+#[inline(never)]
+fn get_all_growing<C: Column>(mut column: C, count: u32, input: &mut Reader<'_>) -> Result<Vec<C::Item>, BlockError>
+    ensures { Reads (specs.chain C-Column.format C-Column.after column count) result input.old input.new }
+{
+    let mut items = Vec::new();
+    for _ in 0..count {
+        items.try_push(column.get(input)?).map_err(|_| BlockError::Allocation)?;
+    }
+    Ok(items)
+}
+
+pub(crate) fn get_all<C: Column>(column: C, count: u32, input: &mut Reader<'_>) -> Result<Vec<C::Item>, BlockError>
     ensures { Reads (specs.chain C-Column.format C-Column.after column count) result input.old input.new }
 {
     // If the count can't justify the reservation, grow only as we read actual items.
     // This preserves the column's error for the first bad field.
     let width = std::mem::size_of::<C::Item>().div_ceil(SLOT_BYTES_PER_BYTE).max(1);
-    let reserve = if count as usize <= input.len() / width { count as usize } else { 0 };
-    let mut items = Vec::new();
-    items.try_reserve_exact(reserve).map_err(|_| BlockError::Allocation)?;
-    for _ in 0..count {
-        items.try_push(column.get(input)?).map_err(|_| BlockError::Allocation)?;
+    if count as usize <= input.len() / width {
+        get_all_reserved(column, count, input)
+    } else {
+        get_all_growing(column, count, input)
     }
-    Ok(items)
 }
 
 pub(crate) fn put_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), BlockError>

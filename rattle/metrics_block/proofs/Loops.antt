@@ -6,8 +6,11 @@ mod Loops ⦃this_target : ThisTarget⦄ where
 from Rattle.metrics_block.crate.needs use
     chunk-starts_fit-loop-start-preserved-goal, chunk-starts_fit-returns-goal, chunk-starts_fit-returns-then-len-len-goal,
     chunk-starts_fit-returns-then-start-timestamps-goal,
-    wire-get_all-loop-input-init-goal, wire-get_all-loop-input-preserved-goal, wire-get_all-returns-goal,
-    wire-get_all-returns-in_err-get-goal, wire-put_all-loop-item-init-goal, wire-put_all-loop-item-preserved-goal,
+    wire-get_all_reserved-loop-local-init-goal, wire-get_all_reserved-loop-local-preserved-goal, wire-get_all_reserved-returns-goal,
+    wire-get_all_reserved-returns-in_err-item-goal,
+    wire-get_all_growing-loop-input-init-goal, wire-get_all_growing-loop-input-preserved-goal, wire-get_all_growing-returns-goal,
+    wire-get_all_growing-returns-in_err-get-goal,
+    wire-put_all-loop-item-init-goal, wire-put_all-loop-item-preserved-goal,
     wire-put_all-returns-goal
 from Rattle.metrics_block.specs.Format use Writes
 from Rattle.metrics_block.specs.Lemmas.Formats use resume-end, resume-fails, resume-more, resume-start
@@ -52,35 +55,70 @@ wire-put_all-returns generics known =
           (keeps file starts).1 ∙ rw (ended, ← all) (resume-end generics.C-Column.format generics.C-Column.after known.loop-item.column done _);
     })
 
-pub wire-get_all-loop-input-init {𝓁} : wire-get_all-loop-input-init-goal {𝓁}
-wire-get_all-loop-input-init generics known =
+pub wire-get_all_reserved-loop-local-init {𝓁} : wire-get_all_reserved-loop-local-init-goal {𝓁}
+wire-get_all_reserved-loop-local-init generics known =
     let none-yet : known.borrow-try_reserve_exact.new ≡ [] = grind_qf in
     let whole : known.args.count - 0 ≡ known.args.count = omega in
-    (omega, rw (none-yet, whole) (resume-start generics.C-Column.format generics.C-Column.after known.args.column known.args.count _))
+    (omega, rw (none-yet, whole, known.fields_of-input.is, known.new-local.ensures.value)
+      (resume-start generics.C-Column.format generics.C-Column.after known.args.column known.args.count _))
 
-pub wire-get_all-returns-in_err-get {𝓁} : wire-get_all-returns-in_err-get-goal {𝓁}
-wire-get_all-returns-in_err-get generics known =
+pub wire-get_all_reserved-returns-in_err-item {𝓁} : wire-get_all_reserved-returns-in_err-item-goal {𝓁}
+wire-get_all_reserved-returns-in_err-item generics known =
+    let now = known.loop-local in
+    let (below, same) = now.invariant in
+    let left : known.args.count - now.for-counter ≡ suc (known.args.count - now.for-counter - 1) = omega only known.loop-local-test.is in
+    let fails = resume-fails generics.C-Column.format generics.C-Column.after now.column (known.args.count - now.for-counter - 1) now.items now.local in
+    grind only (known.get-item.ensures.value, known.in_err-item.is, same, left, fails)
+
+pub wire-get_all_reserved-loop-local-preserved {𝓁} : wire-get_all_reserved-loop-local-preserved-goal {𝓁}
+wire-get_all_reserved-loop-local-preserved generics known =
+    let now = known.loop-local in
+    let (below, same) = now.invariant in
+    let x = known.in_ok-item.field-0 in
+    let left : known.args.count - now.for-counter ≡ suc (known.args.count - now.for-counter - 1) = omega only known.loop-local-test.is in
+    let less : known.args.count - (now.for-counter + 1) % 2 ^ 32 ≡ known.args.count - now.for-counter - 1 = omega in
+    let read : (generics.C-Column.format now.column).read now.local ≡ Some (x, known.borrow-get.new) = grind only (known.get-item.ensures.value, known.in_ok-item.is) in
+    let pushed : known.borrow-push_within_capacity.new ≡ now.items ++ [ x ] = grind only (known.push_within_capacity.ensures.value, known.map_err-2.ensures.value, known.in_ok-map_err-2.is) in
+    let more = resume-more generics.C-Column.format generics.C-Column.after now.column (known.args.count - now.for-counter - 1) now.items now.local known.borrow-get.new x read in
+    ( omega
+    , same ∙ rw (left, less, pushed, known.get-item.ensures.next x known.in_ok-item.is) more )
+
+pub wire-get_all_reserved-returns {𝓁} : wire-get_all_reserved-returns-goal {𝓁}
+wire-get_all_reserved-returns generics known =
+    let now = known.loop-local in
+    let (below, same) = now.invariant in
+    let left : known.args.count - now.for-counter ≡ 0 = omega only known.loop-local-test.is in
+    let done = resume-end generics.C-Column.format generics.C-Column.after now.column now.items now.local in
+    inr (rw (known.end-input, ← known.fields_of-local.is) (same ∙ rw left done))
+
+pub wire-get_all_growing-loop-input-init {𝓁} : wire-get_all_growing-loop-input-init-goal {𝓁}
+wire-get_all_growing-loop-input-init generics known =
+    let whole : known.args.count - 0 ≡ known.args.count = omega in
+    (omega, rw (known.new-items.ensures.value, whole) (resume-start generics.C-Column.format generics.C-Column.after known.args.column known.args.count _))
+
+pub wire-get_all_growing-returns-in_err-get {𝓁} : wire-get_all_growing-returns-in_err-get-goal {𝓁}
+wire-get_all_growing-returns-in_err-get generics known =
     let now = known.loop-input in
     let (below, same) = now.invariant in
     let left : known.args.count - now.for-counter ≡ suc (known.args.count - now.for-counter - 1) = omega only known.loop-input-test.is in
     let fails = resume-fails generics.C-Column.format generics.C-Column.after now.column (known.args.count - now.for-counter - 1) now.items now.input in
     grind only (known.get.ensures.value, known.in_err-get.is, same, left, fails)
 
-pub wire-get_all-loop-input-preserved {𝓁} : wire-get_all-loop-input-preserved-goal {𝓁}
-wire-get_all-loop-input-preserved generics known =
+pub wire-get_all_growing-loop-input-preserved {𝓁} : wire-get_all_growing-loop-input-preserved-goal {𝓁}
+wire-get_all_growing-loop-input-preserved generics known =
     let now = known.loop-input in
     let (below, same) = now.invariant in
     let x = known.in_ok-get.field-0 in
     let left : known.args.count - now.for-counter ≡ suc (known.args.count - now.for-counter - 1) = omega only known.loop-input-test.is in
     let less : known.args.count - (now.for-counter + 1) % 2 ^ 32 ≡ known.args.count - now.for-counter - 1 = omega in
     let read : (generics.C-Column.format now.column).read now.input ≡ Some (x, known.borrow-get.new) = grind only (known.get.ensures.value, known.in_ok-get.is) in
-    let pushed : known.borrow-try_push.new ≡ now.items ++ [ x ] = grind only (known.try_push.ensures.value, known.map_err-2.ensures.value, known.in_ok-map_err-2.is) in
+    let pushed : known.borrow-try_push.new ≡ now.items ++ [ x ] = grind only (known.try_push.ensures.value, known.map_err.ensures.value, known.in_ok-map_err.is) in
     let more = resume-more generics.C-Column.format generics.C-Column.after now.column (known.args.count - now.for-counter - 1) now.items now.input known.borrow-get.new x read in
     ( omega
     , same ∙ rw (left, less, pushed, known.get.ensures.next x known.in_ok-get.is) more )
 
-pub wire-get_all-returns {𝓁} : wire-get_all-returns-goal {𝓁}
-wire-get_all-returns generics known =
+pub wire-get_all_growing-returns {𝓁} : wire-get_all_growing-returns-goal {𝓁}
+wire-get_all_growing-returns generics known =
     let now = known.loop-input in
     let (below, same) = now.invariant in
     let left : known.args.count - now.for-counter ≡ 0 = omega only known.loop-input-test.is in

@@ -5,7 +5,7 @@ use metrics_core::{Finite, NonNegativeFinite};
 use metrics_sketch::exp::BucketRun;
 use crate::error::BlockError;
 ghost { from Rattle.metrics_block.specs.Format use Reads, Writes };
-use crate::wire::{Column, Reader, Wire, get_listed, put_listed, refused};
+use crate::wire::{Column, Reader, Wire, get_all, get_listed, put_listed, refused};
 
 ghost { from Rattle.metrics_core.types use number-Finite as Finite, number-NonNegativeFinite as NonNegativeFinite };
 
@@ -25,6 +25,7 @@ impl<T: Wire> Column for Plain<T> {
     ghost after = { λ state _. state };
 
     fn put(&mut self, item: &T, out: &mut Vec<u8>) -> Result<(), BlockError> { item.put(out) }
+    #[inline(always)]
     fn get(&mut self, input: &mut Reader<'_>) -> Result<T, BlockError> { T::get(input) }
 }
 
@@ -46,6 +47,7 @@ impl Times {
         ensures { result ≡ specs.times_start }
     { Times { last: 0, apart: 0, begun: false } }
 
+    #[inline(always)]
     fn step(&mut self, now: u64)
         ensures { self.new ≡ specs.times_after self.old now }
     {
@@ -162,6 +164,61 @@ impl Column for Starts {
     }
 }
 
+#[inline(always)]
+fn step_start(has_last: &mut bool, last_val: &mut u64, input: &mut Reader<'_>) -> Result<(), BlockError>
+    ensures {
+        Reads (specs.start (record { last = cond has_last.old (Some last_val.old) None }))
+            (elim result [ Ok _ ↦ Ok (cond has_last.new (Some last_val.new) None) | Err e ↦ Err e ])
+            input.old input.new
+    }
+{
+    let tag = u8::get(input)?;
+    if tag == 0 { return Ok(()); }
+    if tag == 1 {
+        if !*has_last { return refused(BlockError::Invalid); }
+        *has_last = false;
+        return Ok(());
+    }
+    if tag == 2 {
+        if *has_last { return refused(BlockError::Invalid); }
+        let now = u64::get(input)?;
+        *has_last = true;
+        *last_val = now;
+        return Ok(());
+    }
+    if tag == 3 {
+        if !*has_last { return refused(BlockError::Invalid); }
+        let delta = i64::get(input)?;
+        if delta == 0 { return refused(BlockError::Invalid); }
+        *last_val = last_val.wrapping_add(delta.cast_unsigned());
+        return Ok(());
+    }
+    refused(BlockError::Invalid)
+}
+
+#[inline(never)]
+pub(crate) fn get_starts(input: &mut Reader<'_>) -> Result<Vec<Option<u64>>, BlockError>
+    ensures { Reads (specs.listed specs.start (λ _ now. record { last = now }) (record { last = None })) result input.old input.new }
+{
+    let count = u32::get(input)?;
+    let width = std::mem::size_of::<Option<u64>>().div_ceil(35).max(1);
+    if count as usize > input.len() / width {
+        return get_all(Starts::new(), count, input);
+    }
+    let mut local = Reader::new(input.bytes);
+    let mut items: Vec<Option<u64>> = Vec::new();
+    items.try_reserve_exact(count as usize).map_err(|_| BlockError::Allocation)?;
+    let mut has_last = false;
+    let mut last_val = 0u64;
+    for _ in 0..count {
+        step_start(&mut has_last, &mut last_val, &mut local)?;
+        let item = if has_last { Some(last_val) } else { None };
+        items.push_within_capacity(item).map_err(|_| BlockError::Allocation)?;
+    }
+    input.bytes = local.bytes;
+    Ok(items)
+}
+
 /// What changed in a word: nothing, or the count of zeros below the change and then the change.
 ///
 /// The bits of a run of like values repeat byte for byte, which `zstd` then folds. Packing them by the
@@ -188,6 +245,7 @@ pub(crate) fn get_changed(input: &mut Reader<'_>) -> Result<u64, BlockError>
     Ok(change << shift)
 }
 
+#[inline(always)]
 pub(crate) fn finite(bits: u64) -> Result<Finite, BlockError>
     ensures { result ≡ specs.finite_of bits }
 {

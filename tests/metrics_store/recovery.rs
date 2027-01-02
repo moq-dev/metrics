@@ -59,6 +59,67 @@ fn an_inferred_start_cannot_prove_an_overlapping_restart() {
     }
 }
 
+fn full_coverage(world: &World, config: StoreConfig) -> StoreDriver {
+    let at = NOW - SECOND - config.window_ms;
+    let mut d = world.open(config, NOW - SECOND).unwrap();
+    // On the fourth insertion the two oldest leave coverage but remain
+    // in the ring. The three remaining slots end at 40, 60 and 70.
+    for (id, name, tick) in [
+        (1, "b", 1),
+        (2, "x", 2),
+        (3, "c", 60),
+        (4, "d", 70),
+        (5, "r", 40),
+    ] {
+        let frame = Frame::new(1, id).total(at + tick, "a", name, 12, Some(at + tick - 1));
+        commit(&mut d, NOW - SECOND, &system(1), &frame.encode());
+    }
+    assert_eq!(d.engine().stream_count(), 3);
+    d
+}
+
+#[test]
+fn closing_one_stream_cannot_displace_another_end_in_the_same_frame() {
+    let mut config = small(LOGGED);
+    config.max_coverage_bytes = 3 * 512;
+    let at = NOW - SECOND - config.window_ms;
+    for order in [[("b", 51), ("r", 55)], [("r", 55), ("b", 51)]] {
+        for checkpoint in [None, Some(false), Some(true)] {
+            let world = World::default();
+            let mut d = full_coverage(&world, config);
+            let mut frame = Frame::new(1, 6);
+            for (name, tick) in order {
+                frame = frame.sample(
+                    at + tick,
+                    "a",
+                    name,
+                    &[],
+                    wire::SeriesKind::CumulativeCounterInt,
+                    None,
+                    wire::SampleValue::EndOfSeries,
+                );
+            }
+            commit(&mut d, NOW, &system(1), &frame.encode());
+            let mut d = recover(&world, d, config, checkpoint);
+            let inside = Frame::new(1, 7).total(at + 53, "a", "r", 20, Some(at + 45));
+            commit(&mut d, NOW, &system(1), &inside.encode());
+            let later = Frame::new(1, 8).total(NOW, "a", "r", 18, None);
+            commit(&mut d, NOW, &system(1), &later.encode());
+            d.flush(NOW).unwrap();
+            let stored = world.stored();
+            assert_eq!(stored.total("r"), 12, "{order:?} {checkpoint:?}");
+            assert!(late(&stored, "a"));
+            assert_eq!(
+                stored
+                    .of("r")
+                    .flat_map(|c| c.ends.iter().copied())
+                    .collect::<Vec<_>>(),
+                [at + 55]
+            );
+        }
+    }
+}
+
 #[test]
 fn restoring_a_second_stream_cannot_evict_the_baseline_being_imported() {
     let mut config = small(LOGGED);
@@ -70,20 +131,7 @@ fn restoring_a_second_stream_cannot_evict_the_baseline_being_imported() {
     ] {
         for checkpoint in [None, Some(false), Some(true)] {
             let world = World::default();
-            let mut d = world.open(config, NOW - SECOND).unwrap();
-            // On the fourth insertion the two oldest leave coverage but remain
-            // in the ring. The three remaining slots end at 40, 60 and 70.
-            for (id, name, tick) in [
-                (1, "b", 1),
-                (2, "x", 2),
-                (3, "c", 60),
-                (4, "d", 70),
-                (5, "r", 40),
-            ] {
-                let frame = Frame::new(1, id).total(at + tick, "a", name, 12, Some(at + tick - 1));
-                commit(&mut d, NOW - SECOND, &system(1), &frame.encode());
-            }
-            assert_eq!(d.engine().stream_count(), 3);
+            let mut d = full_coverage(&world, config);
             // Both points are now history. Restoring b too early would displace r.
             let frame = Frame::new(1, 6)
                 .total(at + 50, "a", "r", 15, Some(at + 39))

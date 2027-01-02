@@ -633,7 +633,14 @@ fn range_columns_agree_with_live_membership_and_buckets() {
             ("hits", "min by (region)"),
             ("hits", "max by (region)"),
             ("hits", "sum by (region) | topk(2, value)"),
+            ("hits", "sum by (region) | topk(2, key)"),
+            ("hits", "count_distinct(region)"),
+            ("delay", "histogram_quantile(0.95)"),
             ("delay", "histogram_quantile(0.95) by (region)"),
+            (
+                "delay",
+                "histogram_quantile(0.95) by (region) | topk(2, value)",
+            ),
         ] {
             let query =
                 format!("metrics('a', '{metric}') | increase(3s) | {fold} | every 1s | stale 4s");
@@ -641,6 +648,204 @@ fn range_columns_agree_with_live_membership_and_buckets() {
             ask(&mut server, &query, start, Some(NOW + 18 * SECOND));
         }
     });
+}
+
+/// Differential checks for top-k (value and key), count_distinct (including
+/// missing labels and shared distinct values), event counts (including
+/// pre-step staleness and zero-count steps), and mixed-scale histograms.
+#[test]
+fn range_direct_paths_match_reference_on_edges() {
+    cases("range_direct_edges", 16, |rng| {
+        let mut server = server(SETTINGS);
+        let regions = ["", "eu", "us", "ap", "sa"];
+        let hosts = ["", "h1", "h2", "h3"];
+        for tick in 0..20 {
+            let ts = NOW + tick * SECOND;
+            assert_eq!(server.observe(ts, tick * SECOND), Gate::Open);
+            let mut frame = Frame::new(tick + 1);
+            for (r_idx, region) in regions.iter().enumerate() {
+                for (h_idx, host) in hosts.iter().enumerate() {
+                    if rng.one_in(2) {
+                        continue;
+                    }
+                    let make_labels = || {
+                        let mut labels = wire::Labels::empty();
+                        if !region.is_empty() {
+                            labels.insert("region", region).unwrap();
+                        }
+                        if !host.is_empty() {
+                            labels.insert("host", host).unwrap();
+                        }
+                        labels
+                    };
+                    if tick > 0 && rng.one_in(9) {
+                        let sample = wire::MetricSample::new_typed(
+                            ts,
+                            "a",
+                            "hits",
+                            make_labels(),
+                            wire::SeriesKind::UntypedEndOfSeries,
+                            None,
+                            wire::SampleValue::EndOfSeries,
+                        )
+                        .unwrap();
+                        frame.0.push_sample(sample).unwrap();
+                    } else {
+                        // Small value range forces frequent ties for top-k.
+                        let val = rng.below(3);
+                        let sample = wire::MetricSample::new_typed(
+                            ts,
+                            "a",
+                            "hits",
+                            make_labels(),
+                            wire::SeriesKind::DeltaCounterInt { window_ms: SECOND },
+                            None,
+                            wire::SampleValue::Counter(wire::CounterValue::Integer(val)),
+                        )
+                        .unwrap();
+                        frame.0.push_sample(sample).unwrap();
+                    }
+                    // Signed-zero and equal gauge values for top-k / distinct on gauges.
+                    if h_idx == 0 {
+                        let gval = match rng.below(4) {
+                            0 => -0.0,
+                            1 => 0.0,
+                            2 => -2.5,
+                            _ => 2.5,
+                        };
+                        let sample = wire::MetricSample::new_typed(
+                            ts,
+                            "a",
+                            "load",
+                            make_labels(),
+                            wire::SeriesKind::GaugeFloat,
+                            None,
+                            wire::SampleValue::Gauge(wire::GaugeValue::Float(
+                                wire::Finite::new(gval).unwrap(),
+                            )),
+                        )
+                        .unwrap();
+                        frame.0.push_sample(sample).unwrap();
+                    }
+                    // Histograms with varying scales and positive/zero/negative observations.
+                    if h_idx < 2 && r_idx < 3 {
+                        let scale = if (tick + r_idx as u64) % 3 == 0 { 2 } else { 3 };
+                        let mut hist = wire::ExpHistogram::new(
+                            wire::Scale::new(scale).unwrap(),
+                            wire::BucketLimit::new(160).unwrap(),
+                        );
+                        let obs = match rng.below(5) {
+                            0 => 0.0,
+                            1 => -((rng.below(10) + 1) as f64),
+                            _ => (rng.below(30) + 1) as f64,
+                        };
+                        hist.observe(wire::Finite::new(obs).unwrap(), 1).unwrap();
+                        let sample = wire::MetricSample::new_typed(
+                            ts,
+                            "a",
+                            "lat",
+                            make_labels(),
+                            wire::SeriesKind::DeltaHistogram { window_ms: SECOND },
+                            None,
+                            wire::SampleValue::Histogram(hist),
+                        )
+                        .unwrap();
+                        frame.0.push_sample(sample).unwrap();
+                    }
+                }
+                if !rng.one_in(3) {
+                    let scope = if r_idx % 2 == 0 { "a/x" } else { "a/y" };
+                    let kind = if r_idx % 3 == 0 { "deploy" } else { "alert" };
+                    let mut labels = wire::Labels::empty();
+                    if !region.is_empty() {
+                        labels.insert("region", region).unwrap();
+                    }
+                    let ev = wire::Event::new(tick * 10 + r_idx as u64, ts, scope, kind, labels)
+                        .unwrap();
+                    frame.0.push_event(ev).unwrap();
+                }
+            }
+            server.push(7, "", &frame.encode()).unwrap();
+            if tick == 9 {
+                server.flush().unwrap();
+            }
+        }
+        let start = NOW + (2 + rng.below(3)) * SECOND;
+        let end = NOW + 20 * SECOND;
+        for query in [
+            "metrics('a', 'hits') | rate(3s) | sum by (region) | topk(1, value) | every 1s | stale 3s",
+            "metrics('a', 'hits') | rate(5s) | sum by (region) | topk(2, value) | every 1s | stale 2s",
+            "metrics('a', 'hits') | increase(3s) | avg by (region) | topk(3, value) | every 1s | stale 3s",
+            "metrics('a', 'hits') | increase(3s) | sum by (region) | topk(2, key) | every 1s | stale 3s",
+            "metrics('a', 'hits') | increase(3s) | sum by (region) | topk(10, value) | every 1s | stale 3s",
+            "metrics('a', 'load') | raw | max by (region) | topk(2, value) | every 1s | stale 3s",
+            "metrics('a', 'load') | delta(3s) | sum by (region) | topk(2, value) | every 1s | stale 3s",
+            "metrics('a', 'hits') | rate(3s) | count_distinct(region) | every 1s | stale 3s",
+            "metrics('a', 'hits') | increase(5s) | count_distinct(host) by (region) | every 1s | stale 2s",
+            "metrics('a', 'hits') | increase(3s) | count_distinct(host) by (region) | topk(2, value) | every 1s | stale 3s",
+            "metrics('a', 'load') | raw | count_distinct(region) | every 1s | stale 3s",
+            "metrics('a', 'lat') | increase(4s) | histogram_quantile(0.5) | every 1s | stale 3s",
+            "metrics('a', 'lat') | increase(4s) | histogram_quantile(0.95) by (region) | every 1s | stale 3s",
+            "metrics('a', 'lat') | increase(5s) | histogram_quantile(0.95) by (region) | topk(2, value) | every 1s | stale 2s",
+            "events('a/**') | count | every 1s | stale 3s",
+            "events('a/**', 'deploy') | count | every 1s | stale 3s",
+            "events('a/**') | count by (region) | every 1s | stale 3s",
+            "events('a/**') | count by (prefix(1)) | every 1s | stale 3s",
+        ] {
+            ask(&mut server, query, start, Some(end));
+        }
+    });
+}
+
+/// Histogram merges with differing zero thresholds and scales are order-sensitive:
+/// earliest-timestamp admission (scale 0) keeps a bucket straddling 1.5 alive,
+/// whereas merging the two scale-2 series first folds it to zero.
+#[test]
+fn range_histogram_order_sensitivity_matches_reference() {
+    let mut server = server(SETTINGS);
+    let mut frame = Frame::new(1);
+    let mut c = wire::ExpHistogram::new(
+        wire::Scale::new(0).unwrap(),
+        wire::BucketLimit::new(160).unwrap(),
+    );
+    c.observe(wire::Finite::new(0.0).unwrap(), 1).unwrap();
+    let mut a = wire::ExpHistogram::new(
+        wire::Scale::new(2).unwrap(),
+        wire::BucketLimit::new(160).unwrap(),
+    );
+    a.observe(wire::Finite::new(1.125).unwrap(), 10).unwrap();
+    let b = wire::ExpHistogram::from_runs(
+        wire::Scale::new(2).unwrap(),
+        wire::BucketLimit::new(160).unwrap(),
+        wire::NonNegativeFinite::new(1.5).unwrap(),
+        1,
+        &[],
+        &[],
+        1,
+        wire::Finite::new(0.0).unwrap(),
+        None,
+    )
+    .unwrap();
+    for (region, ts, hist) in [
+        ("c", NOW + 100, c),
+        ("a", NOW + 200, a),
+        ("b", NOW + 300, b),
+    ] {
+        frame.put(
+            ts,
+            "a",
+            "lat",
+            region,
+            wire::SeriesKind::DeltaHistogram { window_ms: SECOND },
+            None,
+            wire::SampleValue::Histogram(hist),
+        );
+    }
+    server.push(7, "", &frame.encode()).unwrap();
+    server.flush().unwrap();
+    let query =
+        "metrics('a', 'lat') | increase(5s) | histogram_quantile(0.95) | every 1s | stale 5s";
+    ask(&mut server, query, NOW + SECOND, Some(NOW + 4 * SECOND));
 }
 
 /// Extrema remain byte-for-byte equal to the full replay across stale gaps and
@@ -1956,6 +2161,22 @@ fn an_answer_without_memory_is_none_and_holds_nothing() {
             None,
             wire::SampleValue::Gauge(wire::GaugeValue::Float(wire::Finite::new(1.5).unwrap())),
         );
+        let mut hist = wire::ExpHistogram::new(
+            wire::Scale::new(3).unwrap(),
+            wire::BucketLimit::new(160).unwrap(),
+        );
+        hist.observe(wire::Finite::new(5.0).unwrap(), 1).unwrap();
+        frame.put(
+            NOW + 1,
+            "a",
+            "lat",
+            "eu",
+            wire::SeriesKind::DeltaHistogram { window_ms: SECOND },
+            None,
+            wire::SampleValue::Histogram(hist),
+        );
+        let ev = wire::Event::new(1, NOW + 1, "a", "deploy", wire::Labels::empty()).unwrap();
+        frame.0.push_event(ev).unwrap();
         server.push(1, "", &frame.encode()).unwrap();
         server
     };
@@ -1963,6 +2184,10 @@ fn an_answer_without_memory_is_none_and_holds_nothing() {
         "metrics('a', 'hits') | increase(1s) | sum by (region) | every 100ms",
         "metrics('a', 'hits') | rate(5m) | sum | every 100ms",
         "metrics('a', 'load') | raw | max by (region) | every 100ms",
+        "metrics('a', 'hits') | increase(1s) | sum by (region) | topk(1, value) | every 100ms",
+        "metrics('a', 'hits') | increase(1s) | count_distinct(region) | every 100ms",
+        "metrics('a', 'lat') | increase(1s) | histogram_quantile(0.95) by (region) | every 100ms",
+        "events('a/**') | count | every 100ms",
     ] {
         let bytes = request(
             "POST",

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { connect } from "node:tls";
@@ -27,6 +27,7 @@ function written(reply, status, samples, histograms = 0) {
 }
 
 function varint(n) {
+	if (n === -1) return [...Array(9).fill(255), 1];
 	const bytes = [];
 	for (; n >= 128; n = Math.floor(n / 128)) bytes.push(128 + n % 128);
 	return [...bytes, n];
@@ -228,6 +229,7 @@ export function remoteWrite() {
 		}
 		const gauge = await answer(server, "metrics('soak0', 'present') | raw | sum | every 1s", t, t + 1);
 		assert.deepEqual(gauge.series.flatMap((s) => s.points), [[t, 13]]);
+		assert.deepEqual(gauge.quality.flags, []);
 		await stop(server);
 	});
 	test("the default Prometheus send size fits label-heavy container metrics", async () => {
@@ -283,6 +285,93 @@ export function remoteWrite() {
 		assert.equal(bad.body.drops.negative_counter, 1);
 		await stop(server);
 	});
+	test("parser losses keep their own scopes and intervals through queries and recovery", async () => {
+		const dir = fresh("marked");
+		let server = await start("serve", dir);
+		const t = Math.floor((await health(server)).now_ms / 1000) * 1000 - 2000;
+		const past = t - 3600000;
+		const scope = "soak0/api";
+		const data = request(
+			{ scope, name: "level", points: [[past, 1], [t, 2]] },
+			{ scope, name: "broken", points: [[past + 1000, Infinity], [past, -Infinity]] },
+			{ scope, name: "x".repeat(257), points: [[t, 42]] },
+			{ scope: "soak0/web", name: "other", kind: 1, points: [[t, -1]] },
+		);
+		const mismatch = ["type_mismatch_skipped"];
+		const shed = ["cardinality_shed"];
+		const native = async (name, time, flags) => {
+			const result = await answer(server, `metrics('${name}', 'level') | raw | sum | every 1s | stale 1s`, time, time + 1);
+			assert.deepEqual(result.quality.flags, flags, JSON.stringify(result));
+			assert.deepEqual(result.quality.scopes.map((s) => s.scope), flags.length ? [name] : []);
+		};
+		const prom = async (name, time, flags, token = "reader") => {
+			const params = new URLSearchParams({ query: `level{moq_scope="${name}"}`, time: time / 1000 });
+			const result = await call(server, "GET", "/api/v1/query?" + params, { token });
+			assert.equal(result.status, 200, result.text);
+			assert.deepEqual(result.body.warnings ?? [], flags, result.text);
+		};
+		const check = async () => {
+			for (const read of [native, prom]) {
+				await read(scope, past - 1000, []);
+				await read(scope, past, mismatch);
+				await read(scope, past + 1000, mismatch);
+				await read(scope, past + 302000, []);
+				await read(scope, t, shed);
+				await read("soak0/web", t, mismatch);
+				for (const name of ["soak0", "soak0/api/child", "soak0/other"]) await read(name, t, []);
+			}
+			await prom(scope, t, [], "other-reader");
+		};
+		for (const reply of [await write(server, data), await write(server, data)]) written(reply, 400, 2);
+		assert.equal((await health(server)).unflushed_records, 1);
+		await check();
+		await stop(server);
+		server = await start("serve", dir);
+		written(await write(server, data), 400, 0);
+		await check();
+		await stop(server);
+	});
+	test("outlying and invalid drop timestamps use the collector clock", async () => {
+		const server = await start("serve", fresh("clock"));
+		const t = Math.floor((await health(server)).now_ms / 1000) * 1000;
+		const data = request(
+			{ name: "good", points: [[t, 1]] },
+			{ name: "bad", points: [[-1, 1], [0, Infinity], [t + 3600000, Infinity]] },
+		);
+		const reply = await write(server, data);
+		written(reply, 400, 1);
+		assert.equal(reply.body.drops.timestamp, 1);
+		assert.equal(reply.body.drops.invalid_value, 2);
+		const query = "metrics('soak0', 'good') | raw | sum | every 1s | stale 1s";
+		const end = Math.ceil((await health(server)).now_ms / 1000) * 1000 + 1;
+		assert.deepEqual((await answer(server, query, t, end)).quality.flags.sort(), ["late_or_lagged", "type_mismatch_skipped"]);
+		for (const when of [t - 3600000, t + 3600000]) {
+			assert.deepEqual((await answer(server, query, when, when + 1)).quality.flags, []);
+		}
+		await stop(server);
+	});
+	test("invalid-only sends leave no log records, series or blocks", async () => {
+		const dir = fresh("garbage");
+		const server = await start("serve", dir);
+		const t = (await health(server)).now_ms;
+		const files = () => ["log", "blocks"].flatMap((sub) => {
+			const path = dir + "/" + sub;
+			return readdirSync(path, { recursive: true }).sort().map((file) => [file, statSync(path + "/" + file).size]);
+		});
+		const before = files();
+		for (let i = 0; i < 32; i++) {
+			const points = Array.from({ length: 256 }, (_, j) => [t - j, Infinity]);
+			const reply = await write(server, request({ scope: "soak0/junk" + i, name: "bad", points }));
+			written(reply, 400, 0);
+			assert.equal(reply.body.drops.invalid_value, points.length);
+		}
+		const state = await health(server);
+		for (const field of ["samples", "series", "unflushed_records"]) assert.equal(state[field], 0, field);
+		const result = await answer(server, "metrics('soak0/**', 'bad') | raw | sum", t - 1000, t + 1);
+		assert.deepEqual(result.quality.flags, []);
+		assert.deepEqual(files(), before);
+		await stop(server);
+	});
 	test("a standing series limit commits valid siblings and preserves the loss mark", async () => {
 		const dir = fresh("series");
 		let server = await start("serve", dir, "--max-series-per-scope", "1");
@@ -335,6 +424,8 @@ export function remoteWrite() {
 		const empty = await health(server);
 		for (const field of ["samples", "series", "unflushed_records", "bytes_dropped", "future_dropped"]) assert.equal(empty[field], 0, field);
 		const increases = async (name, when) => (await answer(server, `metrics('soak0', '${name}') | increase(5s) | sum | every 1s`, when, when + 1)).series.flatMap((s) => s.points);
+		const flags = async () => (await answer(server, "metrics('soak0', 'last') | increase(5s) | sum | every 1s", t, t + 1)).quality.flags;
+		assert.deepEqual(await flags(), []);
 		assert.deepEqual(await increases("old", t - 3600000), []);
 		await stop(server);
 		server = await start("serve", dir);
@@ -358,6 +449,7 @@ export function remoteWrite() {
 		const recovered = await write(server, raw);
 		written(recovered, 400, 0);
 		assert.equal(recovered.body.drops.negative_counter, 1);
+		assert.ok((await flags()).includes("type_mismatch_skipped"));
 		assert.deepEqual(await increases("old", t - 3600000), [[t - 3600000, 7]]);
 		assert.deepEqual(await increases("last", t), [[t, 5]]);
 		await stop(server);

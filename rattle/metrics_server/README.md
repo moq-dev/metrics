@@ -61,6 +61,8 @@ All batches share one [namespace reservation and retry identity](#threads). A re
 - Byte pressure takes precedence over permanent errors. The server rolls back the whole envelope, including historical samples and quality marks, and returns 429 with zero written. When the store has resolved individual samples, `drops.rolled_back` counts otherwise valid samples. Retry 429 and 5xx responses with backoff, using the same body.
 - A retry in the same process returns the original counts while the request ledger holds them. After a restart, the log and checkpoint preserve request identity but lack the original breakdown. A recognized retry then reports zero new writes and returns 204, or 400 with any permanent errors still evident in the protobuf.
 
+When a send stores samples, native query quality and PromQL warnings also report parser losses for the affected scopes. Each flag covers the first through last dropped sample of that kind in the request. Invalid timestamps, times before raw retention and times beyond the ring’s allowed clock skew use collector time. A query includes its lookback window. At most 1,024 scopes can report losses per request. A send containing only parser errors returns the drop counts without creating a log record or block.
+
 ## Prometheus reads
 
 Use the server's HTTPS origin as the Prometheus data source in Grafana. Give it a bearer token or client certificate with [`subscribe`](../metrics_server_core/README.md#who-may-do-what). Each route accepts GET with URL parameters or POST with URL-encoded form data. Encode a literal plus as `%2B`.

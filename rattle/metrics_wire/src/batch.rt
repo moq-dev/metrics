@@ -64,7 +64,7 @@ impl Batch {
         for rank in 0..self.group_index.entries.len() {
             let Some(a) = self.group_index.entries.get(physical(&self.group_index.entries, rank)) else { return false };
             let Some(b) = other.group_index.entries.get(physical(&other.group_index.entries, rank)) else { return false };
-            if a.group != b.group { return false; }
+            if a.group() != b.group() || a.order != b.order { return false; }
         }
         true
     }
@@ -91,7 +91,8 @@ impl Batch {
     {
         if self.samples as usize >= MAX_BATCH_SAMPLES { return Err(WireError::Limit); }
         let MetricSample { timestamp_ms, scope, name, labels, kind, start_ms, value } = sample;
-        let at = match find_group(&self.groups, &self.group_index.entries, &scope, &name, &labels, kind) {
+        let order = sort_key(&labels, &name);
+        let at = match find_group(&self.groups, &self.group_index.entries, order, &scope, &name, &labels, kind) {
             Ok(group) => {
                 self.push_point(group, timestamp_ms, start_ms, value)?;
                 return Ok(group);
@@ -101,13 +102,13 @@ impl Batch {
         let mut points = SeriesPoints::new(kind);
         points.push_sorted(timestamp_ms, start_ms, value)?;
         let group = self.groups.len();
-        let entry = GroupIndex::new(group)?;
+        let entry = GroupIndex::new(group, order)?;
         self.groups.try_push(SeriesGroup { scope, name, labels, kind, points }).map_err(|_| WireError::Allocation)?;
         if self.group_index.entries.try_push(entry).is_err() {
             self.groups.truncate(group);
             return Err(WireError::Allocation);
         }
-        insert(&mut self.group_index.entries, at, entry.group);
+        insert(&mut self.group_index.entries, at, entry);
         self.samples += 1;
         Ok(count(group))
     }
@@ -278,60 +279,90 @@ impl Eq for GroupOrder {}
 
 /// A sorted vector in circular blocks. The first slot of a full block
 /// holds its origin. The partial block at the end always starts at zero.
-/// Even the decoded byte budget alone allows fewer than 2^16 groups.
+/// The low five bits hold the origin, leaving eleven for a group
+/// number. The batch can have at most MAX_BATCH_SAMPLES (1024) groups.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub(crate) struct GroupIndex { group: u16, origin: u16 }
+pub(crate) struct GroupIndex { slot: u16, order: u16 }
+
+const WIDTH: usize = 32;
+const MASK: u16 = 31;
 
 impl GroupIndex {
-    pub(crate) fn new(group: usize) -> Result<GroupIndex, WireError> {
-        Ok(GroupIndex { group: u16::try_from(group).map_err(|_| WireError::Limit)?, origin: 0 })
+    pub(crate) fn new(group: usize, order: u16) -> Result<GroupIndex, WireError> {
+        if group > (u16::MAX >> 5) as usize { return Err(WireError::Limit); }
+        Ok(GroupIndex { slot: (group as u16) << 5, order })
+    }
+
+    fn group(&self) -> u16 { self.slot >> 5 }
+    fn origin(&self) -> u16 { self.slot & MASK }
+
+    // The origin stays with the physical slot when we move a series.
+    fn replace(&mut self, incoming: &mut GroupIndex) {
+        let origin = self.origin();
+        std::mem::swap(self, incoming);
+        self.slot = (self.slot & !MASK) | origin;
     }
 }
 
-// Balance the work inside the two end blocks and the number of intervening
-// blocks. Round sqrt(max groups) to a power of two for the circular offsets.
-fn width() -> u16
-    ensures { 0 < result }
-{
-    1u16 << ((u32::BITS - (MAX_BATCH_SAMPLES as u32).leading_zeros()) / 2)
+/// Use both ends of the sorted label list. Either end may be a
+/// constant for the entire batch. Equal sums always compare the full
+/// series key, even when every group has the same two values.
+pub(crate) fn sort_key(labels: &Labels, name: &str) -> u16 {
+    match labels.pairs() {
+        [] => suffix(name),
+        [one] => suffix(one.value()),
+        [first, .., last] => suffix(first.value()).wrapping_add(suffix(last.value())),
+    }
+}
+
+// Four low nibbles: the position of the last byte and up to three
+// trailing bytes. This keeps runs of numeric IDs in order across digit
+// boundaries and skips long common prefixes.
+fn suffix(text: &str) -> u16 {
+    let bytes = text.as_bytes();
+    let mut order = (bytes.len().saturating_sub(1) % 16) as u16;
+    for byte in &bytes[bytes.len().saturating_sub(3)..] {
+        order = (order << 4) | ((*byte & 15) as u16);
+    }
+    order
 }
 
 fn physical(index: &[GroupIndex], rank: usize) -> usize {
-    let mask = (width() - 1) as usize;
+    let mask = MASK as usize;
     let base = rank & !mask;
-    let origin = index.get(base).map(|entry| entry.origin as usize).unwrap_or(0);
+    let origin = index.get(base).map(|entry| entry.origin() as usize).unwrap_or(0);
     base | (rank.wrapping_add(origin) & mask)
 }
 
 // The caller already appended a slot. Shift one partial block at either
 // end. Each whole block between them needs just a new head and one write.
-fn insert(index: &mut [GroupIndex], at: usize, mut group: u16) {
-    let block = width();
-    let size = block as usize;
-    let mask = block - 1;
+fn insert(index: &mut [GroupIndex], at: usize, mut group: GroupIndex) {
+    let size = WIDTH;
+    let mask = MASK;
     let len = index.len();
     if at >= len.saturating_sub(1) { return; }
     let mut rank = at;
     for _ in at..len {
         if rank >= len { break; }
         if rank & (mask as usize) == 0 && size < len - rank {
-            let head = index[rank].origin.wrapping_sub(1) & mask;
-            index[rank].origin = head;
+            let head = index[rank].origin().wrapping_sub(1) & mask;
+            index[rank].slot = (index[rank].slot & !MASK) | head;
             let pos = rank | (head as usize);
-            if let Some(entry) = index.get_mut(pos) { std::mem::swap(&mut entry.group, &mut group); }
+            if let Some(entry) = index.get_mut(pos) { entry.replace(&mut group); }
             rank += size;
         } else {
             let pos = physical(index, rank);
-            if let Some(entry) = index.get_mut(pos) { std::mem::swap(&mut entry.group, &mut group); }
+            if let Some(entry) = index.get_mut(pos) { entry.replace(&mut group); }
             rank += 1;
         }
     }
 }
 
 fn compare(groups: &[SeriesGroup], a: GroupIndex, b: GroupIndex) -> Ordering {
-    match (groups.get(a.group as usize), groups.get(b.group as usize)) {
+    if a.order != b.order { return a.order.cmp(&b.order); }
+    match (groups.get(a.group() as usize), groups.get(b.group() as usize)) {
         (Some(left), Some(right)) => left.compare_key(&right.scope, &right.name, &right.labels, right.kind),
-        _ => a.group.cmp(&b.group),
+        _ => a.group().cmp(&b.group()),
     }
 }
 
@@ -348,18 +379,20 @@ pub(crate) fn index_groups(groups: &[SeriesGroup], index: &mut [GroupIndex]) -> 
     Ok(())
 }
 
-fn find_group(groups: &[SeriesGroup], index: &[GroupIndex], scope: &Scope, name: &str, labels: &Labels, kind: SeriesKind) -> Result<u32, usize> {
+fn find_group(groups: &[SeriesGroup], index: &[GroupIndex], order: u16, scope: &Scope, name: &str, labels: &Labels, kind: SeriesKind) -> Result<u32, usize> {
     let mut lo = 0;
     let mut hi = index.len();
     for step in 0..u32::BITS {
         if lo >= hi { break; }
         let mid = if step == 0 { 0 } else if step == 1 { hi - 1 } else { lo + (hi - lo) / 2 };
         let entry = index.get(physical(index, mid)).ok_or(lo)?;
-        let group = groups.get(entry.group as usize).ok_or(lo)?;
+        if entry.order < order { lo = mid + 1; continue; }
+        if entry.order > order { hi = mid; continue; }
+        let group = groups.get(entry.group() as usize).ok_or(lo)?;
         match group.compare_key(scope, name, labels, kind) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
-            Ordering::Equal => return Ok(entry.group as u32),
+            Ordering::Equal => return Ok(entry.group() as u32),
         }
     }
     Err(lo)

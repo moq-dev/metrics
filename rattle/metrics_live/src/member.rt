@@ -51,7 +51,7 @@ pub struct Member {
     /// The sum of the increases in the window, if the plan needs that of each series.
     sum: ExactSum,
     /// What the group has among its extrema for this.
-    ranked: Option<u64>,
+    ranked: Option<u32>,
     distinct: Option<String>,
 }
 
@@ -172,7 +172,6 @@ impl Member {
                 (Amount::Float(one), Amount::Float(two)) => Amount::Float(Finite::new(one.get() + two.get()).ok_or(QueryError::Overflow)?),
                 (_, more) => more,
             };
-            self.unrank(fold);
             let is_current = index < self.current;
             if is_current { self.put_entry(context, fold, entry, true)?; }
             if let (Amount::Buckets(old), Amount::Buckets(new)) = (entry.amount, amount) { if old != new { context.histograms.remove(old); } }
@@ -185,44 +184,9 @@ impl Member {
         Ok(())
     }
 
-    /// A current, time-ordered increase needs only its two window edges.
-    /// Do not touch the window until we know it needs no growth, replay,
-    /// rank change or activation change. As in advance, add before expiring.
-    pub fn roll(&mut self, context: &mut Context<'_>, fold: &mut Fold, entry: Option<Entry>) -> Result<Option<u64>, QueryError> {
-        if !self.is_active || self.current != self.entries.len() { return Ok(None); }
-        let Some(window) = context.spec.window_ms else { return Ok(None); };
-        let Some(last) = self.last_ms else { return Ok(None); };
-        let newest = match entry {
-            Some(new) => {
-                if self.entries.is_full() || new.amount == Amount::End || new.timestamp_ms < last || new.timestamp_ms > context.now_ms { return Ok(None); }
-                new.timestamp_ms
-            }
-            None => last,
-        };
-        let stale = newest.saturating_add(context.spec.stale_ms);
-        if stale <= context.now_ms { return Ok(None); }
-        if let Some(new) = entry {
-            self.entries.push(new);
-            self.last_ms = Some(newest);
-            fold.add(new.amount, context.histograms)?;
-        }
-        let mut due = stale;
-        for _ in 0..self.entries.len() {
-            let Some(oldest) = self.entries.get(0) else { break; };
-            let until = oldest.timestamp_ms.saturating_add(window);
-            if until > context.now_ms { due = due.min(until); break; }
-            let Some(old) = self.entries.pop() else { break; };
-            fold.take(old.amount, context.histograms)?;
-            if let Amount::Buckets(id) = old.amount { context.histograms.remove(id); }
-        }
-        self.current = self.entries.len();
-        Ok(Some(due))
-    }
-
-    /// Withdraw the old gauge or rank once, including when insertion needs
+    /// Withdraw the old gauge once, including when insertion needs
     /// to advance a full buffer before it can make room.
     pub fn settle(&mut self, context: &mut Context<'_>, fold: &mut Fold, entry: Option<Entry>, max_points: usize) -> Result<Option<u64>, QueryError> {
-        self.unrank(fold);
         self.put_gauges(context, fold, true)?;
         let missed = match entry {
             Some(entry) => self.insert_at(context, fold, entry, max_points)?,
@@ -315,15 +279,17 @@ impl Member {
         }
     }
 
-    fn unrank(&mut self, fold: &mut Fold) { if let Some(order) = self.ranked.take() { fold.take_extreme(order); } }
+    fn unrank(&mut self, fold: &mut Fold) { if let Some(handle) = self.ranked.take() { fold.unrank(handle); } }
 
     fn rank(&mut self, spec: &Spec, fold: &mut Fold) -> Result<(), QueryError> {
-        if !spec.has_extrema() || !self.is_active { return Ok(()); }
-        if let Some(value) = self.value(spec)? {
-            let order = order_of(value);
-            fold.add_extreme(order)?;
-            self.ranked = Some(order);
+        if !spec.has_extrema() { return Ok(()); }
+        if self.is_active {
+            if let Some(value) = self.value(spec)? {
+                self.ranked = Some(fold.rank(self.ranked, order_of(value))?);
+                return Ok(());
+            }
         }
+        self.unrank(fold);
         Ok(())
     }
 
@@ -371,4 +337,203 @@ impl Member {
         !self.is_active && self.entries.len() == 0 && last_ms.saturating_add(horizon_ms) <= now_ms
     }
     pub fn seen_until(&self, horizon_ms: u64) -> Option<u64> { Some(self.last_ms?.saturating_add(horizon_ms)) }
+}
+
+/// One live float gauge, with no future points. The replay buffer
+/// keeps its slot, so returning to it on expiry cannot allocate.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Gauge {
+    pub group: u32,
+    pub timestamp_ms: u64,
+    cursor: u64,
+    value: Finite,
+    rank: u32,
+}
+
+impl Gauge {
+    pub fn empty() -> Gauge { Gauge { group: NONE, timestamp_ms: 0, cursor: 0, value: Finite::zero(), rank: NONE } }
+    pub fn active(&self) -> bool { self.group != NONE }
+
+    pub fn replace(&mut self, fold: &mut Fold, histograms: &Points, timestamp_ms: u64, cursor: u64, value: Finite) -> Result<(), QueryError> {
+        if self.rank != NONE {
+            self.rank = fold.rank(Some(self.rank), order_of(value))?;
+        } else {
+            fold.take(Amount::Float(self.value), histograms)?;
+            fold.add(Amount::Float(value), histograms)?;
+        }
+        self.timestamp_ms = timestamp_ms;
+        self.cursor = cursor;
+        self.value = value;
+        Ok(())
+    }
+}
+
+/// Active, time-ordered windows need just these two edges. The wheel
+/// continues to determine delivery order, including equal deadlines.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Window {
+    pub group: u32,
+    pub len: u32,
+    head: u32,
+    tail: u32,
+    first_ms: u64,
+    pub last_ms: u64,
+}
+
+const NONE: u32 = u32::MAX;
+
+#[derive(Copy, Clone, Drop)]
+struct Link {
+    amount: Amount,
+    cursor: u64,
+    next: u32,
+    /// The head time lives in Window. A pop learns the following time
+    /// from the same link as the amount, without chasing its successor.
+    next_ms: u64,
+}
+
+/// One storage pool per evaluator. Points of adjacent series that arrive
+/// together stay adjacent. Removal returns the slot to the same pool.
+#[derive(Drop)]
+pub(crate) struct Pool {
+    links: Vec<Link>,
+    free: u32,
+}
+
+impl Pool {
+    pub fn new() -> Pool { Pool { links: Vec::new(), free: NONE } }
+
+    fn insert(&mut self, entry: Entry) -> Result<u32, QueryError> {
+        let id = self.free;
+        let link = Link { amount: entry.amount, cursor: entry.cursor, next: NONE, next_ms: 0 };
+        if let Some(slot) = self.links.get_mut(id as usize) {
+            self.free = slot.next;
+            *slot = link;
+            return Ok(id);
+        }
+        let id = u32::try_from(self.links.len()).map_err(|_| QueryError::Limit)?;
+        if id == NONE { return Err(QueryError::Limit); }
+        self.links.try_push(link).map_err(|_| QueryError::Allocation)?;
+        Ok(id)
+    }
+}
+
+impl Window {
+    pub fn empty() -> Window { Window { group: NONE, len: 0, head: NONE, tail: NONE, first_ms: 0, last_ms: 0 } }
+
+    fn push(&mut self, pool: &mut Pool, entry: Entry) -> Result<(), QueryError> {
+        let id = pool.insert(entry)?;
+        if let Some(last) = pool.links.get_mut(self.tail as usize) { last.next = id; last.next_ms = entry.timestamp_ms; }
+        else { self.head = id; self.first_ms = entry.timestamp_ms; }
+        self.last_ms = entry.timestamp_ms;
+        self.tail = id;
+        self.len = self.len.saturating_add(1);
+        Ok(())
+    }
+
+    fn pop(&mut self, pool: &mut Pool) -> Result<Entry, QueryError> {
+        let slot = pool.links.get_mut(self.head as usize).ok_or(QueryError::Invalid)?;
+        let Link { amount, cursor, next, next_ms } = *slot;
+        let entry = Entry { timestamp_ms: self.first_ms, amount, cursor };
+        slot.next = pool.free;
+        pool.free = self.head;
+        self.head = next;
+        self.len = self.len.saturating_sub(1);
+        self.first_ms = next_ms;
+        if next == NONE { self.tail = NONE; }
+        Ok(entry)
+    }
+
+    pub fn deadline(&self, span: u64) -> u64 { self.first_ms.saturating_add(span) }
+
+    pub fn roll(&mut self, pool: &mut Pool, histograms: &mut Points, fold: &mut Fold, entry: Option<Entry>, span: u64, now_ms: u64) -> Result<(), QueryError> {
+        if let Some(entry) = entry {
+            self.push(pool, entry)?;
+            fold.add(entry.amount, histograms)?;
+        }
+        for _ in 0..self.len {
+            if self.deadline(span) > now_ms { break; }
+            let old = self.pop(pool)?;
+            fold.take(old.amount, histograms)?;
+            if let Amount::Buckets(id) = old.amount { histograms.remove(id); }
+        }
+        Ok(())
+    }
+
+    /// A delta adds the newest value and subtracts the oldest. Replace
+    /// only the endpoints that move, still in the group's exact accumulator.
+    pub fn change(&mut self, pool: &mut Pool, histograms: &Points, fold: &mut Fold, entry: Option<Entry>, span: u64, now_ms: u64) -> Result<(), QueryError> {
+        if let Some(entry) = entry {
+            let latest = pool.links.get(self.tail as usize).ok_or(QueryError::Invalid)?.amount;
+            fold.take(latest, histograms)?;
+            self.push(pool, entry)?;
+            fold.add(entry.amount, histograms)?;
+        }
+        if self.deadline(span) > now_ms { return Ok(()); }
+        let first = pool.links.get(self.head as usize).ok_or(QueryError::Invalid)?.amount;
+        fold.add(first, histograms)?;
+        for _ in 0..self.len {
+            if self.deadline(span) > now_ms { break; }
+            let old = self.pop(pool)?;
+            if self.len == 0 { return fold.take(old.amount, histograms); }
+        }
+        let new = pool.links.get(self.head as usize).ok_or(QueryError::Invalid)?.amount;
+        fold.take(new, histograms)
+    }
+
+    pub fn merge_again(&self, pool: &Pool, histograms: &Points, fold: &mut Fold) -> Result<(), QueryError> {
+        let mut at = self.head;
+        for _ in 0..self.len {
+            let link = pool.links.get(at as usize).ok_or(QueryError::Invalid)?;
+            fold.add(link.amount, histograms)?;
+            at = link.next;
+        }
+        Ok(())
+    }
+}
+
+impl Member {
+    pub(crate) fn project(&self, group: u32, gauge: &mut Gauge) {
+        if !self.is_active || self.current != 1 || self.entries.len() != 1 { return; }
+        let Some(Entry { timestamp_ms, cursor, amount: Amount::Float(value) }) = self.newest() else { return; };
+        if self.last_ms != Some(timestamp_ms) { return; }
+        *gauge = Gauge { group, timestamp_ms, cursor, value, rank: self.ranked.unwrap_or(NONE) };
+    }
+
+    pub(crate) fn restore(&mut self, gauge: &mut Gauge) -> Result<(), QueryError> {
+        let entry = self.entries.get_mut(0).ok_or(QueryError::Invalid)?;
+        *entry = Entry { timestamp_ms: gauge.timestamp_ms, cursor: gauge.cursor, amount: Amount::Float(gauge.value) };
+        self.last_ms = Some(gauge.timestamp_ms);
+        gauge.group = NONE;
+        Ok(())
+    }
+
+    /// Start a chain with a single current point. Once a late point, join
+    /// or budget limit needs the general ring, never shuttle a long history
+    /// back and forth. A chain can start again after the history drains.
+    pub(crate) fn pack(&mut self, group: u32, window: &mut Window, pool: &mut Pool) -> Result<(), QueryError> {
+        if !self.is_active || self.current != 1 || self.entries.len() != 1 { return Ok(()); }
+        if self.newest().map(|entry| entry.timestamp_ms) != self.last_ms { return Ok(()); }
+        window.group = group;
+        let entry = self.entries.pop().ok_or(QueryError::Invalid)?;
+        window.push(pool, entry)?;
+        self.current = 0;
+        Ok(())
+    }
+
+    /// Return to the full time-ordered representation for replay, joins,
+    /// ends or budget pressure. A drained window needs no buffer growth.
+    pub(crate) fn unpack(&mut self, window: &mut Window, pool: &mut Pool) -> Result<(), QueryError> {
+        let len = window.len as usize;
+        if self.entries.capacity() < len {
+            let slots = Ring::<Entry>::buffer(len).ok_or(QueryError::Allocation)?;
+            self.entries.rehouse(slots);
+        }
+        self.last_ms = Some(window.last_ms);
+        for _ in 0..len {
+            if !self.entries.push(window.pop(pool)?) { return Err(QueryError::Invalid); }
+        }
+        self.current = len;
+        Ok(())
+    }
 }

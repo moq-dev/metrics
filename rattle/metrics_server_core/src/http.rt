@@ -5,7 +5,7 @@
 
 use metrics_query::QueryError;
 use metrics_block::BlockHash;
-use metrics_core::{Grant, PrincipalRole};
+use metrics_core::{DataQuality, Grant, PrincipalRole, TimeRange};
 use metrics_ring::CommitSummary;
 use metrics_store::dedup::Receipt;
 use metrics_store::{Envelope, FrameSource, StoreError};
@@ -455,7 +455,7 @@ fn of_prom(error: metrics_prom::PromError) -> IngestError {
 }
 
 /// Validates the whole decoded request before handing the writer a single envelope.
-pub fn prepare_ingest(frame: &[u8], format: Format, emitter: Option<&str>, grant: Grant, role: PrincipalRole, principal_id: u64, now_ms: u64) -> Result<PreparedIngest, IngestError> {
+pub fn prepare_ingest(frame: &[u8], format: Format, emitter: Option<&str>, grant: Grant, role: PrincipalRole, principal_id: u64, now_ms: u64, window: (u64, u64)) -> Result<PreparedIngest, IngestError> {
     if frame.len() > format.limit() { return Err(IngestError::TooLarge); }
     let (id, digest) = identity(format, principal_id, emitter, frame)?;
     let mut prepared = match format {
@@ -477,11 +477,22 @@ pub fn prepare_ingest(frame: &[u8], format: Format, emitter: Option<&str>, grant
             // Two decoded bodies cover a 2,000-series send with 16 long labels
             // per series, including the parser's per-reference allocation charges.
             let max_batches = (2 * metrics_prom::MAX_REQUEST_BYTES / metrics_wire::model::MAX_DECODED_BYTES) as u32;
-            let context = metrics_prom::Context { grant: &grant, role, scope, run_id: metrics_wire::model::RunId::new(digest).map_err(|_| IngestError::Invalid)?, batch_id: 1, now_ms, max_batches };
+            let quality_window = TimeRange::closed(now_ms.saturating_sub(window.0), now_ms.saturating_add(window.1).saturating_add(1)).ok_or(IngestError::Invalid)?;
+            let context = metrics_prom::Context { quality_window, grant: &grant, role, scope, run_id: metrics_wire::model::RunId::new(digest).map_err(|_| IngestError::Invalid)?, batch_id: 1, now_ms, max_batches };
             let decoded = metrics_prom::decode_prw2(frame, &context).map_err(of_prom)?;
             let mut samples = 0u64;
             for batch in decoded.batches() { samples = samples.saturating_add(batch.sample_count() as u64); }
-            let envelope = crate::engine::envelope(id, grant, role, Labels::empty(), decoded.batches()).map_err(ingest_store)?;
+            let mut envelope = crate::engine::envelope(id, grant, role, Labels::empty(), decoded.batches()).map_err(ingest_store)?;
+            if samples > 0 {
+                for i in 0..decoded.quality_count() {
+                    let scope = decoded.quality_scope(i).ok_or(IngestError::Invalid)?;
+                    for flag in [DataQuality::CARDINALITY_SHED, DataQuality::LATE_OR_LAGGED, DataQuality::TYPE_MISMATCH_SKIPPED] {
+                        if let Some((first, last)) = decoded.quality_times(i, flag) {
+                            envelope.note_loss(scope, flag, first, last).map_err(ingest_store)?;
+                        }
+                    }
+                }
+            }
             let remote = Remote {
                 histograms: decoded.histograms(), no_value: decoded.no_value(), drops: decoded.drops(),
                 exemplars: decoded.exemplars(), histogram_ends: decoded.into_histogram_ends().map_err(of_prom)?,

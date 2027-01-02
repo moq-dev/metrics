@@ -303,12 +303,21 @@ impl Compactor {
         Ok(pending)
     }
 
+    // Loss-only footers have no source to roll up. Keep their original
+    // interval until even an hourly query can no longer reach it.
+    fn prunable(&self, infos: &[BlockInfo], now_ms: u64, leased: &BlockSet) -> Result<Vec<usize>, StoreError> {
+        let mut gone = prune(infos, &Policy::new(self.retention), now_ms, leased).map_err(of_compact)?;
+        let cutoff = now_ms.saturating_sub(self.retention.window_ms(Resolution::OneHour));
+        gone.retain(|at| infos.get(*at).is_some_and(|info| !info.provenance.is_empty() || info.end_ms <= cutoff));
+        Ok(gone)
+    }
+
     /// Bodies to verify before asking for deletions. Only expired() can authorize a
     /// deletion, and it checks again against the current listing, time and leases.
     pub fn to_verify(&self, now_ms: u64, leased: &BlockSet) -> Result<Vec<usize>, StoreError> {
         if self.listed.iter().all(|block| block.directory.verified) { return Ok(Vec::new()); }
         let infos = self.infos()?;
-        let gone = prune(&infos, &Policy::new(self.retention), now_ms, leased).map_err(of_compact)?;
+        let gone = self.prunable(&infos, now_ms, leased)?;
         self.required(&infos, &gone)
     }
 
@@ -316,7 +325,7 @@ impl Compactor {
     /// decision if any replacement, coverage or horizon it uses still needs checking.
     pub fn expired(&self, now_ms: u64, leased: &BlockSet, engine: &crate::engine::Engine) -> Result<crate::expiry::Expiry, StoreError> {
         let infos = self.infos()?;
-        let gone = prune(&infos, &Policy::new(self.retention), now_ms, leased).map_err(of_compact)?;
+        let gone = self.prunable(&infos, now_ms, leased)?;
         if !self.required(&infos, &gone)?.is_empty() { return Err(StoreError::Invalid); }
         crate::expiry::Expiry::prepare(engine, crate::cold::directory(&self.tenant)?, &infos, gone, self.retention, now_ms)
     }

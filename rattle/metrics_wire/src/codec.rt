@@ -165,11 +165,20 @@ fn get_text<'a>(data: &'a [u8], at: &mut usize, max: usize, budget: &mut DecodeB
 
 fn put_u64(out: &mut Vec<u8>, value: u64) -> Result<(), WireError>
 {
+    if value < 128 { return put_byte(out, value as u8); }
     put_varint(out, value)
 }
 
 fn get_u64(data: &[u8], at: &mut usize) -> Result<u64, WireError>
 {
+    // Single-byte indices, timestamp deltas and small values are
+    // canonical by construction. Leave longer integers to the full parser.
+    if let Some(&byte) = data.get(*at) {
+        if byte < 128 {
+            *at += 1;
+            return Ok(byte as u64);
+        }
+    }
     get_varint(data, at)
 }
 
@@ -647,7 +656,8 @@ fn get_groups(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut D
     for later in (0..count).rev() {
         let head = before_tail(data, later, MIN_RECORD_BYTES)?;
         let group = get_group(head, at, names, budget)?;
-        index.try_push(crate::batch::GroupIndex::new(groups.len())?).map_err(|_| WireError::Allocation)?;
+        let order = crate::batch::sort_key(group.labels(), group.name());
+        index.try_push(crate::batch::GroupIndex::new(groups.len(), order)?).map_err(|_| WireError::Allocation)?;
         groups.try_push(group).map_err(|_| WireError::Allocation)?;
     }
     crate::batch::index_groups(&groups, &mut index)?;

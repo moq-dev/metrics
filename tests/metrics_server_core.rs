@@ -1840,6 +1840,38 @@ fn remote_literal(series: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
+fn remote_losses_keep_collector_time_through_rollup() {
+    let mut server = server(&format!("{SETTINGS}\nraw-ms 7200000"));
+    // The omitted counter has timestamp zero, outside raw retention.
+    let send = remote_request(true);
+    for _ in 0..2 {
+        assert_eq!(read(&server.respond(&send).unwrap().unwrap()).0, 400);
+    }
+    server.flush().unwrap();
+    let verify = |server: &mut Server| {
+        let end = NOW.div_ceil(MINUTE) * MINUTE;
+        let query = "metrics('a', 'hits') | increase(1m) | sum | every 1m | stale 1m";
+        for (time, marked) in [(end - MINUTE, false), (end, true), (end + MINUTE, false)] {
+            let result = ask(server, query, time, Some(time + 1));
+            let flags = result.get("quality").get("flags").items();
+            assert_eq!(flags.len(), usize::from(marked), "{result:?}");
+            if marked {
+                assert_eq!(flags[0].str(), "type_mismatch_skipped");
+            }
+        }
+    };
+    verify(&mut server);
+    let mut now = NOW;
+    wait(&mut server, &mut now, NOW + 4 * HOUR);
+    let mut later = Frame::new(1);
+    later.delta(now, "a", "other", "", 1);
+    server.push(1, "", &later.encode()).unwrap();
+    server.flush().unwrap();
+    assert!(server.compact("a").unwrap() > 0);
+    verify(&mut server);
+}
+
+#[test]
 fn remote_allocation_refusal_can_only_commit_once_or_halt() {
     for (bytes, status, samples) in [
         (remote_request(false), 204, 1),

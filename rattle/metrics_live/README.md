@@ -105,19 +105,24 @@ A keyframe has all rows, and the first frame after a view is built is one. So is
 
 ## Cost
 
-`just bench-live` has 10,000 series that each send a sample a second, two thirds of them into windows of ten seconds, on one core of a busy Neoverse-V3 host before the histogram buffer changes:
+The [benchmark](../../tests/bench/live.rs) sends one sample per second for each of 10,000 series. Five alternating pairs on one Intel Core Ultra 7 270K Plus P-core with an exclusive Quest gate gave these medians [min, max] at e63088e5. Both executables used the `just bench-live` recipe with `--focused`. Spread apply includes expiry between ticks. The synchronized column measures expiry before the frames of the tick.
 
-| | 20 views |
-| --- | --- |
-| Views, for each sample | 1.8 µs, so 0.09 µs a view. The ring itself takes 0.6 µs. |
-| Tick: expiry since the last batch, and the frames of all views | 0.44 ms, at worst 0.53 ms |
-| Frames | 6.5 kB a tick in all |
+| Work | Before (3908f828) | With compact windows |
+| --- | --- | --- |
+| 20 views, spread apply, ns/sample | 842 [784, 892] | 305 [299, 339] |
+| 20 views, synchronized expiry, µs | 3,383 [3,376, 3,860] | 691 [686, 700] |
+| 100 views, spread apply, ns/sample | 867 [839, 910] | 304 [301, 328] |
+| Frames, 20 spread, µs | 54 [54, 62] | 68 [67, 78] |
+| Frames, 20 synchronized, µs | 68 [66, 76] | 72 [72, 73] |
+| Frames, 100 spread, µs | 64 [62, 74] | 79 [79, 88] |
 
-A sum costs a sample 0.07 µs, an extremum 0.2 to 0.3 µs, and a quantile 0.25 µs. If all 10,000 series send in the same millisecond, all of their points leave the windows together too, and that one tick takes 11 ms.
+The 100-view run adds 80 distinct metrics without traffic. The [per-step measurements](https://github.com/moq-dev/metrics/pull/195) include runs with concurrent work on the machine. Those timings vary more.
 
-The 100-view spread run adds 80 distinct metrics with no traffic, keeping the same matching queries. Pass `--focused` to the benchmark executable for just the 20-view spread, 20-view synchronized and 100-view spread runs.
+For an ordered window no longer than the staleness interval, the oldest point is due before or at the time the series goes silent. Except for extrema, a view can then keep just the two edges, times, length and group in a 32-byte [window](src/member.rt) on x86-64. Each retained point occupies a reusable 40-byte slot in that view’s pool. The departing point carries the next deadline. A delta changes only the endpoints that moved. A current raw float gauge fits in a separate 32-byte record.
 
-Sums and counts take values out again in constant time. Merged buckets take work bounded by the run limit and scale range. Extrema, distinct values, names and the ranks of `topk` are in [skip lists](src/order.rt) whose shape depends on the seed. `std`'s `BTreeMap` isn't used, since in the pinned Rattle nothing says that taking out of it ([kixel-ai/rattle#109](https://github.com/kixel-ai/rattle/issues/109)) and walking it ([#142](https://github.com/kixel-ai/rattle/issues/142)) can't abort without memory. Group lookup uses a keyed hash and compares full names, even for groups folded at the limit. Ordered names still supply keyframes and top-k by key.
+Each view keeps its own point limits, admissions and recovery. A chain starts with one current point. Late and future input, ends, joins and per-series pressure restore the ordered ring for that member. Eviction drains the chain in place. Restoring a long history can grow its buffer. The empty ring retains capacity, so a smaller working set can still cost more total memory.
+
+Sums and counts take values out again in constant time. Merged buckets take work bounded by the run limit and scale range. Min and max keep one indexed binary heap per group. A member keeps a handle through value changes, including ties. Removing it recycles the handle. Distinct values, names and the ranks of `topk` are in [skip lists](src/order.rt) whose shape depends on the seed. `std`'s `BTreeMap` isn't used, since in the pinned Rattle nothing says that taking out of it ([kixel-ai/rattle#109](https://github.com/kixel-ai/rattle/issues/109)) and walking it ([#142](https://github.com/kixel-ai/rattle/issues/142)) can't abort without memory. Group lookup uses a keyed hash and compares full names, even for groups folded at the limit. Ordered names still supply keyframes and top-k by key.
 
 The [timing wheel](src/wheel.rt) indexes the first differing hexadecimal digit of a deadline and the clock. Bitmaps skip empty levels and slots. A synchronized batch can drain directly. A coarse slot that may hide earlier deadlines splits into finer slots, down to one millisecond. Cancellation can cause an early wake, but a split moves every remaining deadline down at least one level.
 

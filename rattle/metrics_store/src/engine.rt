@@ -296,7 +296,7 @@ impl Engine {
         let id = envelope.source.emitter_id();
         let before = self.dedup.emitter(id);
         let mut emitter = None;
-        let mut history = 0u64;
+        let mut history = envelope.loss_bytes as u64;
         for (batch, bytes) in envelope.batches.iter().zip(&envelope.frames) {
             if !fresh_batch(before, &mut emitter, id, batch, now_ms)? { continue; }
             if self.window.get().has_jumped(now) { return Err(StoreError::ClockJump); }
@@ -470,6 +470,16 @@ impl Engine {
             taken.note_times(import);
             self.note_full(&mut taken, import)?;
             ends.try_push(Some((self.window.samples().len(), self.window.events().len()))).map_err(|_| StoreError::Allocation)?;
+        }
+        // No new persistent state for a send consisting solely of parser errors.
+        // Repeats have already stopped in admit. Refusals discard this provisional history.
+        if summary.stored != 0 || summary.folded != 0 {
+            for (scope, flag, first, last) in &envelope.losses {
+                staged.loss_partition(tenant_of(scope.as_str()), *first, *last)?.note_mark(scope.as_str(), *flag, None)?;
+                taken.times.add(*first);
+                taken.times.add(*last);
+            }
+            staged.charge(envelope.loss_bytes);
         }
         let owner = match envelope.owner() { Some(name) => Some(crate::codec::copy_text(name)?), None => None };
         let retirements = owner.as_deref().map_or(0, |name| self.dedup.retirements(name, self.config.owner_tables()));

@@ -7,7 +7,7 @@ use metrics_sketch::SketchError;
 use crate::exact::ExactSum;
 use crate::spec::{Amount, Combine, Spec, number, of_order};
 use crate::histogram::{Points, Runs, Scratch};
-use crate::order::Order;
+use crate::order::{Extremes, Order};
 
 /// Merged buckets, at the finest scale that all merged so far have.
 #[derive(Drop)]
@@ -47,7 +47,7 @@ pub struct Fold {
 #[derive(Drop)]
 enum State {
     Sum(ExactSum),
-    Extrema(Order<u64, u32>),
+    Extrema(Extremes),
     Distinct(Order<String, u32>),
     Quantile(Vec<Buckets>),
 }
@@ -119,7 +119,7 @@ impl Fold {
     /// The seed is one that no peer knows.
     pub fn new(seed: u64, combine: Combine) -> Result<Fold, QueryError> {
         let state = match combine {
-            Combine::Least | Combine::Most => State::Extrema(Order::new(seed)),
+            Combine::Least | Combine::Most => State::Extrema(Extremes::new(combine == Combine::Most)),
             Combine::Distinct => State::Distinct(Order::new(seed)),
             Combine::Quantile(_) => {
                 let mut buckets = Vec::new();
@@ -192,13 +192,13 @@ impl Fold {
         }
     }
 
-    pub fn add_extreme(&mut self, order: u64) -> Result<(), QueryError> {
+    pub(crate) fn rank(&mut self, old: Option<u32>, order: u64) -> Result<u32, QueryError> {
         let State::Extrema(extrema) = &mut self.state else { return Err(QueryError::Invalid); };
-        if extrema.increment(order) { Ok(()) } else { Err(QueryError::Allocation) }
+        extrema.set(old, order).ok_or(QueryError::Allocation)
     }
 
-    pub fn take_extreme(&mut self, order: u64) {
-        if let State::Extrema(extrema) = &mut self.state { extrema.decrement_or_remove(order); }
+    pub(crate) fn unrank(&mut self, handle: u32) {
+        if let State::Extrema(extrema) = &mut self.state { extrema.remove(handle); }
     }
 
     pub fn add_distinct(&mut self, value: &String) -> Result<(), QueryError> {
@@ -244,8 +244,7 @@ impl Fold {
                 if self.singles == 0 { return Some(observations); }
                 Finite::new(observations.get() + number(self.singles))
             }
-            (State::Extrema(extrema), Combine::Least) => of_order(*extrema.at(extrema.after(None)?)?.0),
-            (State::Extrema(extrema), Combine::Most) => of_order(*extrema.at(extrema.before(None)?)?.0),
+            (State::Extrema(extrema), Combine::Least | Combine::Most) => of_order(extrema.first()?),
             (State::Distinct(distinct), Combine::Distinct) => Finite::new(number(distinct.len() as u64)),
             _ => None,
         }

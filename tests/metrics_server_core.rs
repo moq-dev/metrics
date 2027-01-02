@@ -1041,39 +1041,6 @@ fn credentials_expire_by_boot_time_even_if_the_wall_clock_stops() {
 }
 
 #[test]
-fn signed_lifetimes_obey_both_clock_gates() {
-    let mut server = server(SETTINGS);
-    let now = NOW / SECOND;
-    assert!(!server.valid_lifetime(NOW - 1, 0, now, now + 1));
-    assert!(server.valid_lifetime(NOW, 0, now, now + 1));
-    assert!(server.valid_lifetime(NOW + 999, 999, now, now + 1));
-    assert!(!server.valid_lifetime(NOW + SECOND, SECOND, now, now + 1));
-    assert!(!server.valid_lifetime(NOW, 0, now, u64::MAX));
-    assert!(!server.valid_lifetime(NOW, 0, u64::MAX, now + 1));
-    assert!(!server.valid_lifetime(NOW - 30 * SECOND, 0, 0, now + 1));
-
-    // A small, tolerated correction must still respect the observed high water.
-    assert_eq!(server.observe(NOW + SECOND, SECOND), Gate::Open);
-    assert!(!server.valid_lifetime(NOW, 0, now, now + 2));
-    assert!(!server.valid_lifetime(NOW, SECOND, now, now + 1));
-    assert!(server.valid_lifetime(NOW, SECOND, now, now + 2));
-
-    // After three readings ordinary service resumes. Even a lifetime covering
-    // both wall readings is refused, so the latch alone must be sufficient.
-    for elapsed in [0, 100, 200] {
-        let wall = NOW - 30 * SECOND + elapsed;
-        let boot = SECOND + elapsed;
-        assert_eq!(server.observe(wall, boot), Gate::Unconfirmed);
-        assert!(!server.valid_lifetime(wall, boot, 0, now + 2));
-        if elapsed == 200 {
-            assert_eq!(server.resume(wall, boot), Ok(()));
-            assert!(!server.valid_lifetime(wall, boot, 0, now));
-            assert!(!server.valid_lifetime(wall, boot, 0, now + 2));
-        }
-    }
-}
-
-#[test]
 fn backward_correction_keeps_history_staging_and_retention_on_ring_time() {
     let mut server = server(SETTINGS);
     let high = NOW + 9 * SECOND;
@@ -1541,104 +1508,6 @@ fn floats_are_short_and_come_back() {
     });
 }
 
-// At most one JSON node per decoded byte, even for a run of opening brackets.
-// A node holds a key, a tagged string and an end index (64 bytes on the host).
-// Allow three slots while growing, an 8-byte minimum string allocation, the
-// decoded input and verifier bytes, and four initial slots plus the depth stack.
-const JWS_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
-    per_byte: 3 * 64 + 8 + 4,
-    fixed: 4 * 64 + 3 * 16 * size_of::<usize>(),
-};
-
-fn jws(token: &str) -> Option<Vec<u8>> {
-    JWS_HEAP.check(token.len(), || core::jws_case(token, "test"))
-}
-
-fn base64url(bytes: &[u8]) -> String {
-    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let mut word = [0; 4];
-        word[1..=chunk.len()].copy_from_slice(chunk);
-        let value = u32::from_be_bytes(word);
-        for shift in [18, 12, 6, 0].into_iter().take(chunk.len() + 1) {
-            out.push(alphabet[((value >> shift) & 63) as usize] as char);
-        }
-    }
-    out
-}
-
-const HEADER: &str = r#"{"alg":"EdDSA","kid":"test","typ":"JWT"}"#;
-const PAYLOAD: &str =
-    r#"{"root":"room","subscribe":["one"],"push":["two"],"jti":"id","nbf":1,"exp":2}"#;
-
-fn framed(header: &str, payload: &str, signature: &[u8]) -> String {
-    format!(
-        "{}.{}.{}",
-        base64url(header.as_bytes()),
-        base64url(payload.as_bytes()),
-        base64url(signature)
-    )
-}
-
-#[test]
-fn jws_keeps_exact_signed_bytes_and_refuses_ambiguous_encodings() {
-    let signature: Vec<u8> = (0..64).collect();
-    let token = framed(HEADER, PAYLOAD, &signature);
-    let (signed, tail) = token.rsplit_once('.').unwrap();
-    let expected = [signed.as_bytes(), &signature].concat();
-    assert_eq!(jws(&token), Some(expected));
-    assert_eq!(core::jws_case(&token, "other"), None);
-    for end in 0..token.len() {
-        assert_eq!(jws(&token[..end]), None);
-    }
-    // The last signature byte is 0x3f. Only the high two bits of 'w' count.
-    assert!(tail.ends_with('w'));
-    for bad in [
-        format!("{}x", &token[..token.len() - 1]),
-        format!("{token}="),
-        format!("{token}."),
-        format!("{signed}..{tail}"),
-        format!("{}.e31.{tail}", base64url(HEADER.as_bytes())), // nonzero unused bits of '{}'
-        framed(HEADER, r#"{"exp":1,"\u0065xp":2}"#, &signature),
-        framed(HEADER, "[]", &signature),
-        framed(HEADER, "{", &signature),
-        framed(HEADER, PAYLOAD, &[0; 65]),
-        framed(
-            HEADER,
-            &format!("{{{} }}", " ".repeat(16 << 10)),
-            &signature,
-        ),
-    ] {
-        assert_eq!(jws(&bad), None);
-    }
-    for header in [
-        r#"{"alg":"none","kid":"test"}"#,
-        r#"{"alg":"HS256","kid":"test"}"#,
-        r#"{"alg":"ES256","kid":"test"}"#,
-        r#"{"kid":"test"}"#,
-        r#"{"alg":"EdDSA"}"#,
-        r#"{"alg":"EdDSA","kid":"test","kid":"test"}"#,
-        r#"{"alg":"EdDSA","kid":"test","typ":"JWE"}"#,
-        r#"{"alg":"EdDSA","kid":"test","jku":"https://example.org"}"#,
-        r#"{"alg":"EdDSA","kid":"test","crit":["b64"],"b64":false}"#,
-    ] {
-        assert_eq!(jws(&framed(header, PAYLOAD, &signature)), None, "{header}");
-    }
-    for n in [1, 3, 5, 1025, 4097] {
-        let dense = format!(r#"{{"x":[{}0]}}"#, "0,".repeat(n));
-        assert!(jws(&framed(HEADER, &dense, &signature)).is_some());
-    }
-    alloc::sweep(
-        "compact JWS",
-        || (),
-        || (),
-        |_, _| jws(&token).ok_or(()),
-        |_| true,
-        |_, value| value,
-    );
-}
-
 /// Hostile bytes of every kind, which wasm32 has to take the same way.
 #[test]
 fn hostile_input_is_the_same_everywhere() {
@@ -1685,21 +1554,6 @@ fn hostile_input_is_the_same_everywhere() {
     };
     requests.iter().for_each(|bytes| respond(bytes));
     let mut rng = Rng::new(1);
-    let signature: Vec<u8> = (0..64).collect();
-    let original = framed(HEADER, PAYLOAD, &signature);
-    let mut record_jws = |token: &str| {
-        let got = jws(token).map(|bytes| base64url(&bytes));
-        parity.add("jws", token.as_bytes(), &show(got));
-    };
-    record_jws(&original);
-    for _ in 0..fuzz::iterations(300) {
-        let token = match rng.below(3) {
-            0 => mutate_text(&mut rng, &original),
-            1 => framed(&mutate_text(&mut rng, HEADER), PAYLOAD, &signature),
-            _ => framed(HEADER, &mutate_text(&mut rng, PAYLOAD), &signature),
-        };
-        record_jws(&token);
-    }
     for _ in 0..fuzz::iterations(300) {
         let golden = rng.pick(&requests).clone();
         let bytes = mutate(&mut rng, &golden);

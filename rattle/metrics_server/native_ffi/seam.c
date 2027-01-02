@@ -1,4 +1,4 @@
-// TLS, Ed25519, zstd and a Landlock version probe. ../src/foreign.rt has the contracts.
+// TLS, zstd and a Landlock version probe, which Rattle's library has no code for. ../src/foreign.rt has the other half, whose contracts are axioms.
 //
 // Nothing here opens a file, a socket or a descriptor, or waits. Bytes go in and out through the slices of a call, and no
 // pointer to them is kept. A session is named by a number and not by a pointer, so a wrong or old one is only refused.
@@ -331,22 +331,6 @@ int64_t metrics_tls_peer(uint64_t number, uint8_t *out, size_t len) {
 	}
 	leave(session);
 	return given;
-}
-
-// RFC 8037 uses the raw public key and the 64-byte Ed25519 signature. Verify
-// the two encoded segments verbatim in one shot. MAX_HEAD bounds the input.
-bool metrics_verify_ed25519(const uint8_t *key, size_t key_len, const uint8_t *input, size_t len, const uint8_t *signature, size_t signature_len) {
-	if (key_len != 32 || signature_len != 64 || len == 0 || len > (16 << 10)) return false;
-	if (OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) != 1) return false;
-	EVP_PKEY *public_key = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, key, key_len);
-	EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-	bool valid = public_key != NULL && ctx != NULL &&
-		EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, public_key) == 1 &&
-		EVP_DigestVerify(ctx, signature, signature_len, input, len) == 1;
-	EVP_MD_CTX_free(ctx);
-	EVP_PKEY_free(public_key);
-	ERR_clear_error();
-	return valid;
 }
 
 // How long the bytes may be once they are compressed, or 0 if they are too many.

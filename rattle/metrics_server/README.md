@@ -101,7 +101,6 @@ TLS is version 1.3 only. A new certificate needs a restart.
 | A stalled block read leaves other tenants and health checks responsive. Slow peers keep their reservations. | **Tested** with a FIFO, a single socket worker and paused TLS readers. |
 | A peer without a credential gets 401, and one that asks for another tenant, for what its credential isn't for, or with a revoked token or certificate gets 403. | **Tested** over TLS, with tokens and client certificates. |
 | Revocation cuts off queued and running queries within one second and interrupts a response already draining. | **Tested** over TLS with both readers blocked on a FIFO, a stalled credentials read and a paused peer. Scheduling latency and kernel delivery are outside the proof. |
-| The Ed25519 verifier checks the exact signing input and refuses a changed key, message or signature. | **Tested** directly against OpenSSL with a signature from Node. No route calls this function yet. A signed JWT alone gets 401 over TLS. |
 | With `require-client-certificate`, no request is read from a peer without a certificate of the authority. | **Tested**, also with one of another authority and with TLS 1.2. |
 | No path leads out of the two directories. | **Tested** with symbolic links to files that the same user may read. |
 | Requests that come in pieces, many at once, never end, or aren't HTTP or TLS harm nobody else. | **Tested** over sockets. |

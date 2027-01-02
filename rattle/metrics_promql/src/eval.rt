@@ -9,6 +9,7 @@ use crate::vector::{self, Groups, Labels, Matrix, Origin, Sample, Value, Vector}
 use metrics_core::{SeededState, DataQuality, Finite, Grant, NonNegativeFinite, Scope, valid_text};
 use metrics_query::ast::*;
 use metrics_sketch::ExpHistogram;
+use std::collections::BTreeMap;
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 
@@ -848,11 +849,21 @@ struct Grouping<'a> { f: Function, keys: &'a [String], ids: Vec<usize>, join: Op
 #[derive(Drop)]
 struct Fold<'a> { groups: &'a mut Groups, ids: &'a [usize], keys: &'a [String] }
 
-#[derive(Drop)]
-struct NativeGroup { labels: Labels, points: Vec<(u64, ExpHistogram)> }
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct CellKey(usize);
 
 #[derive(Drop)]
-struct NativeRaw { groups: Vec<NativeGroup>, index: Index, remaining: usize, function: Function, window: u64 }
+struct NativeGroup { labels: Labels, cells_index: BTreeMap<CellKey, usize>, cells: Vec<(usize, ExpHistogram)> }
+
+#[derive(Drop)]
+struct NativeRaw {
+    edges: Vec<u64>,
+    groups: Vec<NativeGroup>,
+    index: Index,
+    remaining: usize,
+    function: Function,
+    window: u64,
+}
 
 #[derive(Drop)]
 struct Join { op: Op, pairs: Vec<(usize, usize)>, quality: DataQuality }
@@ -1371,40 +1382,54 @@ fn native_append(raw: &mut NativeRaw, scan: &Scan, series: &[Series], keys: &[St
                 let mut bytes = labels.pairs.capacity().saturating_mul(std::mem::size_of::<(String, String)>());
                 for (key, value) in &labels.pairs { bytes = bytes.saturating_add(key.capacity()).saturating_add(value.capacity()); }
                 raw.remaining = raw.remaining.checked_sub(bytes).ok_or(QueryError::Limit)?;
-                raw.groups.try_push(NativeGroup { labels, points: Vec::new() }).map_err(|_| QueryError::Allocation)?;
+                raw.groups.try_push(NativeGroup { labels, cells_index: BTreeMap::new(), cells: Vec::new() }).map_err(|_| QueryError::Allocation)?;
                 raw.groups.len().saturating_sub(1)
             },
         };
-        let group = raw.groups.get_mut(id).ok_or(QueryError::Invalid)?;
         for (at, point) in &item.points {
             let Datum::Histogram(histogram) = point else { continue; };
             let source = item.histograms.get(*histogram).ok_or(QueryError::Invalid)?;
-            let copy = copy_histogram(source, work)?;
-            let position = group.points.partition_point(|(known, _)| *known < *at);
-            if group.points.get(position).is_some_and(|(known, _)| *known == *at) {
-                let existing = group.points.get_mut(position).ok_or(QueryError::Invalid)?;
-                let before = vector::histogram_bytes(&existing.1);
-                histogram::merge(&mut existing.1, &copy, work)?;
-                let growth = vector::histogram_bytes(&existing.1).saturating_sub(before);
-                raw.remaining = raw.remaining.checked_sub(growth).ok_or(QueryError::Limit)?;
-            } else {
-                raw.remaining = raw.remaining.checked_sub(vector::growth(&group.points).saturating_add(std::mem::size_of::<(u64, ExpHistogram)>()).saturating_add(vector::histogram_bytes(&copy))).ok_or(QueryError::Limit)?;
-                group.points.try_insert(position, (*at, copy)).map_err(|_| QueryError::Allocation)?;
-            }
+            if *at < *raw.edges.first().ok_or(QueryError::Invalid)? || *at > *raw.edges.last().ok_or(QueryError::Invalid)? { continue; }
+            let cell = raw.edges.partition_point(|edge| *edge < *at).saturating_sub(1);
+            let group = raw.groups.get_mut(id).ok_or(QueryError::Invalid)?;
+            charge(work, 1)?;
+            let cell_id = match group.cells_index.get(&CellKey(cell)) {
+                Some(id) => *id,
+                None => {
+                    let bytes = 64usize.saturating_add(std::mem::size_of::<(usize, ExpHistogram)>()).saturating_add(vector::histogram_bytes(source));
+                    raw.remaining = raw.remaining.checked_sub(bytes).ok_or(QueryError::Limit)?;
+                    let id = group.cells.len();
+                    group.cells_index.try_put(CellKey(cell), id).map_err(|_| QueryError::Allocation)?;
+                    group.cells.try_push((cell, copy_histogram(source, work)?)).map_err(|_| QueryError::Allocation)?;
+                    continue;
+                },
+            };
+            let (known, existing) = group.cells.get_mut(cell_id).ok_or(QueryError::Invalid)?;
+            if *known != cell { return Err(QueryError::Invalid); }
+            let before = vector::histogram_bytes(existing);
+            histogram::merge(existing, source, work)?;
+            let after = vector::histogram_bytes(existing);
+            raw.remaining = raw.remaining.checked_sub(after.saturating_sub(before)).ok_or(QueryError::Limit)?;
         }
     }
     Ok(())
 }
 
-fn native_window(points: &[(u64, ExpHistogram)], function: Function, now: u64, window: u64, work: &mut usize) -> Result<Option<Value>, QueryError> {
-    let end = points.partition_point(|(at, _)| *at <= now);
-    let start = points.partition_point(|(at, _)| *at <= now && now.saturating_sub(*at) >= window);
-    if start >= end { return Ok(None); }
-    let first = points.get(start).ok_or(QueryError::Invalid)?.1.scale();
-    let max_buckets = points.get(start).ok_or(QueryError::Invalid)?.1.max_buckets();
+fn native_window(cells: &[(usize, ExpHistogram)], edges: &[u64], function: Function, now: u64, window: u64, work: &mut usize) -> Result<Option<Value>, QueryError> {
+    let lower = now.saturating_sub(window);
+    let from = edges.partition_point(|edge| *edge < lower);
+    let to = edges.partition_point(|edge| *edge < now);
+    let mut first: Option<&ExpHistogram> = None;
+    for (cell, value) in cells {
+        charge(work, 1)?;
+        if *cell >= from && *cell < to { first = Some(value); break; }
+    }
+    let Some(first) = first else { return Ok(None); };
+    let max_buckets = first.max_buckets();
+    let first = first.scale();
     let mut value = ExpHistogram::new(first, max_buckets);
-    for (_, next) in points.get(start..end).ok_or(QueryError::Invalid)? {
-        histogram::merge(&mut value, next, work)?;
+    for (cell, next) in cells {
+        if *cell >= from && *cell < to { histogram::merge(&mut value, next, work)?; }
     }
     let per = if function == Function::Rate { window } else { vector::PLAIN_MS };
     Ok(Some(Value::Histogram(value, per)))
@@ -1448,17 +1473,39 @@ impl<'a> BatchedRange<'a> {
         let leaf_index = if matches!(self.expr.nodes().get(self.inner_nodes.saturating_sub(1)), Some(Node::Call(Function::Rate | Function::Increase, _))) {
             self.inner_nodes.saturating_sub(2)
         } else { self.inner_nodes.saturating_sub(1) };
-        let scan = selected.get(leaf_index).and_then(|entry| entry.as_ref()).ok_or(QueryError::Invalid)?;
-        let native_candidate = scan.indices.iter().all(|row| {
-            series.get(*row).is_some_and(|item| item.kinds == HISTOGRAM && item.points.iter().all(|(_, point)| matches!(point, Datum::Histogram(_))))
+        let Some(scan) = selected.get(leaf_index).and_then(|entry| entry.as_ref()) else { return Ok(()); };
+        let native_candidate = !scan.indices.is_empty() && scan.indices.iter().all(|row| {
+            series.get(*row).is_some_and(|item| item.kinds == HISTOGRAM && item.points.iter().all(|(_, point)| matches!(point, Datum::Histogram(_) | Datum::End)))
         });
-        if self.native.is_some() || (self.groups.is_empty() && native_candidate) {
-            if !native_candidate { return Err(QueryError::TypeMismatch); }
+        let native_function = match self.expr.nodes().get(leaf_index.saturating_add(1)) {
+            Some(Node::Call(Function::Rate | Function::Increase, _)) => true,
+            _ => false,
+        };
+        if self.native.is_some() || (self.groups.is_empty() && native_candidate && native_function) {
+            if !native_candidate {
+                self.skipped = true;
+                return Ok(());
+            }
             if self.native.is_none() {
                 let leaf = match self.expr.nodes().get(leaf_index) { Some(Node::Leaf(leaf)) => leaf, _ => return Err(QueryError::Invalid) };
                 let function = match self.expr.nodes().get(leaf_index.saturating_add(1)) { Some(Node::Call(function, _)) => *function, _ => return Err(QueryError::Invalid) };
                 let window = leaf.window.ok_or(QueryError::Invalid)?;
-                self.native = Some(NativeRaw { groups: Vec::new(), index: Index::new(self.state), remaining: MAX_OUTPUT_BYTES, function, window });
+                let steps = self.end.checked_sub(self.start).ok_or(QueryError::Invalid)?.checked_div(self.step).ok_or(QueryError::Invalid)?.saturating_add(1);
+                if steps > MAX_STEPS as u64 { return Err(QueryError::Limit); }
+                let mut edges = Vec::new();
+                edges.try_reserve_exact(steps.saturating_mul(2) as usize).map_err(|_| QueryError::Allocation)?;
+                for step in 0..steps {
+                    let now = self.start.checked_add(self.step.checked_mul(step).ok_or(QueryError::Overflow)?).ok_or(QueryError::Overflow)?;
+                    edges.try_push(now.saturating_sub(window)).map_err(|_| QueryError::Allocation)?;
+                    edges.try_push(now).map_err(|_| QueryError::Allocation)?;
+                }
+                edges.sort_unstable();
+                let mut unique = Vec::new();
+                unique.try_reserve_exact(edges.len()).map_err(|_| QueryError::Allocation)?;
+                for edge in edges { if unique.last().map_or(true, |last| *last != edge) { unique.try_push(edge).map_err(|_| QueryError::Allocation)?; } }
+                let edge_bytes = unique.capacity().saturating_mul(std::mem::size_of::<u64>());
+                let remaining = MAX_OUTPUT_BYTES.checked_sub(edge_bytes).ok_or(QueryError::Limit)?;
+                self.native = Some(NativeRaw { edges: unique, groups: Vec::new(), index: Index::new(self.state), remaining, function, window });
             }
             native_append(self.native.as_mut().ok_or(QueryError::Invalid)?, scan, series, self.group_keys, &mut self.work)?;
             return Ok(());
@@ -1520,13 +1567,15 @@ impl<'a> BatchedRange<'a> {
             let steps = self.end.checked_sub(self.start).ok_or(QueryError::Invalid)?.checked_div(self.step).ok_or(QueryError::Invalid)?.saturating_add(1);
             if steps > MAX_STEPS as u64 { return Err(QueryError::Limit); }
             for _ in 0..steps { self.groups.try_push(Groups::new()).map_err(|_| QueryError::Allocation)?; }
-            let NativeRaw { groups: native_groups, function, window, .. } = raw;
+            let NativeRaw { edges, groups: mut native_groups, function, window, .. } = raw;
             self.group_count = native_groups.len();
-            for (id, native) in native_groups.into_iter().enumerate() {
+            for (id, mut native) in native_groups.into_iter().enumerate() {
+                charge(&mut self.work, native.cells.len().saturating_mul(usize::BITS as usize))?;
+                native.cells.sort_unstable_by(|left, right| left.0.cmp(&right.0));
                 let mut at = self.start;
                 for step in 0..steps {
                     charge(&mut self.work, 1)?;
-                    if let Some(value) = native_window(&native.points, function, at, window, &mut self.work)? {
+                    if let Some(value) = native_window(&native.cells, &edges, function, at, window, &mut self.work)? {
                         let (before, after) = {
                             let group = self.groups.get_mut(step as usize).ok_or(QueryError::Invalid)?;
                             group.bind_budget(self.remaining);

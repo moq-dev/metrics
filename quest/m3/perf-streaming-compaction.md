@@ -21,18 +21,14 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite):
 - **2. Disjoint columnar fast path in `metrics_compact` (`rattle/metrics_compact/src/{head,points,rollup}.rt`):**
   - Detect the common case where input chunks for a series in a raw merge are strictly disjoint in time (`prev.last_ms < next.first_ms`): concatenate/stream columnar timestamps and values directly without unpacking into row-oriented `Vec<Point<S>>`, allocating heap `Slots` buffers for `sort_by_time` (`points.rt:24-29, 144-235`), restoring/re-encoding `StoredHistogram` runs twice, or re-running 10-pass `Values::reals` decimal trials!
   - Pre-reserve vectors in `Head::supply` (`head.rt:38-44`) and `fuse()` (`rollup.rt:189-221`), and fuse gauge rollup `gather` + `lift` + `fuse` into a single pass instead of 3 sequential `Vec` allocations.
-- **3. Eliminate redundant footer re-decoding & cached-block SHA-256 (`rattle/metrics_store/src/compact.rt`, `rattle/metrics_compact/src/plan.rt`):**
-  - Ensure `Compactor` retains parsed `BlockInfo` / `Arc<Index>` across `plan()`, `stranded()`, and `expired()` (building cleanly on `m3/store-ranged-block-reads.md`) so `Compactor::infos()` never re-decodes wire footers on every call or under the store lock during `expire()`.
-  - Remove redundant full-block `verify(block)` SHA-256 inside `Compactor::add_cached()` (`compact.rt:100-112`) for blocks already verified on cache admission, and avoid rebuilding `picked = picked.union(...)` from scratch on every loop iteration in `plan_rollup` / `plan_merges` (`plan.rt:160, 211`).
+- **3. Reuse compaction metadata and provenance (`rattle/metrics_store/src/compact.rt`, `rattle/metrics_compact/src/plan.rt`):**
+  - Reuse parsed `BlockInfo` across `plan()`, `stranded()`, `to_verify()` and `expired()`. The [MB04 directory](/rattle/metrics_store/README.md#reading-an-immutable-object) already retains the decoded `Index`. Keep the check of every body needed to authorize deletion.
+  - Avoid rebuilding `picked = picked.union(...)` from scratch on every loop iteration in `plan_rollup` / `plan_merges` (`plan.rt:160, 211`).
 - **4. Multi-core parallel page compression (`rattle/metrics_store/src/press.rt`, `rattle/metrics_server/src/{compaction,store}.rt`):**
   - Extend `Press` (and `BlockWriter`) to emit batches of independent raw granule pages so `moq-metrics` compresses pages in parallel across worker threads (each using its thread-local `ZSTD_CCtx`) and seals pages in deterministic order.
 - **5. Verification & physics hillclimb:**
   - Add a frozen compaction benchmark (merging 16 raw blocks / 10k series + 1m rollup with mixed scopes and events) measuring MB/s, wall time, and peak RSS via `quest gate` (≥ 5 alternating A/B trials, reverting non-wins). Any Rust benchmark harness added here is tracked for native-Rattle porting in [Rewrite benchmarks in native Rattle](/quest/m5/native-rattle-benchmarks.md).
   - Preserve every `metrics_compact` / `metrics_store` formal proof, random history differential oracle, crash/OOM refusal sweeps, and wasm32 parity; regenerate and publish MIR and pass `nix develop --command just ci`.
-
-## Required
-
-- [Ranged footer and page reads for metrics_store](/quest/m3/store-ranged-block-reads.md) - settles `MB04` `Compactor` tail/page APIs and `page_items` sizing before streaming compaction builds on them
 
 ## Related
 

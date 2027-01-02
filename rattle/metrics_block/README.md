@@ -8,20 +8,20 @@ It uses the [shared scopes, time ranges, finite values and `DataQuality`](../met
 
 1. Give `BlockBuilder` every `Series`, `Event` and quality mark, in any order. Scopes are a parsed `metrics_core::Scope`, or `None` for the root. `build` sorts them, names their text by a dictionary and refuses what no reader would take.
 2. For `Codec::Raw`, `Draft::seal` makes the block. For `Codec::Zstd`, compress each `Draft::page` and give them all to `Draft::seal_stored`.
-3. To read, fetch the last bytes of a block. `Trailer::read` takes 44 of them and says how long the footer is, and `Index::open` takes any tail that holds both.
+3. To read, fetch the last bytes of a block. `Trailer::read` takes 40 of them. Check its hash against the object name and bound its footer length before requesting more bytes. `Index::open(tail, total)` authenticates the footer and checks that the page lengths, footer and trailer exactly fill the object.
 4. `Index::select` answers a `ScopeSelector`, class, metric, labels and half-open `TimeRange` from the footer, and `Index::place` says which page has a chunk. `Index::select_events` uses the same typed scope and range boundary to pick pages that may have events. `None` selects every scope, including root overflow. `Index::extent` says which bytes a page is.
 5. Check the bytes with `Page::holds`, or let `Index::stored` cut them out of a whole block and check them. Decompress them to exactly `Page::raw_len` bytes, then call `Index::chunks` or `Index::events`.
 
-`verify` checks a whole block against its SHA-256, which is also the block's name. Opening a footer doesn't, as it only sees the tail: each part has a CRC-32C of its own.
+`verify` checks both magic words, the directory and every stored page. A suffix alone cannot check the leading magic or unread pages. The name must come from a trusted listing. SHA-256 binds the contents to that name but does not identify the writer.
 
 ## Format
 
 | Part | Bytes |
 | --- | --- |
-| Magic | `MB03` |
+| Magic | `MB04` |
 | Pages | Those of events, then those of chunks (granules), one after another, each compressed apart from the rest |
 | Footer | Described below, never compressed |
-| Trailer | Footer length and footer CRC-32C (`u32`, little-endian), SHA-256 of all that comes before it, `MB03` |
+| Trailer | Footer length (`u32`, little-endian), 32 bytes of `SHA-256(MB04 || footer || footer_len)`, `MB04` |
 
 Unsigned integers are LEB128 varints, as in `metrics_core::varint`, and signed ones are zigzag varints. A `u128` is its high and its low half. Tags and `bool`s take a byte. A number that takes more bytes than it needs is refused. Each list starts with its length. Text is UTF-8 without control characters, by `metrics_core::valid_text`.
 
@@ -33,7 +33,7 @@ Unsigned integers are LEB128 varints, as in `metrics_core::varint`, and signed o
 4. A header for each chunk: scope, overflow class, metric, sorted labels, kind, first and last timestamp, and number of samples. They are in the order of these fields.
 5. A posting for each label: which chunks have it, as runs of `(start, length)`.
 6. What each page of events has: first and last scope, and the half-open time range.
-7. For each page: number of items, stored length, raw length, and CRC-32C of the stored bytes. The lengths add up to where each page starts.
+7. For each page: number of items, stored length, raw length, and 32 bytes of SHA-256 of the stored bytes. The lengths add up to where each page starts.
 
 The reader builds directories for page byte offsets and first chunk numbers. Looking up an extent or a granule takes constant time. Locating a chunk by number uses binary search. A third list records chunks with overflow or folded labels. None of these directories is serialized. Cache and query admission charge all three, spare vector capacity and nested string, label and run allocations. Both targets use the larger 64-bit MIR layout for slots containing pointers.
 
@@ -78,7 +78,7 @@ A label is a key, a value and whether overflow folded the value. So a folded val
 | --- | --- |
 | A page, raw or stored | 64 MiB |
 | Each list, and the dictionary | 2<sup>32</sup> - 1 items |
-| Footer | 4 GiB |
+| Footer | 2<sup>32</sup> − 1 bytes on wire, 64 MiB in the store |
 
 A block has no secrets from whoever can write one, so take only blocks from your own store. The reader preallocates at most 4,096 items per list. It skips that reservation when the remaining input has less than one byte per item or cannot cover the slots at 35 bytes per input byte (a 280-byte chunk takes at least eight bytes on disk). It then grows the list as it reads items. Limit the footer length that you fetch and how many pages you decode at once to limit memory.
 
@@ -88,7 +88,7 @@ The builder ends a page before what it holds could pass 64 MiB, so only a single
 
 ## Size and speed
 
-`just bench-block` measured this on an x86-64 server that also had other work, with zstd at level 3. The target is at most 2 bytes a sample for steady counters and gauges. All sizes include the footer.
+These measurements predate MB04. See [cold reads](../metrics_store/README.md#cold-read-measurements) for the new format. `just bench-block` measured this on an x86-64 server that also had other work, with zstd at level 3. The target is at most 2 bytes a sample for steady counters and gauges. All sizes include the footer.
 
 | Series | 1 s for an hour | With 5 ms jitter |
 | --- | --- | --- |
@@ -115,11 +115,12 @@ The builder ends a page before what it holds could pass 64 MiB, so only a single
 | Claim | How we know |
 | --- | --- |
 | Nothing here panics, runs forever or has undefined behavior, for any bytes and any calls. No failed allocation aborts. | **Proven** by Rattle for the MIR of [src](src). [Allows.antt](specs/Allows.antt) allows nothing but fallible allocations, and those only where a block is written, read or built. |
+| A successful open authenticates the directory against its trailer. A successful whole-block check also matches every page length and SHA-256 digest. | **Proven** by [`opened`, `intact` and `holds`](specs/Block.antt). Collision resistance is an assumption. |
 | If `Index::seal` gives a block, `Index::open` gives back the same footer from the whole block, `verify` gives its hash, and each page's extent holds the bytes that went in. | **Proven**: [`Sealed`](specs/Block.antt) and the contract of [`seal`](src/block.rt). `open` may instead run out of memory. |
 | If `encode_chunks` gives a page, `decode_chunks` gives back the same chunks or runs out of memory. The same goes for events. | **Proven** by the contracts in [page.rt](src/page.rt), and as one statement by `reread` and `reopened` in [cases.rt](src/cases.rt). Equality includes every bit of every float. |
 | `Index::open`, `Index::chunks`, `Index::events` and `verify` accept exactly the bytes that the format describes, and otherwise fail. | **Proven** against [the format as a parser](specs/Format.antt), which the writer and the reader share. That the format is the one described above is **tested** by an [independent decoder](../../tests/metrics_block.rs) of a counter's page. |
 | An accepted footer has its lists in order, its ids inside the dictionary, its chunks and event pages inside the time range, and as many chunks as its granules say. Chunks of a series never overlap. Event page scopes never go backwards. Pages have positive item counts, and raw lengths agree with stored lengths for the raw codec. Its scopes are valid, and only what overflowed and quality marks may be of the root. | **Proven** by [`valid_index`](specs/Index.antt) and the formats of its columns. |
-| Accepted columns use canonical start transitions, XOR changes and run repeats. Integer rollup sums respect their extrema and a latest total cannot start after its timestamp. | **Proven** by [Columns.antt](specs/Columns.antt) and [Chunk.antt](specs/Chunk.antt). The decoders are also **tested** against forged pages with repaired checksums. |
+| Accepted columns use canonical start transitions, XOR changes and run repeats. Integer rollup sums respect their extrema and a latest total cannot start after its timestamp. | **Proven** by [Columns.antt](specs/Columns.antt) and [Chunk.antt](specs/Chunk.antt). The decoders are also **tested** against forged pages with repaired hashes. |
 | The page directories hold the prefix sums of stored lengths and granule sizes. The uncertainty list records every overflow or folded header. A wire page list cannot overflow a 64-bit offset. | **Proven** by the [Index invariants](src/index.rt). Chunk lookup and decoded heap accounting are **tested** against a scan, live native allocations and matching wasm32 charges. |
 | An accepted page of events has only valid scopes, and no run that is zero. | **Proven** by the [format of its columns](specs/Event.antt) and the contracts in [page.rt](src/page.rt). That invalid ones are refused is also **tested** in Rust, and at the builder in wasm32. |
 | `crc32c` and `sha256` compute their mathematical definitions. | **Proven** against [Digest.antt](specs/Digest.antt), without foreign code. That these are the published functions is **tested** by the vectors of RFC 3720 and FIPS 180-4. |
@@ -127,7 +128,7 @@ The builder ends a page before what it holds could pass 64 MiB, so only a single
 | `BlockBuilder` puts everything into the block that it was given, in order. | That it sorts is **proven**. Cross-page event key uniqueness is **tested** with different page budgets, and the remaining behavior with 400 random blocks, half of them compressed. |
 | `Index::select` finds the chunks that a scan of the headers would, and `Index::select_events` misses no page that has a wanted event. | **Tested** with random queries of all four kinds of selector and of none, on blocks with escaped slashes and a root that overflowed, against a scan that shares no code with the crate. A forged posting cannot add a chunk without the matching label. Missing postings can still omit results. |
 | Decimal floats come back bit for bit. | **Tested** with 80,000 values. The code compares the bits of each before it picks this form. |
-| Every cut and every flipped bit of a block is refused, and a hostile footer or page behind valid checksums does no harm. | The harm is **proven** absent. The refusals are **tested** on [one block](src/cases.rt), as is reading on after 30,000 changed footers and changed pages. |
+| Every cut and every flipped bit of a block is refused, and a hostile footer or page behind valid hashes does no harm. | The harm is **proven** absent. The refusals are **tested** on [one block](src/cases.rt), as is reading on after 30,000 changed footers and changed pages. |
 | Rust and wasm32 write the same block and read the same values from it, and the interpreter agrees. | **Tested** by the [recorded cases](mir/cases.txt) and both contract suites, in [Rust](../../tests/metrics_block.rs) and [Node.js](../../tests/metrics_block.mjs). |
 | zstd gives back what it compressed, stays inside its buffers and never yields more than a page's raw length. | **Assumed** of libzstd, and **tested**. The native binding refuses oversized output, empty input and frames without the exact advertised size before allocating. A wrong page is an error or wrong samples, but no unsafety of the proven core. |
 | Without memory, the builder and every reader give `Allocation`, change nothing and leak nothing. | **Tested** by refusing each allocation in turn in [Rust](../../tests/metrics_block.rs). |

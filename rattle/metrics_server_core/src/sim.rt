@@ -129,8 +129,8 @@ fn compact(engine: &Engine, objects: &mut MockStore, tenant: &str) -> Result<usi
     for key in &keys { compactor.add(key.as_str(), &objects.get(key)?)?; }
     let mut steps = 0usize;
     for _ in 0..MANY {
-        if !compactor.plan(now)? || !step(&mut compactor, objects)? { break; }
-        steps = steps.saturating_add(1);
+        if !compactor.plan(now)? { break; }
+        if step(&mut compactor, objects)? { steps = steps.saturating_add(1); }
     }
     let leased = engine.store().leased().map_err(|_| StoreError::Allocation)?;
     for at in compactor.expired(now, &leased)? { objects.delete(compactor.key(at).ok_or(StoreError::Invalid)?); }
@@ -144,7 +144,7 @@ fn step(compactor: &mut Compactor, objects: &mut MockStore) -> Result<bool, Stor
     for _ in 0..MANY {
         let Some((block, page)) = compactor.wants() else { break; };
         let block = objects.get(compactor.key(block).ok_or(StoreError::Invalid)?)?;
-        compactor.read(open(&block)?.stored(page, &block).map_err(|_| StoreError::Corrupt)?)?;
+        compactor.read(open(&block)?.stored(page.at, &block).map_err(|_| StoreError::Corrupt)?)?;
     }
     if !compactor.finish()? { return Ok(false); }
     for _ in 0..MANY {
@@ -183,7 +183,7 @@ fn history(mut reader: metrics_store::engine::RangeReader<'_>, objects: &mut Moc
         let Some((key, page)) = reader.wants_page() else { break; };
         let block = objects.get(key).map_err(of_store)?;
         let index = Index::open(&block, block.len() as u64).map_err(of_block)?;
-        let raw = index.stored(page, &block).map_err(of_block)?;
+        let raw = index.stored(page.at, &block).map_err(of_block)?;
         reader.supply(raw)?;
     }
     reader.finish()

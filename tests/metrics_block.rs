@@ -805,7 +805,7 @@ fn blocks_give_back_what_went_in() {
     }
 }
 
-const TRAILER: usize = 44;
+const TRAILER: usize = 40;
 
 /// `select` against a test of every chunk's own key.
 #[test]
@@ -974,7 +974,11 @@ fn pages_end_before_they_get_too_big() {
 }
 
 // Chunks are the densest: 280 bytes for at least eight (kind, five list lengths, value tag and latest flag).
-// A list in a chunk or in the footer takes less for each byte that it adds.
+// MB04 stores at least three varints and a 32-byte hash per page. Even counting
+// the offset and granule directories, it costs 64 native bytes per 35 wire bytes.
+// Doubling a vector can keep three times its old capacity live, with four slots to start.
+const PAGE_SLOT: usize = size_of::<Page>() + size_of::<u64>() + size_of::<usize>();
+const _: () = assert!(PAGE_SLOT <= size_of::<Chunk>() && PAGE_SLOT * 8 <= size_of::<Chunk>() * 35);
 const BLOCK_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
     per_byte: 3 * size_of::<Chunk>() / 8,
     fixed: 4 * size_of::<Chunk>(),
@@ -1027,8 +1031,12 @@ fn the_densest_pages_fit_the_heap_limit() {
         latest: None,
     };
     // The index also keeps the position of each header that overflowed.
-    for class in [OverflowClass::Exact, OverflowClass::OverflowDetail] {
-        let mut builder = BlockBuilder::new(meta(Codec::Raw), u32::MAX);
+    for (class, items) in [
+        (OverflowClass::Exact, u32::MAX),
+        (OverflowClass::OverflowDetail, u32::MAX),
+        (OverflowClass::Exact, 1),
+    ] {
+        let mut builder = BlockBuilder::new(meta(Codec::Raw), items);
         for at in 0..4097 {
             builder
                 .push_series(Series {
@@ -1042,6 +1050,15 @@ fn the_densest_pages_fit_the_heap_limit() {
         }
         let block = seal(builder.build().unwrap(), Codec::Raw).bytes;
         let index = open_block(&block).unwrap();
+        if items == 1 {
+            assert_eq!(index.page_count(), 4097);
+            let footer = Trailer::read(&block).unwrap().footer_len as usize + TRAILER;
+            let tail = &block[block.len() - footer..];
+            BLOCK_HEAP
+                .check(footer, || Index::open(tail, block.len() as u64))
+                .unwrap();
+            continue;
+        }
         assert_eq!(index.page_count(), 1);
         let chunks = read_chunks(&index, 0, index.stored(0, &block).unwrap()).unwrap();
         assert_eq!(chunks.len(), 4097);
@@ -1096,17 +1113,24 @@ impl FieldsFit for Events {
     }
 }
 
-/// Puts right checksums on a block whose footer changed, so that its decoder has to deal with it.
+/// Repairs the root hash of a block whose footer changed, so that its decoder has to deal with it.
 fn resealed(block: &[u8], footer: &[u8]) -> Vec<u8> {
     let trailer = Trailer::read(block).unwrap();
     let mut bytes = block[..block.len() - TRAILER - trailer.footer_len as usize].to_vec();
     bytes.extend_from_slice(footer);
     bytes.extend_from_slice(&(footer.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&crc32c(footer).to_le_bytes());
-    let hash = BlockHash::of(&bytes).unwrap();
+    let hash = BlockHash::of(
+        &[
+            b"MB04".as_slice(),
+            footer,
+            &(footer.len() as u32).to_le_bytes(),
+        ]
+        .concat(),
+    )
+    .unwrap();
     bytes.extend_from_slice(&hash.high.to_be_bytes());
     bytes.extend_from_slice(&hash.low.to_be_bytes());
-    bytes.extend_from_slice(b"MB03");
+    bytes.extend_from_slice(b"MB04");
     bytes
 }
 
@@ -1114,8 +1138,14 @@ fn resealed(block: &[u8], footer: &[u8]) -> Vec<u8> {
 fn every_truncation_and_flipped_bit_is_refused() {
     let block = golden_block().unwrap().bytes;
     assert!(explore(&block));
-    // BlockHash::of reserves only the final two 64-byte SHA-256 blocks.
-    let check = |bytes: &[u8]| alloc::bounded(bytes.len(), 128, || verify(bytes));
+    // Whole verification opens the same bounded footer, then holds the directory
+    // and only the two final SHA-256 blocks while hashing each page in turn.
+    let check = |bytes: &[u8]| {
+        let (index, opening) = alloc::peak(|| open_block(bytes));
+        let pages = index.map_or(0, |index| index.decoded_heap_bytes() as usize + 128);
+        alloc::bounded(bytes.len(), pages.max(opening as usize), || verify(bytes))
+    };
+    assert!(check(&block).is_ok());
     for len in 0..block.len() {
         assert!(open_block(&block[..len]).is_err(), "{len} bytes");
         assert!(check(&block[..len]).is_err(), "{len} bytes");
@@ -1125,16 +1155,11 @@ fn every_truncation_and_flipped_bit_is_refused() {
         bytes[bit / 8] ^= 1 << (bit % 8);
         assert!(check(&bytes).is_err(), "bit {bit}");
         assert!(
-            !explore(&bytes) || bit / 8 < 4 || is_hash(bit / 8, block.len()),
+            !explore(&bytes) || bit / 8 < 4,
             "bit {bit} of {}",
             8 * block.len()
         );
     }
-}
-
-/// Whether a byte is part of the hash, which only `verify` checks. So it is with the magic at the front.
-fn is_hash(at: usize, len: usize) -> bool {
-    (len - 36..len - 4).contains(&at)
 }
 
 #[test]
@@ -1658,7 +1683,7 @@ fn records_answers_for_wasm32() {
     let mut parity = fuzz::Parity::new();
     let rng = &mut Rng::new(1);
     for _ in 0..fuzz::iterations(1000) {
-        // Without right checksums hardly anything gets past the trailer.
+        // Without matching hashes hardly anything gets past the trailer.
         let hostile = match rng.below(8) {
             0 => fuzz::mutate(rng, &block),
             _ => resealed(&block, &fuzz::mutate(rng, footer)),
@@ -2031,7 +2056,7 @@ fn direct_selectors_take_an_escaped_slash_for_text() {
     assert_eq!(near(TimeRange::closed(0, START).unwrap()), 0);
 }
 
-/// Cuts a block into its footer's bytes, to change them behind right checksums.
+/// Cuts a block into its footer's bytes, to change them behind a valid hash.
 fn footer_of(block: &[u8]) -> Vec<u8> {
     let len = Trailer::read(block).unwrap().footer_len as usize;
     block[block.len() - TRAILER - len..block.len() - TRAILER].to_vec()
@@ -2416,7 +2441,7 @@ fn one_page(chunk: Chunk) -> Vec<u8> {
     builder.build().unwrap().seal().unwrap().bytes
 }
 
-// Change a single column and repair both checksums, so a checksum failure cannot satisfy the test.
+// Change a single column and repair both hashes, so a hash failure cannot satisfy the test.
 fn forged_column(block: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     let index = Index::open(block, block.len() as u64).unwrap();
     let page = index.stored(0, block).unwrap();
@@ -2425,10 +2450,14 @@ fn forged_column(block: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     let mut bytes = block.to_vec();
     bytes[4..4 + forged.len()].copy_from_slice(&forged);
     let mut footer = footer_of(block);
-    let old = encode_varint(crc32c(page) as u64).unwrap();
+    let digest = |data: &[u8]| {
+        let h = BlockHash::of(data).unwrap();
+        [h.high.to_be_bytes(), h.low.to_be_bytes()].concat()
+    };
+    let old = digest(page);
     assert!(footer.ends_with(&old));
     footer.truncate(footer.len() - old.len());
-    footer.extend(encode_varint(crc32c(&forged) as u64).unwrap());
+    footer.extend(digest(&forged));
     resealed(&bytes, &footer)
 }
 
@@ -2535,7 +2564,7 @@ fn hostile_layouts() -> Vec<Vec<u8>> {
     let index = Index::open(&block, block.len() as u64).unwrap();
     let page = index.page(0).unwrap();
     let len = page.raw_len as u64;
-    let checksum = page.checksum as u64;
+    let hash = [page.hash.high.to_be_bytes(), page.hash.low.to_be_bytes()].concat();
     let footer = footer_of(&block);
     let forge = |old: &[u64], new: &[u64]| {
         resealed(
@@ -2543,9 +2572,16 @@ fn hostile_layouts() -> Vec<Vec<u8>> {
             &replaced(&footer, &wire_words(old), &wire_words(new)),
         )
     };
+    let descriptor = |items, raw| [wire_words(&[items, len, raw]), hash.clone()].concat();
+    let change_page = |items, raw| {
+        resealed(
+            &block,
+            &replaced(&footer, &descriptor(1, len), &descriptor(items, raw)),
+        )
+    };
     vec![
-        forge(&[1, len, len, checksum], &[0, len, len, checksum]),
-        forge(&[1, len, len, checksum], &[1, len, len + 1, checksum]),
+        change_page(0, len),
+        change_page(1, len + 1),
         forge(
             &[0, 0, START + 1, START + 2, 1, 1],
             &[1, 1, START + 1, START + 2, 0, 0],

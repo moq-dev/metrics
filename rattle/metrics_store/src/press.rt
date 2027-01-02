@@ -27,9 +27,18 @@ impl Press {
     pub(crate) fn new() -> Press { Press { waiting: Vec::new(), blocks: Vec::new() } }
 
     pub(crate) fn add(&mut self, tenant: Option<Scope>, draft: Draft) -> Result<(), StoreError> {
+        if !self.admit(tenant, draft, crate::gather::MAX_ANSWER_BYTES)? { return Err(StoreError::Limit); }
+        Ok(())
+    }
+
+    /// A directory must fit both the encoded suffix limit and a reader's decoded budget.
+    pub(crate) fn admit(&mut self, tenant: Option<Scope>, draft: Draft, budget: u64) -> Result<bool, StoreError> {
+        if draft.footer_bound() > budget.min(crate::cold::MAX_FOOTER_BYTES as u64) { return Ok(false); }
+        if draft.reopened_heap_bytes().map_err(of_block)? > budget.min(crate::gather::MAX_ANSWER_BYTES) { return Ok(false); }
         // A block of only marks has no pages.
-        if draft.pages().is_empty() { return self.seal(tenant, draft, Vec::new()); }
-        self.waiting.try_push(Pressing { tenant, draft, stored: Vec::new() }).map_err(|_| StoreError::Allocation)
+        if draft.pages().is_empty() { self.seal(tenant, draft, Vec::new())?; }
+        else { self.waiting.try_push(Pressing { tenant, draft, stored: Vec::new() }).map_err(|_| StoreError::Allocation)?; }
+        Ok(true)
     }
 
     /// The next page to compress.
@@ -40,6 +49,7 @@ impl Press {
 
     /// Takes that page back compressed. The last page of a block seals it.
     pub(crate) fn supply(&mut self, stored: Vec<u8>) -> Result<(), StoreError> {
+        if stored.is_empty() { return Err(StoreError::Corrupt); }
         let Some(mut pressing) = self.waiting.pop() else { return Err(StoreError::Invalid); };
         pressing.stored.try_push(stored).map_err(|_| StoreError::Allocation)?;
         if pressing.stored.len() < pressing.draft.pages().len() { return self.waiting.try_push(pressing).map_err(|_| StoreError::Allocation); }
@@ -51,6 +61,7 @@ impl Press {
         let (resolution, (start_ms, end_ms)) = (draft.index().resolution(), draft.index().time_range());
         let block = draft.seal_stored(stored).map_err(of_block)?;
         let key = ColdKey::new(&tenant, resolution, start_ms, end_ms, block.hash)?;
+        crate::cold::tail_bytes(key.as_str(), &block.bytes, block.bytes.len() as u64)?;
         self.blocks.try_push(SealedBlock { key, bytes: block.bytes }).map_err(|_| StoreError::Allocation)
     }
 

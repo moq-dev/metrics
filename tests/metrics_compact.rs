@@ -2380,3 +2380,372 @@ fn saturated_rollup_counts_still_produce_readable_buckets() {
         assert_eq!(facts.qualities, BTreeMap::from([("a".into(), 4)]));
     }
 }
+
+#[test]
+fn size_bands_start_at_the_smallest_candidate_even_across_a_power_of_fanout() {
+    let merges = |sizes: [u64; 4]| {
+        let blocks = sizes
+            .into_iter()
+            .enumerate()
+            .map(|(i, bytes)| {
+                let cursor = i as u64 + 1;
+                let mut block = listed_span(Resolution::OneHour, cursor, cursor, cursor + 100);
+                block.bytes = bytes;
+                block
+            })
+            .collect();
+        Catalog::new(blocks)
+            .unwrap()
+            .plan_merges(&Limits::new(4, 8, 1 << 20).unwrap())
+            .unwrap()
+            .len()
+    };
+    // MB04's single-bucket rollups and their merges straddle 4^4 bytes.
+    assert_eq!(merges([275, 146, 148, 277]), 1);
+    assert_eq!(merges([275, 146, 148, 4 * 146]), 0);
+}
+
+#[test]
+fn a_smaller_third_block_cannot_move_the_first_gauge_past_its_correction() {
+    let mut blocks = vec![];
+    for (cursor, bytes) in [(1, 1200), (2, 1500), (3, 1300)] {
+        let mut block = listed_span(Resolution::Raw, cursor, cursor, 100 + cursor);
+        block.bytes = bytes;
+        blocks.push(block);
+    }
+    blocks.push(listed_span(Resolution::OneMinute, 1, 3, 104));
+    let catalog = Catalog::new(blocks).unwrap();
+    let tasks = catalog
+        .plan_merges(&Limits::new(2, 2, 1 << 20).unwrap())
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0]
+            .inputs
+            .iter()
+            .map(|at| catalog.hash(*at).unwrap().high)
+            .collect::<Vec<_>>(),
+        [101, 102]
+    );
+}
+
+#[test]
+fn a_late_third_flush_cannot_move_a_gauge_past_its_correction() {
+    let mut flushes = [
+        ring(8, 1, 1).cell("a", DEPTH, 5, Cell::Level(5)),
+        ring(8, 2, 2).cell("a", DEPTH, 5, Cell::Level(9)),
+        ring(8, 3, 3).cell("a", REQUESTS, 6, count(1)),
+    ];
+    let mut store = Store::default();
+    let mut blocks = vec![];
+    for (flush, (end, size)) in flushes.iter_mut().zip([(10, 1200), (30, 1300), (20, 1500)]) {
+        flush.end_ms = START + end;
+        let block = seal(flush, 20);
+        blocks.push(BlockInfo::of(&open(&block.bytes), block.hash, size).unwrap());
+        store.put(block);
+    }
+    // The minute covers all three, allowing raw merges. Only the raw tier is read below.
+    let minute = job(Resolution::OneMinute, &flushes).unwrap().unwrap();
+    blocks
+        .push(BlockInfo::of(&open(&minute.bytes), minute.hash, minute.bytes.len() as u64).unwrap());
+    let catalog = Catalog::new(blocks).unwrap();
+    let tasks = catalog
+        .plan_merges(&Limits::new(2, 2, 1 << 20).unwrap())
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    store.compact(&catalog, &tasks[0], false);
+    let all = Task {
+        output: Resolution::Raw,
+        inputs: vec![0, 1],
+    };
+    let raw = store.run(&store.catalog(), &all).unwrap().unwrap();
+    let facts = read(&raw.bytes, MOST_SAMPLES as usize);
+    assert_eq!(facts.cells[&(name("a", DEPTH), START + 5)], Cell::Level(9));
+}
+
+/// The oracle is the last append to each key. For the observed answer, use the same
+/// ordering and de-duplication as a raw merge on the reader's time selection.
+fn check_gauges(store: &Store, expected: &BTreeMap<(Name, u64), Cell>) {
+    let catalog = store.catalog();
+    let raw: Vec<_> = (0..catalog.len())
+        .filter_map(|at| {
+            let index = open(store.get(catalog.hash(at).unwrap()));
+            (index.resolution() == Resolution::Raw).then(|| (at, index.time_range()))
+        })
+        .collect();
+    let mut windows = BTreeSet::from([(0, u64::MAX)]);
+    for (_, ts) in expected.keys() {
+        windows.insert((*ts, ts + 1));
+    }
+    for (from, to) in windows {
+        let inputs = raw
+            .iter()
+            .filter_map(|&(at, (start, end))| (start < to && from < end).then_some(at))
+            .collect();
+        let task = Task {
+            output: Resolution::Raw,
+            inputs,
+        };
+        let output = store.run(&catalog, &task).unwrap().unwrap();
+        let mut actual = read(&output.bytes, MOST_SAMPLES as usize).cells;
+        actual.retain(|(_, t), _| from <= *t && *t < to);
+        let mut wanted = expected.clone();
+        wanted.retain(|(_, t), _| from <= *t && *t < to);
+        assert_eq!(actual, wanted, "reading {from}..{to}");
+    }
+}
+
+fn check_raw_plan(flushes: &[Flush], sizes: &[u64], covered: &[usize]) {
+    let mut store = Store::default();
+    let mut expected = BTreeMap::new();
+    let mut listing = vec![];
+    for (flush, size) in flushes.iter().zip(sizes) {
+        expected.extend(flush.facts.cells.clone());
+        let block = seal(flush, 20);
+        listing.push(BlockInfo::of(&open(&block.bytes), block.hash, *size).unwrap());
+        store.put(block);
+    }
+    check_gauges(&store, &expected);
+    let covered: Vec<_> = covered.iter().map(|&at| flushes[at].clone()).collect();
+    let minute = job(Resolution::OneMinute, &covered).unwrap().unwrap();
+    listing
+        .push(BlockInfo::of(&open(&minute.bytes), minute.hash, minute.bytes.len() as u64).unwrap());
+    store.put(minute);
+    let catalog = Catalog::new(listing).unwrap();
+    for task in catalog
+        .plan_merges(&Limits::new(2, 2, 1 << 20).unwrap())
+        .unwrap()
+    {
+        store.compact(&catalog, &task, false);
+        check_gauges(&store, &expected);
+    }
+}
+
+fn correction(epoch: u128, cursor: u64, end: u64, scope: &str, value: i128) -> Flush {
+    let mut flush = ring(epoch, cursor, cursor).cell(scope, DEPTH, 5, Cell::Level(value));
+    flush.end_ms = START + end;
+    flush
+}
+
+#[test]
+fn raw_order_across_a_restart() {
+    let flushes = [
+        correction(8, 1, 20, "b", 1),
+        correction(3, 1, 30, "a", 5),
+        correction(3, 2, 10, "a", 9),
+    ];
+    check_raw_plan(&flushes, &[1200, 1300, 1500], &[0, 1, 2]);
+}
+
+#[test]
+fn raw_order_in_a_narrow_window() {
+    // Only a wide read sees the newest end of epoch 3. A merge must not promote
+    // it above epoch 8 in the narrow read of the correction.
+    let mut last = ring(3, 2, 2).cell("b", DEPTH, 25, Cell::Level(1));
+    last.start_ms = START + 21;
+    last.end_ms = START + 30;
+    let flushes = [
+        correction(3, 1, 10, "a", 5),
+        correction(8, 1, 20, "a", 9),
+        last,
+    ];
+    // Wide and narrow reads can already disagree across epochs. Keep their original
+    // winners by comparing both windows before and after replacing the two inputs.
+    let mut store = Store::default();
+    for flush in &flushes {
+        store.put(seal(flush, 20));
+    }
+    store.put(job(Resolution::OneMinute, &flushes).unwrap().unwrap());
+    let read_window = |store: &Store, end| {
+        let catalog = store.catalog();
+        let inputs = (0..catalog.len())
+            .filter(|&at| {
+                let index = open(store.get(catalog.hash(at).unwrap()));
+                index.resolution() == Resolution::Raw && index.time_range().0 < end
+            })
+            .collect();
+        let output = store
+            .run(
+                &catalog,
+                &Task {
+                    output: Resolution::Raw,
+                    inputs,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        read(&output.bytes, MOST_SAMPLES as usize).cells[&(name("a", DEPTH), START + 5)].clone()
+    };
+    let check = |store: &Store| {
+        assert_eq!(read_window(store, START + 6), Cell::Level(9));
+        assert_eq!(read_window(store, START + 30), Cell::Level(5));
+    };
+    check(&store);
+    let catalog = store.catalog();
+    for task in catalog
+        .plan_merges(&Limits::new(2, 2, 1 << 20).unwrap())
+        .unwrap()
+    {
+        store.compact(&catalog, &task, false);
+        check(&store);
+    }
+}
+
+#[test]
+fn raw_order_cannot_skip_an_unready_or_differently_sized_correction() {
+    let flushes = [
+        correction(3, 1, 10, "a", 5),
+        correction(3, 2, 20, "a", 9),
+        correction(3, 3, 30, "b", 1),
+    ];
+    check_raw_plan(&flushes, &[1200, 6000, 1300], &[0, 1, 2]);
+    check_raw_plan(&flushes, &[1200, 1250, 1300], &[0, 2]);
+    check_raw_plan(&flushes, &[1200, 1500, 1300], &[0, 1, 2]);
+}
+
+#[test]
+fn raw_order_survives_every_step() {
+    fuzz::cases("raw order", 12, |rng| {
+        let mut store = Store::default();
+        let mut expected = BTreeMap::new();
+        let fanout = 2 + rng.below(2) as u32;
+        let limits = Limits::new(fanout, fanout + rng.below(2) as u32, 1 << 20).unwrap();
+        let mut retry = vec![];
+        for restart in 0..3 {
+            let epoch = u128::from(rng.next()) + 1;
+            // All epochs reach progressively later instants even when their last flush
+            // is late. Their random epoch identifiers say nothing about write order.
+            for cursor in 1..=5 {
+                let mut flush = correction(
+                    epoch,
+                    cursor,
+                    1000 * (restart + 1) + rng.below(800),
+                    rng.pick(&["a", "b"]),
+                    i128::from(rng.next() as i64),
+                );
+                // Read another correction in a window that excludes all previous epochs.
+                flush = flush.cell(
+                    "c",
+                    DEPTH,
+                    1000 * (restart + 1) - 1,
+                    Cell::Level(cursor.into()),
+                );
+                // Keep one eligible run so a planner that never merges cannot pass.
+                let guaranteed = restart == 0 && cursor <= u64::from(fanout);
+                if rng.one_in(3) && !guaranteed {
+                    flush.start_ms -= 10;
+                }
+                if rng.one_in(4) && !guaranteed {
+                    flush = flush.event(epoch, cursor, 5);
+                    // A large, unrelated column changes the size band.
+                    flush
+                        .facts
+                        .events
+                        .values_mut()
+                        .next()
+                        .unwrap()
+                        .3
+                        .push(("text".into(), "x".repeat(1024)));
+                }
+                expected.extend(flush.facts.cells.clone());
+                store.put(seal(&flush, 1));
+                retry.push(flush);
+            }
+        }
+        check_gauges(&store, &expected);
+        let forever = Policy::new(retention(u64::MAX, u64::MAX, u64::MAX));
+        let mut steps = 0;
+        let mut merged = false;
+        loop {
+            let catalog = store.catalog();
+            let mut tasks = catalog.plan_merges(&limits).unwrap();
+            for tier in [Resolution::OneMinute, Resolution::OneHour] {
+                if let Some(task) = catalog.plan_rollup(&limits, tier, u64::MAX).unwrap() {
+                    tasks.push(task);
+                }
+            }
+            if tasks.is_empty() {
+                break;
+            }
+            let task = rng.pick(&tasks);
+            merged |= task.output == Resolution::Raw;
+            store.compact(&catalog, task, true);
+            check_gauges(&store, &expected);
+            let keys: Vec<_> = store.blocks.keys().copied().collect();
+            for at in
+                prune_listed(store.listing(), &forever, START + HOUR, &BlockSet::new()).unwrap()
+            {
+                store.blocks.remove(&keys[at]);
+                check_gauges(&store, &expected);
+            }
+            if steps < 3 {
+                store.put(seal(rng.pick(&retry), 1));
+                check_gauges(&store, &expected);
+            }
+            steps += 1;
+            assert!(
+                steps < 100,
+                "every step rolls up or reduces the number of live inputs"
+            );
+        }
+        assert!(merged);
+    });
+}
+
+#[test]
+fn short_lived_epochs_keep_their_raw_blocks_until_expiry() {
+    let mut store = Store::default();
+    let flushes: Vec<_> = (1..=32)
+        .map(|epoch| correction(epoch.into(), 1, 100 + epoch, "a", epoch.into()))
+        .collect();
+    for flush in &flushes {
+        store.put(seal(flush, 20));
+    }
+    store.put(job(Resolution::OneMinute, &flushes).unwrap().unwrap());
+    let catalog = store.catalog();
+    assert_eq!(catalog.len(), 33);
+    assert!(
+        catalog
+            .plan_merges(&Limits::new(2, 2, 1 << 20).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    let expected = &flushes.last().unwrap().facts.cells;
+    check_gauges(&store, expected);
+    let keys: Vec<_> = store.blocks.keys().copied().collect();
+    let policy = Policy::new(retention(0, u64::MAX, u64::MAX));
+    let gone = prune_listed(store.listing(), &policy, START + HOUR, &BlockSet::new()).unwrap();
+    assert_eq!(gone.len(), 31);
+    for at in gone {
+        store.blocks.remove(&keys[at]);
+    }
+    check_gauges(&store, expected);
+}
+
+#[test]
+fn a_deferred_raw_input_breaks_the_run_without_stopping_later_merges() {
+    let mut blocks: Vec<_> = (1..=4)
+        .map(|i| listed_span(Resolution::Raw, i, i, 100 + i))
+        .collect();
+    let mut deferred = BlockSet::new();
+    deferred.insert(blocks[1].hash).unwrap();
+    blocks.push(listed_span(Resolution::OneMinute, 1, 4, 105));
+    let catalog = Catalog::new(blocks).unwrap();
+    let tasks = catalog
+        .merge_available(&Limits::new(2, 4, 1 << 20).unwrap(), &deferred)
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].inputs, [2, 3]);
+}
+
+#[test]
+fn an_import_cannot_be_batched_past_a_late_correction() {
+    let mut import = correction(1, 1, 20, "b", 1);
+    import.source = Err(BlockHash { high: 0, low: 1 });
+    let flushes = [
+        import,
+        correction(3, 1, 30, "a", 5),
+        correction(3, 2, 10, "a", 9),
+    ];
+    check_raw_plan(&flushes, &[1200, 1300, 1500], &[0, 1, 2]);
+}

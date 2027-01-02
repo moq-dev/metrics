@@ -4,7 +4,7 @@
 //! that no source is in twice. Gauges and events carry what tells a repeat, and only the last or the first counts.
 
 use core::cmp::Ordering;
-use metrics_block::{BlockBuilder, Chunk, Codec, Draft, Index, Latest, Meta, Resolution, SeriesKind, Total};
+use metrics_block::{BlockBuilder, Chunk, Codec, Draft, EventSpan, Index, Latest, Meta, Resolution, SeriesKind, Total};
 use metrics_core::{DataQuality, TimeRange};
 use crate::catalog::copy_text;
 use crate::choose::{checked, choose};
@@ -38,6 +38,10 @@ struct Open { head: usize, header: usize, kind: SeriesKind, points: Points, ends
 /// What to do about the least of the next chunks.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 enum Next { Take(usize), Pass(usize), Open(usize), End }
+
+fn needs_events(is_known: bool, span: &EventSpan, start_ms: u64, end_ms: u64) -> bool {
+    !is_known || (span.start_ms < end_ms && start_ms < span.end_ms)
+}
 
 /// A merge that waits for a page, or is done.
 #[derive(Drop)]
@@ -164,6 +168,23 @@ impl Merger {
         Some((self.heads.get(head)?.input, page))
     }
 
+    /// Consecutive event pages of this input are consumed together. Series pages depend
+    /// on the other heads, so only the current one is certain to be next.
+    pub fn page_range(&self) -> Option<(u64, u64)> {
+        let (at, page) = self.waits?;
+        let head = self.heads.get(at)?;
+        let (offset, size) = head.index.extent(page).ok()?;
+        let mut len = size as u64;
+        for next in page.checked_add(1)?..head.index.event_page_count() {
+            let span = head.index.event_spans().get(next)?;
+            if !needs_events(head.is_known, span, self.start_ms, self.end_ms) { break; }
+            let more = len.checked_add(head.index.page(next)?.stored_len as u64)?;
+            if more > metrics_block::model::MAX_PAGE_BYTES as u64 { break; }
+            len = more;
+        }
+        Some((offset, len))
+    }
+
     /// Takes the page that `wants` asked for, decompressed. After an error only another merger can go on.
     pub fn supply(&mut self, page: &[u8]) -> Result<(), CompactError> {
         let Some((at, number)) = self.waits.take() else { return refused(CompactError::Invalid); };
@@ -233,7 +254,7 @@ impl Merger {
         for head in pending {
             let Some((_, spans)) = head.index.event_spans().split_at_checked(head.event_page) else { return None; };
             for span in spans {
-                if !head.is_known || (span.start_ms < self.end_ms && self.start_ms < span.end_ms) { return Some((self.event_head, head.event_page)); }
+                if needs_events(head.is_known, span, self.start_ms, self.end_ms) { return Some((self.event_head, head.event_page)); }
                 head.event_page = head.event_page.saturating_add(1);
             }
             self.event_head = self.event_head.saturating_add(1);

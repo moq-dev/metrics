@@ -143,6 +143,11 @@ function history(engine, objects, id) {
 	do {
 		for (let name; (name = text(own.Engine.wants_block(engine, it()))) !== null; ) {
 			const bytes = objects.get(name);
+			const total = BigInt(bytes.length);
+			const need = inner(call(own.tail_bytes, name, api.copy(bytes.slice(-40)), total));
+			assert.equal(inner(call(own.BlockCache.insert_tail, cache, name, api.copy(bytes.slice(-Number(need))), total)), true);
+			assert.equal(call(own.BlockCache.has_block, cache, name), false);
+			assert.equal(call(own.BlockCache.has_directory, cache, name), true);
 			assert.equal(inner(call(own.BlockCache.insert_block, cache, name, api.copy(bytes))), true);
 			assert.equal(call(own.BlockCache.has_block, cache, name), true);
 			const index = inner(block.Index.open(api.copy(bytes), BigInt(bytes.length)));
@@ -153,7 +158,9 @@ function history(engine, objects, id) {
 	} while (!inner(own.Engine.plan_reads(engine, it())));
 	for (let name; (name = text(own.Engine.wants_page_of(engine, it()))) !== null; ) {
 		const page = inner(own.Engine.wants_page(engine, it()));
-		const stored = inner(call(own.BlockCache.stored, cache, name, BigInt(page)));
+		const { at, offset, stored_len } = own.PageSpan.split(api.duplicate(page)).fields;
+		const stored = inner(call(own.BlockCache.stored, cache, name, at));
+		inner(own.PageSpan.check(page, api.copy(objects.get(name).slice(Number(offset), Number(offset) + stored_len))));
 		inner(own.Engine.supply_page(engine, it(), api.copy(types.Slice_u8.split(stored).slice())));
 	}
 	return inner(own.Engine.take_history(engine, it()));

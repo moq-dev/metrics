@@ -1,6 +1,7 @@
 -- How a file is put together.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
-from Rattle.metrics_block.specs.Digest use crc32c, sha256
+from Rattle.metrics_block.specs.Digest use sha256
+from Rattle.core.specs.Numbers.Bits use little_endian
 from Rattle.metrics_block.specs.Format use Format, and_then, fail, return, ◌>>=◌
 from Rattle.metrics_block.specs.Index use index
 from Rattle.metrics_block.specs.Primitives use both, hash, hash_of, word
@@ -13,14 +14,20 @@ from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
 unfoldable pub trailer : Format Trailer
-trailer = word >>= λ footer_len. word >>= λ checksum. hash >>= λ hash. word >>= λ magic.
-    cond (eqb magic MAGIC) (return (record { footer_len = footer_len; checksum = checksum; hash = hash })) fail
+trailer = word >>= λ footer_len. hash >>= λ hash. word >>= λ magic.
+    cond (eqb magic MAGIC) (return (record { footer_len = footer_len; hash = hash })) fail
 
 unfoldable pub trailer_of : (tail : List ℕ) → Option Trailer
-trailer_of tail = cond (leb 44 (length tail)) (and_then (λ (value, _). some value) (trailer.read (drop (length tail - 44) tail))) none
+trailer_of tail = cond (leb 40 (length tail)) (and_then (λ (value, _). some value) (trailer.read (drop (length tail - 40) tail))) none
+
+abbrev pub same_hash : BlockHash → BlockHash → Bool
+same_hash a b = both (eqb a.high b.high) (eqb a.low b.low)
+
+abbrev pub root : List ℕ → ℕ → BlockHash
+root footer len = hash_of (sha256 ((little_endian 4 MAGIC ++ footer) ++ little_endian 4 len))
 
 unfoldable pub holds : Page → List ℕ → Bool
-holds page stored = both (eqb (length stored) page.stored_len) (eqb (crc32c stored) page.checksum)
+holds page stored = both (eqb (length stored) page.stored_len) (same_hash (hash_of (sha256 stored)) page.hash)
 
 unfoldable pub all_hold : List Page → List (List ℕ) → Bool
 all_hold [] [] = true
@@ -38,23 +45,22 @@ end_from start (page ∷ pages) = end_from (start + page.stored_len) pages
 
 -- What a footer says, if it matches its trailer and the length of the whole block.
 unfoldable pub footer_of : Trailer → (footer : List ℕ) → (total : ℕ) → Option Index
-footer_of trailer footer total = cond (eqb (crc32c footer) trailer.checksum)
-    (and_then (λ (i, rest). cond (both (eqb (length rest) 0) (eqb (end_from 4 i.pages + (length footer + 44)) total)) (some i) none)
+footer_of trailer footer total = cond (same_hash (root footer trailer.footer_len) trailer.hash)
+    (and_then (λ (i, rest). cond (both (eqb (length rest) 0) (eqb (end_from 4 i.pages + (length footer + 40)) total)) (some i) none)
       (index.read footer)) none
 
 unfoldable pub opened : (tail : List ℕ) (total : ℕ) → Option Index
-opened tail total = and_then (λ trailer. cond (leb trailer.footer_len (length tail - 44))
-    (footer_of trailer (drop (length tail - 44 - trailer.footer_len) (take (length tail - 44) tail)) total) none) (trailer_of tail)
+opened tail total = and_then (λ trailer. cond (leb trailer.footer_len (length tail - 40))
+    (footer_of trailer (drop (length tail - 40 - trailer.footer_len) (take (length tail - 40) tail)) total) none) (trailer_of tail)
 
-abbrev pub same_hash : BlockHash → BlockHash → Bool
-same_hash a b = both (eqb a.high b.high) (eqb a.low b.low)
+unfoldable pub check_pages : List Page → List ℕ → Bool
+check_pages [] body = true
+check_pages (page ∷ pages) body = both (holds page (take page.stored_len body)) (check_pages pages (drop page.stored_len body))
 
--- The hash of a block that has its magic at both ends and matches the hash in its trailer.
 unfoldable pub intact : List ℕ → Option BlockHash
-intact file = cond (leb 48 (length file)) (and_then (λ (magic, _). cond (eqb magic MAGIC)
-    (and_then (λ (digest, end). and_then (λ (magic, _). cond (eqb magic MAGIC)
-        (cond (same_hash (hash_of (sha256 (take (length file - 36) file))) digest) (some digest) none) none) (word.read end))
-      (hash.read (drop (length file - 36) file))) none) (word.read file)) none
+intact file = cond (leb 4 (length file)) (and_then (λ (magic, _). cond (eqb magic MAGIC)
+    (and_then (λ seal. and_then (λ i. cond (check_pages i.pages (drop 4 file)) (some seal.hash) none)
+      (opened file (length file))) (trailer_of file)) none) (word.read file)) none
 
 -- Where a page starts, and how long it is.
 unfoldable pub extent : (start : ℕ) → List Page → (at : ℕ) → Option (ℕ × ℕ)

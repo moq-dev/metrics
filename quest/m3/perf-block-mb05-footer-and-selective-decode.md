@@ -29,7 +29,6 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice on `MB05` sequencing &
 
 ## Required
 
-- [Ranged footer and page reads for metrics_store](/quest/m3/store-ranged-block-reads.md) - establishes the `MB04` 2-level SHA-256 tail/page contract that `MB05` upgrades cleanly
 - [Accelerate metrics_block digests, zstd reuse, flat arenas, and multi-posting selection](/quest/m3/perf-block-codec-and-digests.md) - provides the flat `Index` arenas and thread-local zstd context reuse that `MB05` builds on
 
 ## Related

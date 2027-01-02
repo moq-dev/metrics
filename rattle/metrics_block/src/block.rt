@@ -1,7 +1,6 @@
 //! The file: a magic, the pages one after another, the footer, and a trailer of fixed size that finds the
 //! footer from the end.
 
-use crate::digest::crc32c;
 use crate::error::BlockError;
 use crate::index::Index;
 use crate::model::{BlockHash, Page};
@@ -9,21 +8,17 @@ use crate::wire::{Reader, Wire, get_word, put_word, refused};
 
 ghost { from Rattle.metrics_block.specs.Format use Gives, Reads, Writes };
 
-/// `MB03`, at both ends. A change to the format changes it.
-const MAGIC: u32 = 0x3330_424d;
+/// `MB04`, at both ends. A change to the format changes it.
+const MAGIC: u32 = 0x3430_424d;
 const MAGIC_BYTES: usize = 4;
-/// The magic and the hash, which the hash doesn't cover.
-const SEAL_BYTES: usize = 36;
 /// How many bytes at the end of a block say where its footer is.
-pub const TRAILER_BYTES: usize = 44;
+pub const TRAILER_BYTES: usize = 40;
 
 /// The end of every block.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub struct Trailer {
     pub footer_len: u32,
-    /// CRC32C of the footer.
-    pub checksum: u32,
-    /// SHA-256 of all that comes before it.
+    /// SHA-256 of the magic, the footer and its little-endian length.
     pub hash: BlockHash,
 }
 
@@ -32,17 +27,15 @@ impl Wire for Trailer {
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
         put_word(out, self.footer_len)?;
-        put_word(out, self.checksum)?;
         self.hash.put(out)?;
         put_word(out, MAGIC)
     }
 
     fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
         let footer_len = get_word(input)?;
-        let checksum = get_word(input)?;
         let hash = BlockHash::get(input)?;
         if get_word(input)? != MAGIC { return refused(BlockError::Unsupported); }
-        Ok(Trailer { footer_len, checksum, hash })
+        Ok(Trailer { footer_len, hash })
     }
 }
 
@@ -58,9 +51,12 @@ impl Trailer {
 
 impl Page {
     /// Whether these are the page's stored bytes.
-    pub fn holds(&self, stored: &[u8]) -> bool
-        ensures { result ≡ specs.holds self.now stored.now }
-    { stored.len() as u64 == self.stored_len as u64 && crc32c(stored) == self.checksum }
+    pub fn holds(&self, stored: &[u8]) -> Result<bool, BlockError>
+        ensures { Gives result (Some (specs.holds self.now stored.now)) }
+    {
+        if stored.len() as u64 != self.stored_len as u64 { return Ok(false); }
+        Ok(BlockHash::of(stored)? == self.hash)
+    }
 }
 
 /// Adds the pages that a list in the footer describes.
@@ -70,7 +66,7 @@ fn put_pages(pages: &[Page], stored: &[Vec<u8>], out: &mut Vec<u8>) -> Result<()
     let mut n = 0usize;
     for page in pages {
         let Some(bytes) = stored.get(n) else { return refused(BlockError::Invalid); };
-        if !page.holds(bytes) { return refused(BlockError::Checksum); }
+        if !page.holds(bytes)? { return refused(BlockError::Checksum); }
         out.try_extend_from_copies(bytes).map_err(|_| BlockError::Allocation)?;
         n += 1;
     }
@@ -95,11 +91,22 @@ fn end_from(start: u64, pages: &[Page]) -> Result<u64, BlockError>
 #[derive(Eq, PartialEq, Drop)]
 pub struct Block { pub bytes: Vec<u8>, pub hash: BlockHash }
 
+/// The footer commits to every page in order. Domain-separate by format version.
+fn root(footer: &[u8], len: u32) -> Result<BlockHash, BlockError>
+    ensures { Gives result (Some (specs.root footer.now len)) }
+{
+    let mut input = Vec::new();
+    input.try_extend_from_copies(&MAGIC.to_le_bytes()).map_err(|_| BlockError::Allocation)?;
+    input.try_extend_from_copies(footer).map_err(|_| BlockError::Allocation)?;
+    input.try_extend_from_copies(&len.to_le_bytes()).map_err(|_| BlockError::Allocation)?;
+    BlockHash::of(&input)
+}
+
 /// Reads a footer that a trailer describes.
 fn read_footer(trailer: Trailer, footer: &[u8], total: u64) -> Result<Index, BlockError>
     ensures { Gives result (specs.footer_of trailer footer.now total) }
 {
-    if crc32c(footer) != trailer.checksum { return refused(BlockError::Checksum); }
+    if root(footer, trailer.footer_len)? != trailer.hash { return refused(BlockError::Checksum); }
     let mut input = Reader::new(footer);
     let index = Index::get(&mut input)?;
     if input.len() != 0 { return refused(BlockError::Invalid); }
@@ -121,10 +128,8 @@ impl Index {
         let footer = out.split_at(start).1;
         if footer.len() as u64 > 0xffff_ffff { return refused(BlockError::Limit); }
         let footer_len = footer.len() as u32;
-        let checksum = crc32c(footer);
+        let hash = root(footer, footer_len)?;
         put_word(&mut out, footer_len)?;
-        put_word(&mut out, checksum)?;
-        let hash = BlockHash::of(&out)?;
         hash.put(&mut out)?;
         put_word(&mut out, MAGIC)?;
         Ok(Block { bytes: out, hash })
@@ -138,6 +143,14 @@ impl Index {
         let front = tail.split_at(tail.len() - TRAILER_BYTES).0;
         if trailer.footer_len as u64 > front.len() as u64 { return refused(BlockError::Truncated); }
         read_footer(trailer, front.split_at(front.len() - trailer.footer_len as usize).1, total)
+    }
+
+    /// Checks the leading word and pages of a complete object against this opened directory.
+    pub fn check_body(&self, block: &[u8]) -> Result<(), BlockError> {
+        if get_word(&mut Reader::new(block))? != MAGIC { return refused(BlockError::Unsupported); }
+        let Some((_, data)) = block.split_at_checked(MAGIC_BYTES) else { return refused(BlockError::Truncated); };
+        if !check_pages(&self.pages, data)? { return refused(BlockError::Checksum); }
+        Ok(())
     }
 
     /// Where a page's stored bytes are in the block, and how many there are.
@@ -157,21 +170,32 @@ impl Index {
         let Some(page) = self.pages.get(at) else { return refused(BlockError::Invalid); };
         if start > block.len() as u64 { return refused(BlockError::Truncated); }
         let Some((bytes, _)) = block.split_at(start as usize).1.split_at_checked(len as usize) else { return refused(BlockError::Truncated); };
-        if !page.holds(bytes) { return refused(BlockError::Checksum); }
+        if !page.holds(bytes)? { return refused(BlockError::Checksum); }
         Ok(bytes)
     }
 }
 
-/// Checks a whole block against its hash, and gives the hash.
+/// Verify each page in order, consuming exactly the lengths in the authenticated directory.
+fn check_pages(pages: &[Page], data: &[u8]) -> Result<bool, BlockError>
+    ensures { Gives result (Some (specs.check_pages pages.now data.now)) }
+{
+    let mut input = Reader::new(data);
+    for page in pages {
+        let Ok(bytes) = input.raw(page.stored_len as usize) else { return Ok(false); };
+        if !page.holds(bytes)? { return Ok(false); }
+    }
+    Ok(true)
+}
+
+/// Checks both magic words, the complete directory and every stored page.
 pub fn verify(block: &[u8]) -> Result<BlockHash, BlockError>
     ensures { Gives result (specs.intact block.now) }
 {
-    if block.len() < MAGIC_BYTES + TRAILER_BYTES { return refused(BlockError::Truncated); }
-    if get_word(&mut Reader::new(block))? != MAGIC { return refused(BlockError::Unsupported); }
-    let (covered, seal) = block.split_at(block.len() - SEAL_BYTES);
-    let mut seal = Reader::new(seal);
-    let hash = BlockHash::get(&mut seal)?;
-    if get_word(&mut seal)? != MAGIC { return refused(BlockError::Unsupported); }
-    if BlockHash::of(covered)? != hash { return refused(BlockError::Checksum); }
-    Ok(hash)
+    if block.len() < MAGIC_BYTES { return refused(BlockError::Truncated); }
+    let mut input = Reader::new(block);
+    if get_word(&mut input)? != MAGIC { return refused(BlockError::Unsupported); }
+    let trailer = Trailer::read(block)?;
+    let index = Index::open(block, block.len() as u64)?;
+    if !check_pages(&index.pages, block.split_at(MAGIC_BYTES).1)? { return refused(BlockError::Checksum); }
+    Ok(trailer.hash)
 }

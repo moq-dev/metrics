@@ -11,11 +11,11 @@
 //! * `checkpoint`, a copy of that of the last flush whose blocks are all in the object store.
 
 use super::disk::{LogStore, NativeLogStore, STAGING};
-use super::object_store::{LocalFs, ObjectStore, ObjectStoreError};
+use super::object_store::{ByteRange, LocalFs, ObjectStore, ObjectStoreError, RangeResponse};
 use super::zstd;
 use metrics_store::{
     AuthorizedPlan, BlockCache, Codec, CompactConfig, Compactor, Engine, Envelope, FlushFile,
-    Index, QueryError, RangeFrame, RawScan, StoreConfig, StoreError, StreamId, TimeRange,
+    Index, PageSpan, QueryError, RangeFrame, RawScan, StoreConfig, StoreError, StreamId, TimeRange,
     partition,
 };
 use std::io::Read;
@@ -307,7 +307,6 @@ impl StoreDriver {
     }
 
     fn seed(&mut self, block: &[u8]) -> Result<(), DriverError> {
-        metrics_store::verify(block).map_err(|_| StoreError::Corrupt)?;
         let index = open_index(block)?;
         for page in 0..index.page_count() {
             self.engine
@@ -576,34 +575,57 @@ impl StoreDriver {
 
     fn fetch_block(&self, key: &str) -> Result<Vec<u8>, DriverError> {
         let block = self.objects.get(key)?;
-        let hash = metrics_store::verify(&block).map_err(|_| StoreError::Corrupt)?;
-        if !key.ends_with(&format!("-{:032x}{:032x}.blk", hash.high, hash.low)) {
-            return Err(StoreError::Corrupt.into());
-        }
+        metrics_store::check_block(key, &block)?;
         Ok(block)
     }
 
-    /// Return verified bytes only if the block cannot be cached. A hit keeps both bytes and directory in place.
-    fn load(&mut self, key: &str) -> Result<Option<Vec<u8>>, DriverError> {
-        if self.cache.has_block(key) {
-            return Ok(None);
+    /// Read only the missing prefix of a long directory. A changed length is never a successful retry.
+    fn tail(&self, key: &str) -> Result<RangeResponse, DriverError> {
+        let probe = self.objects.suffix(key, PROBE)?;
+        if probe.bytes.len() as u64 != probe.total_len.min(PROBE) {
+            return Err(StoreError::Corrupt.into());
         }
-        let block = self.fetch_block(key)?;
-        match self.cache.insert_block(key, &block) {
-            Ok(true) => Ok(None),
-            Ok(false) | Err(StoreError::Allocation) => Ok(Some(block)),
-            Err(error) => Err(error.into()),
+        let need = metrics_store::tail_bytes(key, &probe.bytes, probe.total_len)?;
+        if need <= probe.bytes.len() as u64 {
+            return Ok(probe);
         }
+        let mut bytes = self.exact(
+            key,
+            probe.total_len,
+            probe.total_len - need,
+            need - probe.bytes.len() as u64,
+        )?;
+        bytes
+            .try_reserve_exact(probe.bytes.len())
+            .map_err(|_| StoreError::Allocation)?;
+        bytes.extend_from_slice(&probe.bytes);
+        Ok(RangeResponse {
+            bytes,
+            total_len: probe.total_len,
+        })
     }
 
-    fn cached_page(&mut self, key: &str, page: usize) -> Result<Vec<u8>, DriverError> {
-        let raw_len = self
+    fn exact(&self, key: &str, total: u64, offset: u64, len: u64) -> Result<Vec<u8>, DriverError> {
+        let response = self.objects.range(key, ByteRange::Exact { offset, len })?;
+        if response.total_len != total || response.bytes.len() as u64 != len {
+            return Err(StoreError::Corrupt.into());
+        }
+        Ok(response.bytes)
+    }
+
+    /// Leave a directory in the LRU when it fits. A miss never makes an unverified cache entry.
+    fn load(&mut self, key: &str) -> Result<Option<RangeResponse>, DriverError> {
+        if self.cache.has_directory(key) {
+            return Ok(None);
+        }
+        let response = self.tail(key)?;
+        if self
             .cache
-            .page(key, page)
-            .ok_or(StoreError::Corrupt)?
-            .raw_len;
-        let codec = self.cache.codec(key).ok_or(StoreError::Corrupt)?;
-        decode_page(codec, self.cache.stored(key, page)?, raw_len)
+            .insert_tail(key, &response.bytes, response.total_len)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(response))
     }
 
     /// Rolls up and merges the blocks of a tenant until nothing is left to do, and deletes what is replaced or too old.
@@ -616,23 +638,48 @@ impl StoreDriver {
     ) -> Result<Compacted, DriverError> {
         let mut compactor = Compactor::new(tenant, config)?;
         for key in self.objects.list(&partition(tenant)?, None)? {
-            match self.load(&key)? {
-                Some(bytes) => compactor.add(&key, &bytes)?,
-                None => compactor.add_cached(&key, &mut self.cache)?,
+            // Recheck the live object before trusting it to retire sources, even after a failed earlier run.
+            let tail = self.tail(&key)?;
+            compactor.add_tail(&key, &tail.bytes, tail.total_len)?;
+            if tail.total_len == tail.bytes.len() as u64 {
+                self.cache.insert_block(&key, &tail.bytes)?;
             }
         }
         let mut written = 0;
         while compactor.plan(now_ms)? {
+            // Keep primary inputs open for the step. Additional overlaps can be sparse and unbounded in count.
+            let mut open = std::collections::BTreeMap::new();
             while let Some((block, page)) = compactor.wants() {
-                let key = compactor.key(block).ok_or(StoreError::Invalid)?.to_owned();
-                let raw = match self.load(&key)? {
-                    Some(bytes) => raw_page(&open_index(&bytes)?, page, &bytes)?,
-                    None => self.cached_page(&key, page)?,
+                let key = compactor.key(block).ok_or(StoreError::Invalid)?;
+                let stored = if self.cache.has_block(key) {
+                    self.cache.stored(key, page.at)?
+                } else if !compactor.wants_whole() {
+                    let (offset, len) = compactor.page_range().ok_or(StoreError::Invalid)?;
+                    let bytes = self.exact(key, page.total, offset, len)?;
+                    let mut consumed = 0;
+                    while consumed < len {
+                        let (at, next) = compactor.wants().ok_or(StoreError::Invalid)?;
+                        if at != block || next.offset != offset + consumed {
+                            return Err(StoreError::Invalid.into());
+                        }
+                        let stored = page_bytes(&bytes, offset, next)?;
+                        next.check(stored)?;
+                        compactor.read(&decode_page(next.codec, stored, next.raw_len)?)?;
+                        consumed += u64::from(next.stored_len);
+                    }
+                    continue;
+                } else {
+                    if let std::collections::btree_map::Entry::Vacant(place) = open.entry(block) {
+                        let bytes = self.exact(key, page.total, 0, page.total)?;
+                        compactor.verify_block(block, &bytes)?;
+                        place.insert(bytes);
+                    }
+                    page_bytes(open.get(&block).ok_or(StoreError::Invalid)?, 0, page)?
                 };
-                compactor.read(&raw)?;
+                compactor.read(&decode_page(page.codec, stored, page.raw_len)?)?;
             }
             if !compactor.finish()? {
-                break;
+                continue;
             }
             while let Some(page) = compactor.page() {
                 let stored = zstd::compress(page, ZSTD_LEVEL).ok_or(DriverError::Compression)?;
@@ -648,8 +695,14 @@ impl StoreDriver {
             written += 1;
         }
         let stranded = compactor.stranded()?;
-        let mut deleted = 0;
         let leased = self.engine.leased()?;
+        for at in compactor.to_verify(now_ms, &leased)? {
+            let key = compactor.key(at).ok_or(StoreError::Invalid)?;
+            let total = compactor.total(at).ok_or(StoreError::Invalid)?;
+            let bytes = self.exact(key, total, 0, total)?;
+            compactor.verify_block(at, &bytes)?;
+        }
+        let mut deleted = 0;
         for at in compactor.expired(now_ms, &leased)? {
             deleted += u32::from(
                 self.objects
@@ -809,7 +862,9 @@ impl StoreDriver {
         loop {
             while let Some(key) = self.engine.wants_block(id).map(str::to_owned) {
                 match self.load(&key)? {
-                    Some(bytes) => self.engine.add_block(id, &bytes)?,
+                    Some(tail) => self
+                        .engine
+                        .add_block_tail(id, &tail.bytes, tail.total_len)?,
                     None => self.engine.add_cached(id, &mut self.cache)?,
                 }
             }
@@ -822,22 +877,55 @@ impl StoreDriver {
     /// Reads those pages. All pages of a block follow each other, so each block is opened once.
     fn read_history(&mut self, id: StreamId) -> Result<RangeFrame, DriverError> {
         while let Some(key) = self.engine.wants_page_of(id).map(str::to_owned) {
-            let bytes = self.load(&key)?;
-            let open = bytes
-                .as_deref()
-                .map(|bytes| Ok::<_, DriverError>((open_index(bytes)?, bytes)))
-                .transpose()?;
+            if self.cache.has_block(&key) {
+                while self.engine.wants_page_of(id) == Some(&key) {
+                    let page = self.engine.wants_page(id).ok_or(StoreError::Invalid)?;
+                    let raw =
+                        decode_page(page.codec, self.cache.stored(&key, page.at)?, page.raw_len)?;
+                    self.engine.supply_page(id, &raw)?;
+                }
+                continue;
+            }
+            let total = self.engine.wants_page(id).ok_or(StoreError::Invalid)?.total;
+            let whole = self.engine.wants_whole(id);
             while self.engine.wants_page_of(id) == Some(&key) {
-                let page = self.engine.wants_page(id).ok_or(StoreError::Invalid)?;
-                let raw = match &open {
-                    Some((index, bytes)) => raw_page(index, page, bytes)?,
-                    None => self.cached_page(&key, page)?,
+                let (offset, len) = if whole {
+                    (0, total)
+                } else {
+                    self.engine.page_range(id).ok_or(StoreError::Invalid)?
                 };
-                self.engine.supply_page(id, &raw)?;
+                let bytes = self.exact(&key, total, offset, len)?;
+                if whole {
+                    self.cache.insert_tail(&key, &bytes, total)?;
+                }
+                while self.engine.wants_page_of(id) == Some(&key) {
+                    let page = self.engine.wants_page(id).ok_or(StoreError::Invalid)?;
+                    if page.offset < offset
+                        || page.offset + u64::from(page.stored_len) > offset + len
+                    {
+                        break;
+                    }
+                    let stored = page_bytes(&bytes, offset, page)?;
+                    if !whole {
+                        page.check(stored)?;
+                    }
+                    let raw = decode_page(page.codec, stored, page.raw_len)?;
+                    self.engine.supply_page(id, &raw)?;
+                }
             }
         }
         Ok(self.engine.take_history(id)?)
     }
+}
+
+const PROBE: u64 = 64 << 10;
+
+fn page_bytes(bytes: &[u8], offset: u64, page: PageSpan) -> Result<&[u8], DriverError> {
+    let from = usize::try_from(page.offset.checked_sub(offset).ok_or(StoreError::Corrupt)?)
+        .map_err(|_| StoreError::Limit)?;
+    bytes
+        .get(from..from.saturating_add(page.stored_len as usize))
+        .ok_or(StoreError::Corrupt.into())
 }
 
 /// Stores a block under its name. If something has the name, that has to be the very same block.

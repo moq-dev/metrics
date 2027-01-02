@@ -276,11 +276,11 @@ impl World {
             while let Some((block, page)) = compactor.wants() {
                 let block = &self.objects[compactor.key(block).unwrap()];
                 let index = Index::open(block, block.len() as u64).unwrap();
-                let raw = index.stored(page, block).unwrap().to_vec();
+                let raw = index.stored(page.at, block).unwrap().to_vec();
                 compactor.read(&raw).unwrap();
             }
             if !compactor.finish().unwrap() {
-                break;
+                continue;
             }
             while let Some(page) = compactor.page() {
                 let page = page.to_vec();
@@ -322,7 +322,7 @@ impl World {
             let block = &self.objects[key];
             let page = self.store.wants_page(id).unwrap();
             let index = Index::open(block, block.len() as u64).unwrap();
-            let raw = index.stored(page, block).unwrap().to_vec();
+            let raw = index.stored(page.at, block).unwrap().to_vec();
             self.store.supply_page(id, &raw)?;
         }
         self.store.take_history(id)

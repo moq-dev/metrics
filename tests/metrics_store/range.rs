@@ -1909,17 +1909,32 @@ fn a_reader_refuses_what_is_not_its_store() {
     };
     let name = blocks(&world).remove(0).3;
     let block = world.state().objects[&name].clone();
-    for at in [0, block.len() / 2, block.len() - 1] {
+    use crate::native_ffi::object_store::ByteRange;
+    for at in [0, 4, block.len() / 2, block.len() - 1] {
         let mut damaged = block.clone();
         damaged[at] ^= 1;
         world.state().objects.insert(name.clone(), damaged);
         let mut driver = world.open(small(LOGGED), NOON).unwrap();
+        world.state().reads.clear();
         assert!(matches!(
             ask(&mut driver),
             Err(DriverError::Store(StoreError::Corrupt))
         ));
         assert_eq!(driver.engine().reader_count(), 0);
+        assert_eq!(
+            world.state().reads,
+            [(Some(ByteRange::Suffix(65536)), block.len())]
+        );
     }
+    let mut legacy = block.clone();
+    legacy[..4].copy_from_slice(b"MB03");
+    legacy[block.len() - 4..].copy_from_slice(b"MB03");
+    world.state().objects.insert(name.clone(), legacy.clone());
+    let mut cold = world.open(small(LOGGED), NOON).unwrap();
+    assert!(ask(&mut cold).is_err());
+    assert!(cold.compact(Some("a"), config, NOON).is_err());
+    assert_eq!(world.state().objects[&name], legacy);
+    assert!(world.state().deleted.is_empty());
     world.state().objects.insert(name, block);
     world
         .state()
@@ -2058,7 +2073,7 @@ impl Host {
         ) {
             let block = &self.objects[&name];
             let index = Index::open(block, block.len() as u64).unwrap();
-            let given = Given::Page(index.stored(page, block).unwrap().to_vec());
+            let given = Given::Page(index.stored(page.at, block).unwrap().to_vec());
             self.give(id, &given).unwrap();
             all.push(given);
         }
@@ -2360,4 +2375,103 @@ fn a_host_in_a_browser_reads_the_same() {
         parity.add("reads", &script, &answers.join("\n"));
     }
     parity.write();
+}
+
+/// One ring flushes a and b together, then advances a alone. A narrow scan sees
+/// just the first flush until a's first three blocks become one longer block.
+fn restarted_gauges(corrected: &str, flush: bool) {
+    let world = World::default();
+    let now = NOW + 50;
+    let mut driver = world.open(small(LOGGED), now).unwrap();
+    for (batch, (first, last)) in [(5, 9), (21, 29), (31, 39), (41, 49)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut frame = Frame::new(1, batch as u64 + 1)
+            .gauge(NOW + first, "a", "load", 5)
+            .gauge(NOW + last, "a", "load", 6);
+        if batch == 0 {
+            frame = frame
+                .gauge(NOW + first, "b", "load", 5)
+                .gauge(NOW + last, "b", "load", 6);
+        }
+        commit(&mut driver, now, &system(1), &frame.encode());
+        driver.flush(now).unwrap();
+    }
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), now).unwrap();
+    let frame = Frame::new(1, 5).gauge(NOW + 5, corrected, "load", 9).gauge(
+        NOW + 19,
+        corrected,
+        "load",
+        10,
+    );
+    commit(&mut driver, now, &system(1), &frame.encode());
+    if flush {
+        driver.flush(now).unwrap();
+    }
+    let config = CompactConfig {
+        fanout: 3,
+        max_inputs: 3,
+        ..CompactConfig::new()
+    };
+    let check = |driver: &mut StoreDriver| {
+        for scope in [Some(selector(ScopeKind::Recursive, corrected)), None] {
+            let all = scope.is_none();
+            let scan = RawScan::new(
+                Grant::root(),
+                scope,
+                Some("load".into()),
+                vec![],
+                1,
+                1,
+                RawOperator::Raw,
+            )
+            .unwrap();
+            let answer = driver
+                .scan_raw_series(
+                    scan,
+                    TimeRange::closed(NOW + 5, NOW + 20).unwrap(),
+                    config,
+                    now + 2 * MINUTE,
+                )
+                .unwrap();
+            let at = (0..answer.series_count())
+                .find(|at| answer.series_scope(*at) == Some(corrected))
+                .unwrap();
+            assert_eq!(answer.point(at, 0).unwrap().ts_ms, NOW + 5);
+            assert_eq!(
+                answer.point_signed(at, 0),
+                Some(9),
+                "tenant {corrected}, root scan {all}"
+            );
+        }
+    };
+    let raw = || {
+        world
+            .state()
+            .objects
+            .keys()
+            .filter(|key| key.starts_with("a/raw/"))
+            .count()
+    };
+    check(&mut driver);
+    assert_eq!(raw(), 4);
+    driver.compact(Some("a"), config, now + 2 * MINUTE).unwrap();
+    assert_eq!(
+        raw(),
+        2,
+        "the queried block now also covers two later flushes"
+    );
+    check(&mut driver);
+}
+
+#[test]
+fn a_raw_merge_cannot_overtake_the_live_correction_after_a_restart() {
+    restarted_gauges("a", false);
+}
+
+#[test]
+fn a_raw_merge_cannot_reorder_another_tenant_in_a_root_scan() {
+    restarted_gauges("b", true);
 }

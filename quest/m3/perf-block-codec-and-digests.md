@@ -17,7 +17,7 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `O
 - ✅ **Implement proven slice-by-8 / CLMUL CRC-32C in pure Rattle (`digest.rt`) rather than adding C FFI:** Preserves `metrics_block`'s zero-crypto-FFI proof guarantee while jumping 5×+ immediately via slice-by-8 (and unlocking 15–30 GB/s once `kixel-ai/snek` lowers `u64::widening_carryless_mul` to `pclmulqdq`/`pmull`).
 
 - **1. Fast proven `crc32c` and zero-alloc `sha256` (`rattle/metrics_block/src/digest.rt`):**
-  - Replace the 1-byte serial Sarwate loop (`digest.rt:28-48`) with a proven **slice-by-8** (8 × 256-entry `u32` tables, 8 KiB in L1d, processing 8 bytes per iteration with independent table lookups) — or proven 64-byte CLMUL folding via `u64::widening_carryless_mul` if A/B benchmarks on current `snek` show it faster — keeping the exact `ensures { result ≡ specs.crc32c data.now }` formal proof. Leave `MB03` page-CRC plumbing in `build.rt`/`block.rt` untouched since PR `#136` (`MB04`) replaces `Page.checksum` with per-page SHA-256.
+  - Replace the 1-byte serial Sarwate loop (`digest.rt:28-48`) with a proven **slice-by-8** (8 × 256-entry `u32` tables, 8 KiB in L1d, processing 8 bytes per iteration with independent table lookups) — or proven 64-byte CLMUL folding via `u64::widening_carryless_mul` if A/B benchmarks on current `snek` show it faster — keeping the exact `ensures { result ≡ specs.crc32c data.now }` formal proof. Preserve MB04 page authentication by SHA-256.
   - Optimize `sha256` (`digest.rt:51-105`): replace the heap-allocated 128 B `Vec<u8>` in `padding()` (`digest.rt:94-105`) with a stack `[u8; 128]` + length, skip `sha256::schedule` + `window` shift on groups `12..15` (`digest.rt:65-66`, 25% of message-schedule work), and load 16 `u32` words directly from the input slice without copying each 64 B block twice (targeting ≥ 420 MB/s portable MIR and ≥ 1,500 MB/s with `kixel-ai/snek#869`).
 - **2. Context-reused `zstd` without redundant zero-fill (`rattle/metrics_block/ffi/zstd.rs`, `rattle/metrics_server/native_ffi/seam.c`, `rattle/metrics_server/src/zstd.rt`):**
   - Reuse thread-local `ZSTD_CCtx` and `ZSTD_DCtx` (`ZSTD_compressCCtx` / `ZSTD_decompressDCtx`) in both `seam.c:343-351` and `ffi/zstd.rs:42-70` (eliminating per-page ~1–4 MB `CCtx` and ~128 KB `DCtx` allocations/frees inside libzstd).
@@ -28,7 +28,7 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `O
   - Optimize `wire.rt` varint/word helpers (`read_varint`, `put_word`/`get_word`, `columns.rt:171-180`) using 1-byte varint fast paths and `u32::from_le_bytes`/`to_le_bytes`.
 - **4. Multi-posting / scope intersection & `BlockBuilder` cleanup (`rattle/metrics_block/src/{select,build,scaled}.rt`):**
   - In `select.rt:177-228`: intersect multiple label postings via sorted-run merge, clamp posting walks to the `index.scoped(...)` chunk range, binary-search by `(scope, class, metric)` when `labels` is empty, and avoid allocating a 5 KB `Selection` bitset on immediate misses (`select.rt:30-34`).
-  - In `build.rt:87-109, 205-213`: delete the throwaway validation serialization `index.put(&mut Vec::new())?`, use in-place insertion sort for small per-series label lists (eliminating 40k heap `Slots` allocations), and pre-reserve output buffers in `Index::seal` (`block.rt:108`).
+  - In `build.rt:87-109, 205-213`: eliminate the scratch serialization only while preserving footer validation and the upper bound used by `Draft::footer_bound`, use in-place insertion sort for small per-series label lists (eliminating 40k heap `Slots` allocations), and pre-reserve output buffers in `Index::seal` (`block.rt:108`).
   - In `scaled.rt:63-91`: determine the minimal lossless decimal precision (`0..=9`) in a single zero-alloc scan over the floats before allocating one exact-sized `Vec<i64>` (eliminating up to 10 trial `Vec` allocations and `Values::positives`'s 3× vector copies).
 - **5. Verification & physics hillclimb:**
   - Freeze `just bench-block` as the benchmark harness (adding a multi-label + scope `select` row and a `build` throughput row).
@@ -37,7 +37,6 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `O
 
 ## Related
 
-- [Ranged footer and page reads for metrics_store](/quest/m3/store-ranged-block-reads.md) - runs cleanly in parallel; `MB05` sequences on both
 - [Upgrade blocks to MB05 with compressed delta footers and selective chunk decoding](/quest/m3/perf-block-mb05-footer-and-selective-decode.md) - builds the `MB05` format bump on top of these flat arenas and fast digests
 - [Replace libzstd Rust and C FFI with pure-Rattle RFC 8878 Zstandard](/quest/m5/pure-rattle-zstd.md) - must preserve reusable compression/decompression context ergonomics when retiring `libzstd`
 - [Let hosted mir2llvm executables use CPU features (SHA-NI, ARMv8 SHA-2) and link [foreign] code](https://github.com/kixel-ai/snek/issues/869) - unlocks hardware SHA-NI for `digest.rt`'s `core::simd::sha256`

@@ -10,7 +10,7 @@ use metrics_core::{DataQuality, TimeRange};
 use metrics_query::QueryError;
 use crate::ask::{Ask, Judge, Verdict, Wants, of_block, of_compact, of_store};
 use crate::codec::copy_text;
-use crate::cold::{BlockCache, ROOT_PARTITION, partition, read_key};
+use crate::cold::{BlockCache, Directory, PageSpan, ROOT_PARTITION, partition, read_key};
 use crate::gather::{Gather, Gathering, MAX_ANSWER_BYTES, Name};
 use crate::source::tenant_of;
 use crate::table::Table;
@@ -22,7 +22,7 @@ const HOUR_MS: u64 = 3_600_000;
 
 /// A block that a store has by this name.
 #[derive(Drop)]
-struct Listed { key: String, partition: usize, resolution: Resolution, start_ms: u64, end_ms: u64, hash: BlockHash, is_wanted: bool, is_here: bool }
+struct Listed { key: String, partition: usize, resolution: Resolution, start_ms: u64, end_ms: u64, hash: BlockHash, is_wanted: bool, total: u64 }
 
 /// The blocks of one tenant, or of the root.
 #[derive(Drop)]
@@ -111,7 +111,7 @@ impl Reader {
         if self.listed.len() >= MAX_LISTED { return Err(QueryError::Limit); }
         let partition = self.partition(parts.partition)?;
         self.listed.try_push(Listed {
-            key: copy_text(key).map_err(of_store)?, partition, resolution: parts.resolution, start_ms: parts.start_ms, end_ms: parts.end_ms, hash: parts.hash, is_wanted: false, is_here: false,
+            key: copy_text(key).map_err(of_store)?, partition, resolution: parts.resolution, start_ms: parts.start_ms, end_ms: parts.end_ms, hash: parts.hash, is_wanted: false, total: 0,
         }).map_err(|_| QueryError::Allocation)
     }
 
@@ -168,7 +168,7 @@ impl Reader {
     fn pass(&mut self) {
         for at in self.next_listed..self.listed.len() {
             self.next_listed = at;
-            if self.listed.get(at).map_or(false, |listed| listed.is_wanted && !listed.is_here) { return; }
+            if self.listed.get(at).map_or(false, |listed| listed.is_wanted && listed.total == 0) { return; }
         }
         self.next_listed = self.listed.len();
     }
@@ -176,23 +176,29 @@ impl Reader {
     /// The name of the next block to add.
     pub(crate) fn wants_block(&self) -> Option<&str> { Some(self.listed.get(self.next_listed)?.key.as_str()) }
 
-    /// Takes that block, whose hash the host has checked. Only the footer is kept.
     pub(crate) fn add_block(&mut self, bytes: &[u8]) -> Result<(), QueryError> {
-        self.add_index(Index::open(bytes, bytes.len() as u64).map_err(of_block)?)
+        self.add_block_tail(bytes, bytes.len() as u64)
+    }
+
+    pub(crate) fn add_block_tail(&mut self, bytes: &[u8], total: u64) -> Result<(), QueryError> {
+        let key = self.wants_block().ok_or(QueryError::Invalid)?;
+        let directory = Directory::open(key, bytes, total).map_err(of_store)?;
+        self.add_index(directory.index, total)
     }
 
     pub(crate) fn add_cached(&mut self, cache: &mut BlockCache) -> Result<(), QueryError> {
-        let key = self.wants_block().ok_or(QueryError::Invalid)?;
-        let (_, index) = cache.block(key).ok_or(QueryError::Invalid)?;
-        self.add_index(index.copy().map_err(of_block)?)
+        let listed = self.listed.get(self.next_listed).ok_or(QueryError::Invalid)?;
+        let directory = cache.directory(listed.key.as_str()).ok_or(QueryError::Invalid)?;
+        if listed.hash != directory.hash { return Err(QueryError::Invalid); }
+        self.add_index(directory.index.copy().map_err(of_block)?, directory.total)
     }
 
-    fn add_index(&mut self, index: Index) -> Result<(), QueryError> {
-        let Some(listed) = self.listed.get_mut(self.next_listed) else { return Err(QueryError::Invalid); };
+    fn add_index(&mut self, index: Index, total: u64) -> Result<(), QueryError> {
+        let Some(listed) = self.listed.get(self.next_listed) else { return Err(QueryError::Invalid); };
         if index.resolution() != listed.resolution || index.time_range() != (listed.start_ms, listed.end_ms) { return Err(QueryError::Invalid); }
-        listed.is_here = true;
         let (partition, hash) = (listed.partition, listed.hash);
         self.add(partition, Block::new(Some((self.next_listed, hash)), index, Vec::new())?)?;
+        self.listed.get_mut(self.next_listed).ok_or(QueryError::Invalid)?.total = total;
         self.pass();
         Ok(())
     }
@@ -220,17 +226,17 @@ impl Reader {
             let Some(partition) = self.partitions.get(at) else { break; };
             let is_aside = partition.is_aside;
             let choice = choose(&self.blocks, &partition.blocks, tier, ask.wants() == Wants::Events)?;
-            for block in &choice.taken {
-                if !self.is_in_range(*block) { continue; }
-                if is_aside { self.judge(ask, *block)?; } else { chosen.try_push(*block).map_err(|_| QueryError::Allocation)?; }
+            if is_aside {
+                for block in &choice.taken { if self.is_in_range(*block) { self.judge(ask, *block)?; } }
+                continue;
             }
-            if is_aside { continue; }
+            self.written(&choice.taken, &mut chosen)?;
             for block in &choice.left { if self.is_in_range(*block) { self.gather.mark(ask.selector().map_or("", |selector| selector.prefix()), DataQuality::LATE_OR_LAGGED)?; } }
             if ask.wants() == Wants::Counts { for block in &choice.rolled { if self.is_in_range(*block) { known.try_push(*block).map_err(|_| QueryError::Allocation)?; } } }
         }
         // An event that comes again after a rollup counted it is no other one.
         for block in &known { self.add_event_pages(ask, *block, true)?; }
-        for block in &self.written(&chosen)? {
+        for block in &chosen {
             self.add_event_pages(ask, *block, false)?;
             self.judge(ask, *block)?;
             if let Some(block) = self.blocks.get(*block) { self.resolution = self.resolution.max(block.resolution()); }
@@ -241,16 +247,26 @@ impl Reader {
 
     fn is_in_range(&self, block: usize) -> bool { self.blocks.get(block).map_or(false, |block| block.overlaps(&self.range)) }
 
-    /// From the first that was written to the last, as in a merge. The later of two samples of a gauge counts.
-    fn written(&self, chosen: &[usize]) -> Result<Vec<usize>, QueryError> {
+    /// Only this partition's stored blocks rank its epochs, as in a merge. The ring
+    /// cut is known to follow all the stored writes, even when its last sample is late.
+    fn written(&self, taken: &[usize], out: &mut Vec<usize>) -> Result<(), QueryError> {
         let mut blocks = Vec::new();
-        for at in chosen {
+        let mut places = Vec::new();
+        let mut ring = None;
+        for at in taken {
             let block = self.blocks.get(*at).ok_or(QueryError::Invalid)?;
+            if !block.overlaps(&self.range) { continue; }
+            if block.stored.is_none() {
+                if ring.is_some() { return Err(QueryError::Invalid); }
+                ring = Some(*at);
+                continue;
+            }
+            places.try_push(*at).map_err(|_| QueryError::Allocation)?;
             blocks.try_push((&block.provenance, block.index.meta().end_ms())).map_err(|_| QueryError::Allocation)?;
         }
-        let mut out = Vec::new();
-        for place in in_write_order(&blocks).map_err(of_compact)? { out.try_push(*chosen.get(place).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?; }
-        Ok(out)
+        for place in in_write_order(&blocks).map_err(of_compact)? { out.try_push(*places.get(place).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?; }
+        if let Some(at) = ring { out.try_push(at).map_err(|_| QueryError::Allocation)?; }
+        Ok(())
     }
 
     fn add_event_pages(&mut self, ask: Ask<'_>, at: usize, is_known: bool) -> Result<(), QueryError> {
@@ -326,11 +342,47 @@ impl Reader {
         Ok(out)
     }
 
-    /// The name of the block that the next wanted page is in, and which page. The ring's own pages are here.
-    pub(crate) fn wants_page(&self) -> Option<(&str, usize)> {
+    pub(crate) fn wants_page(&self) -> Option<(&str, PageSpan)> {
         let work = self.work.get(self.next)?;
         let stored = self.blocks.get(work.block)?.stored?;
-        Some((self.listed.get(stored.0)?.key.as_str(), work.page))
+        Some((self.listed.get(stored.0)?.key.as_str(), self.page_at(0)?))
+    }
+
+    /// Look ahead in the current object's ordered requests without advancing the reader.
+    pub(crate) fn page_at(&self, ahead: usize) -> Option<PageSpan> {
+        let work = self.work.get(self.next.checked_add(ahead)?)?;
+        if self.work.get(self.next)?.block != work.block { return None; }
+        let block = self.blocks.get(work.block)?;
+        PageSpan::of(&block.index, work.page, self.listed.get(block.stored?.0)?.total)
+    }
+
+    /// At most double the requested payload to collapse a dense selection to one read.
+    /// A very large object still goes through bounded page ranges.
+    pub(crate) fn wants_whole(&self) -> bool {
+        let Some(first) = self.page_at(0) else { return false; };
+        if first.total > metrics_block::model::MAX_PAGE_BYTES as u64 { return false; }
+        let mut wanted = 0u64;
+        let mut count = 0usize;
+        for ahead in 0..self.work.len() {
+            let Some(page) = self.page_at(ahead) else { break; };
+            wanted = wanted.saturating_add(page.stored_len as u64);
+            count = count.saturating_add(1);
+        }
+        let Some(work) = self.work.get(self.next) else { return false; };
+        wanted.saturating_mul(2) >= first.total || self.blocks.get(work.block).map_or(false, |block| count == block.index.page_count())
+    }
+
+    /// A maximal contiguous prefix under the single-page byte bound.
+    pub(crate) fn page_range(&self) -> Option<(u64, u64)> {
+        let first = self.page_at(0)?;
+        let mut len = first.stored_len as u64;
+        for ahead in 1..self.work.len() {
+            let Some(page) = self.page_at(ahead) else { break; };
+            let next = len.checked_add(page.stored_len as u64)?;
+            if first.offset.checked_add(len)? != page.offset || next > metrics_block::model::MAX_PAGE_BYTES as u64 { break; }
+            len = next;
+        }
+        Some((first.offset, len))
     }
 
     /// Takes that page decompressed.

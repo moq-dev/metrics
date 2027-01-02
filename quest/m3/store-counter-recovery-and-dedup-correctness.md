@@ -8,7 +8,7 @@ Fix the two cumulative-counter double-counting bugs, the `DedupCheckpoint` promo
 - Fix `DedupCheckpoint` promotion prematurely evicting an unrelated emitter (`rattle/metrics_store/src/dedup.rt`) and fail loud on same-envelope descending stale batches (`rattle/metrics_store/src/engine.rt`).
 - Arm read and list fault injection in `tests/metrics_store/{world,pair}.rs`.
 
-Non-goals: unifying `metrics_store/native_ffi` into the Rattle driver (owned by [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md)), `MB04` ranged reads ([Ranged footer and page reads for metrics_store](/quest/m3/store-ranged-block-reads.md)), or `keep_unflushed` capacity pressure ([moq-dev/metrics#141](https://github.com/moq-dev/metrics/issues/141)).
+Non-goals: unifying `metrics_store/native_ffi` into the Rattle driver (owned by [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md)), [MB04 ranged reads](/rattle/metrics_store/README.md#reading-an-immutable-object), or `keep_unflushed` capacity pressure ([moq-dev/metrics#141](https://github.com/moq-dev/metrics/issues/141)).
 
 ## Plan
 
@@ -29,7 +29,6 @@ Non-goals: unifying `metrics_store/native_ffi` into the Rattle driver (owned by 
 
 ## Related
 
-- [Ranged footer and page reads for metrics_store](/quest/m3/store-ranged-block-reads.md) - touches `metrics_store` flush/compaction and `world.rs`
 - [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - carries these fixes into the single unified driver
 - [Fix metrics_store hot-path bugs, direct ring reads, batch query eval, and recovery seeding](/quest/m3/perf-store-engine-and-query-path.md) - optimizes `Coverage` lookup and recovery seeding
 

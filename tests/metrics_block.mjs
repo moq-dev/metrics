@@ -4,7 +4,7 @@ import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { load } from "../.tmp/crates/metrics_block/wasm32/index.mjs";
 import { bits, replay } from "./common/parity.mjs";
 
-const TRAILER = 44;
+const TRAILER = 40;
 const START = 1_700_000_000_000n;
 const cases = readFileSync(new URL("../rattle/metrics_block/mir/cases.txt", import.meta.url), "utf8")
 	.trim().split("\n").map((line) => line.split(" "));

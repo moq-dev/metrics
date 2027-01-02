@@ -88,6 +88,7 @@ impl Senders {
 #[derive(Debug, Default)]
 struct Hit {
     failures: u64,
+    failed_reads: u64,
     crashes: u64,
     /// Starts that failed.
     recoveries: u64,
@@ -107,6 +108,7 @@ impl Hit {
     fn all(&self, mode: DurabilityMode) -> Vec<u64> {
         let mut all = vec![
             self.failures,
+            self.failed_reads,
             self.crashes,
             self.recoveries,
             self.leaps,
@@ -123,6 +125,7 @@ impl Hit {
 
     fn add(&mut self, other: &Self) {
         self.failures += other.failures;
+        self.failed_reads += other.failed_reads;
         self.crashes += other.crashes;
         self.recoveries += other.recoveries;
         self.duplicates += other.duplicates;
@@ -520,7 +523,11 @@ impl Collector {
     fn compact(&mut self, now_ms: u64) {
         self.seal(now_ms);
         for tenant in ["a", "b"] {
+            // Fail successive reads during compaction, independently of the write that may crash.
+            // The next attempt must plan from the surviving objects and leave all answers intact.
+            self.world.state().reads_left = Some(self.hit.failed_reads % 3);
             self.retry(|driver| driver.compact(Some(tenant), tiers(), now_ms));
+            self.hit.failed_reads += u64::from(self.world.state().reads_left.take().is_none());
         }
     }
 }

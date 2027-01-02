@@ -7,7 +7,7 @@
 
 use super::disk::{create_directories, sync_directory};
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,7 +32,38 @@ impl std::fmt::Display for ObjectStoreError {
 
 impl std::error::Error for ObjectStoreError {}
 
+/// The object length and bytes must come from the same immutable version.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RangeResponse {
+    pub bytes: Vec<u8>,
+    pub total_len: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ByteRange {
+    /// Up to this many bytes, ending exactly at EOF. A short object comes back whole.
+    Suffix(u64),
+    /// Exactly this many bytes. A short object or an offset past EOF is an error.
+    Exact { offset: u64, len: u64 },
+}
+
+impl ByteRange {
+    pub fn bounds(self, total: u64) -> Result<(u64, u64), ObjectStoreError> {
+        match self {
+            Self::Suffix(n) => Ok((total.saturating_sub(n), n.min(total))),
+            Self::Exact { offset, len } if offset <= total && len <= total - offset => {
+                Ok((offset, len))
+            }
+            _ => Err(ObjectStoreError::Io(ErrorKind::UnexpectedEof.into())),
+        }
+    }
+}
+
 pub trait ObjectStore: Send + Sync {
+    fn range(&self, key: &str, range: ByteRange) -> Result<RangeResponse, ObjectStoreError>;
+    fn suffix(&self, key: &str, len: u64) -> Result<RangeResponse, ObjectStoreError> {
+        self.range(key, ByteRange::Suffix(len))
+    }
     fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool, ObjectStoreError>;
     fn get(&self, key: &str) -> Result<Vec<u8>, ObjectStoreError>;
     fn list(
@@ -168,6 +199,28 @@ impl LocalFs {
 }
 
 impl ObjectStore for LocalFs {
+    fn range(&self, key: &str, range: ByteRange) -> Result<RangeResponse, ObjectStoreError> {
+        let mut file = fs::File::open(relative(&self.root, key)?).map_err(|error| {
+            if error.kind() == ErrorKind::NotFound {
+                ObjectStoreError::NotFound
+            } else {
+                ObjectStoreError::Io(error)
+            }
+        })?;
+        let total_len = file.metadata().map_err(ObjectStoreError::Io)?.len();
+        let (start, len) = range.bounds(total_len)?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(ObjectStoreError::Io)?;
+        let mut bytes = Vec::new();
+        file.take(len)
+            .read_to_end(&mut bytes)
+            .map_err(ObjectStoreError::Io)?;
+        if bytes.len() as u64 != len {
+            return Err(ObjectStoreError::Io(ErrorKind::UnexpectedEof.into()));
+        }
+        Ok(RangeResponse { bytes, total_len })
+    }
+
     fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool, ObjectStoreError> {
         // No two calls share a file, whether they come from threads or from processes.
         static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -258,6 +311,10 @@ pub struct HttpObjectStore<T> {
 }
 
 impl<T: ObjectTransport> ObjectStore for HttpObjectStore<T> {
+    // This legacy transport cannot express conditional ranges or validate Content-Range.
+    fn range(&self, _: &str, _: ByteRange) -> Result<RangeResponse, ObjectStoreError> {
+        Err(ObjectStoreError::Io(ErrorKind::Unsupported.into()))
+    }
     fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool, ObjectStoreError> {
         let (status, _) = self.transport.request("PUT", key, bytes, true)?;
         match status {

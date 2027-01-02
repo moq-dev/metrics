@@ -141,9 +141,9 @@ class Host {
 		while (inner(Compactor.plan(compactor, now))) {
 			for (let wanted; (wanted = inner(Compactor.wants(compactor))) !== null; ) {
 				const [from, page] = Object.values(api.split(wanted).fields);
-				inner(Compactor.read(compactor, api.copy(this.page(text(Compactor.key(compactor, from)), page))));
+				inner(Compactor.read(compactor, api.copy(this.page(text(Compactor.key(compactor, from)), store.PageSpan.split(page).fields.at))));
 			}
-			if (!inner(Compactor.finish(compactor))) break;
+			if (!inner(Compactor.finish(compactor))) continue;
 			for (let page; (page = inner(Compactor.page(compactor))) !== null; ) inner(Compactor.supply(compactor, types.Vec_u8.make(slice(page))));
 			const [name, bytes] = [text(Compactor.output_key(compactor)), slice(inner(Compactor.output_bytes(compactor)))];
 			inner(call(Compactor.add, compactor, name, api.copy(bytes)));
@@ -167,7 +167,7 @@ class Host {
 		} while (!inner(Engine.plan_reads(engine, id())));
 		for (let name; (name = text(Engine.wants_page_of(engine, id()))) !== null; ) {
 			const page = inner(Engine.wants_page(engine, id()));
-			inner(Engine.supply_page(engine, id(), api.copy(this.page(name, page))));
+			inner(Engine.supply_page(engine, id(), api.copy(this.page(name, store.PageSpan.split(page).fields.at))));
 		}
 		return inner(Engine.take_history(engine, id()));
 	}

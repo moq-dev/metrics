@@ -21,7 +21,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
     - Parent-directory `fsync` after every `unlinkat` in `Log::remove` (`disk.rt:87-91`), `Objects::delete` (`disk.rt:205`), and staging cleanup in `Objects::open` (`disk.rt:127`).
     - Atomic `linkat`-based `Objects::put` (`put_if_absent`, replacing the racy `read` + `renameat` overwrite in `disk.rt:188-200`) plus unconditional parent `fsync` on `AlreadyExists` / `make_child` (`sys.rt:134`).
     - Dispatching on `Codec::Raw` vs `Codec::Zstd` in `Store::page` / `raw_page` (`store.rt:312, 850-856` currently decompresses unconditionally with `zstd`).
-    - Recursive parent `fsync` on directory creation, exclusive non-blocking `flock` lock file, closing/reopening cached log fds on write/sync errors, atomic `.tmp` staging with error-preserving unlink, symlink-safe `list` / `delete_prefix` (never leaking staging directories), and bounded ranged reads (short-file and past-EOF behavior).
+    - Recursive parent `fsync` on directory creation, exclusive non-blocking `flock` lock file, closing/reopening cached log fds on write/sync errors, atomic `.tmp` staging with error-preserving unlink, symlink-safe `list` / `delete_prefix` (never leaking staging directories), and [bounded ranged reads](/rattle/metrics_store/README.md#reading-an-immutable-object) (short-file and past-EOF behavior).
   - Track remaining stdlib confinement gaps (confined `Directory` / `linkat`, `flock`, `d_type`-preserving `ReadDir`, and directory `fsync`) via [kixel-ai/rattle#245](https://github.com/kixel-ai/rattle/issues/245) and hosted `mir2llvm/src/hosted.c` syscall parity via [kixel-ai/snek#938](https://github.com/kixel-ai/snek/issues/938).
 - **3. Retire `rattle/metrics_store/native_ffi/` Rust driver & fake `HttpObjectStore`:**
   - Rewire `tests/metrics_store.rs` (including the collapsed crash/HA simulator in `tests/metrics_store/pair.rs`) to drive the unified Rattle sans-IO driver against in-memory fault-injecting `World` backends on macOS/Linux/wasm32 and against the confined Rattle Linux backend on Linux (including `SIGKILL`, `flock` contention, concurrent `put_if_absent`, and symlink-escape tests).
@@ -30,10 +30,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 - **4. Verification:**
   - Run differential crash, `SIGKILL`, fault-injection, and ranged-read tests across the unified Rattle driver before deleting the Rust driver.
   - Regenerate and publish MIR across `metrics_store`, `metrics_server_core`, `metrics_server`, and any shared Linux crate; pass `nix develop --command just ci --all`.
-
-## Required
-
-- [Ranged footer and page reads for metrics_store](/quest/m3/store-ranged-block-reads.md) - settles the `MB04` ranged footer/page contract that the unified Rattle driver and Linux persistence layer must implement
 
 ## Related
 

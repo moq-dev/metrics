@@ -1,6 +1,7 @@
 //! Tier 3 immutable object names, a mock object backend, and bounded local cache.
 
 use metrics_block::{BlockHash, Codec, Index, Page, Resolution};
+use metrics_block::block::{TRAILER_BYTES, Trailer};
 use metrics_core::Scope;
 use metrics_core::scope::CoreError;
 use metrics_live::order::Order;
@@ -112,11 +113,81 @@ pub(crate) fn read_key<'a>(key: &'a str) -> Option<KeyParts<'a>> {
     Some(KeyParts { partition, resolution: resolution?, start_ms, end_ms, hash })
 }
 
-/// Checks that a block is whole, and that this is its name. A host does so before it gives one to a reader.
+/// A directory, like one decoded page, must fit in a single bounded read.
+pub const MAX_FOOTER_BYTES: u32 = metrics_block::model::MAX_PAGE_BYTES;
+pub const PAGE_ITEMS: u32 = 8192;
+
+/// Check the fixed trailer before allocating or requesting a larger suffix.
+pub fn tail_bytes(key: &str, tail: &[u8], total: u64) -> Result<u64, StoreError> {
+    let trailer = Trailer::read(tail).map_err(of_block)?;
+    if trailer.footer_len > MAX_FOOTER_BYTES { return Err(StoreError::Limit); }
+    let need = (trailer.footer_len as u64).saturating_add(TRAILER_BYTES as u64);
+    if total < need.saturating_add(4) || tail.len() as u64 > total || read_key(key).map(|parts| parts.hash) != Some(trailer.hash) {
+        return Err(StoreError::Corrupt);
+    }
+    Ok(need)
+}
+
+/// An authenticated directory remains useful even after its object bytes have been evicted.
+#[derive(Drop)]
+pub(crate) struct Directory {
+    pub(crate) index: Index,
+    pub(crate) total: u64,
+    pub(crate) hash: BlockHash,
+    pub(crate) verified: bool,
+}
+
+impl Directory {
+    pub(crate) fn open(key: &str, tail: &[u8], total: u64) -> Result<Directory, StoreError> {
+        tail_bytes(key, tail, total)?;
+        let parts = read_key(key).ok_or(StoreError::Corrupt)?;
+        let directory = Directory::decode(tail, total)?;
+        if directory.index.time_range() != (parts.start_ms, parts.end_ms) || directory.index.resolution() != parts.resolution { return Err(StoreError::Corrupt); }
+        Ok(directory)
+    }
+
+    fn decode(tail: &[u8], total: u64) -> Result<Directory, StoreError> {
+        let trailer = Trailer::read(tail).map_err(of_block)?;
+        if trailer.footer_len > MAX_FOOTER_BYTES { return Err(StoreError::Limit); }
+        let index = Index::open(tail, total).map_err(of_block)?;
+        // No codec represents a page by an empty range. Reject it before a host can wait
+        // for bytes that will never advance either the reader or the compactor.
+        for page in index.pages() { if page.stored_len == 0 { return Err(StoreError::Corrupt); } }
+        let verified = total == tail.len() as u64;
+        if verified { index.check_body(tail).map_err(of_block)?; }
+        Ok(Directory { index, total, hash: trailer.hash, verified })
+    }
+}
+
+/// Checks the whole object, including both magic words, before accepting a publication.
 pub fn check_block(key: &str, block: &[u8]) -> Result<(), StoreError> {
-    let hash = metrics_block::block::verify(block).map_err(of_block)?;
-    if read_key(key).map(|parts| parts.hash) != Some(hash) { return Err(StoreError::Corrupt); }
+    Directory::open(key, block, block.len() as u64)?;
     Ok(())
+}
+
+/// A page and its location in one immutable object. Verify stored bytes before decompressing them.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct PageSpan {
+    pub at: usize,
+    pub offset: u64,
+    pub stored_len: u32,
+    pub raw_len: u32,
+    pub hash: BlockHash,
+    pub codec: Codec,
+    pub total: u64,
+}
+
+impl PageSpan {
+    pub(crate) fn of(index: &Index, at: usize, total: u64) -> Option<PageSpan> {
+        let page = index.page(at)?;
+        let (offset, stored_len) = index.extent(at).ok()?;
+        Some(PageSpan { at, offset, stored_len, raw_len: page.raw_len, hash: page.hash, codec: index.codec(), total })
+    }
+
+    pub fn check(&self, stored: &[u8]) -> Result<(), StoreError> {
+        if stored.len() as u64 != self.stored_len as u64 || BlockHash::of(stored).map_err(of_block)? != self.hash { return Err(StoreError::Corrupt); }
+        Ok(())
+    }
 }
 
 /// Checks the name of a tenant, which is the first segment of a scope, as nothing below it is stored apart.
@@ -168,6 +239,9 @@ struct Object {
     bytes: Vec<u8>,
 }
 
+#[derive(Drop)]
+pub struct RangeResponse { pub bytes: Vec<u8>, pub total_len: u64 }
+
 /// An object store in memory, with the conditional create and the prefix delete that the native backends have. It is for
 /// tests and simulations.
 #[derive(Drop)]
@@ -186,15 +260,27 @@ impl MockStore {
         Ok(true)
     }
 
-    pub fn get(&mut self, key: &str) -> Result<Vec<u8>, StoreError> {
-        for object in &self.objects {
-            if object.key == key {
-                let mut bytes = Vec::new();
-                bytes.try_extend_from_copies(&object.bytes).map_err(|_| StoreError::Allocation)?;
-                return Ok(bytes);
-            }
-        }
+    fn object(&self, key: &str) -> Result<&[u8], StoreError> {
+        for object in &self.objects { if object.key == key { return Ok(&object.bytes); } }
         Err(StoreError::NotFound)
+    }
+
+    pub fn get(&mut self, key: &str) -> Result<Vec<u8>, StoreError> { copy_bytes(self.object(key)?) }
+
+    pub fn suffix(&self, key: &str, len: u64) -> Result<RangeResponse, StoreError> {
+        let object = self.object(key)?;
+        let total_len = object.len() as u64;
+        let start = total_len.saturating_sub(len) as usize;
+        Ok(RangeResponse { bytes: copy_bytes(object.get(start..).ok_or(StoreError::Invalid)?)?, total_len })
+    }
+
+    pub fn range(&self, key: &str, offset: u64, len: u64) -> Result<RangeResponse, StoreError> {
+        let object = self.object(key)?;
+        let total_len = object.len() as u64;
+        let end = offset.checked_add(len).ok_or(StoreError::Invalid)?;
+        if end > total_len { return Err(StoreError::Invalid); }
+        let slice = object.get(offset as usize..end as usize).ok_or(StoreError::Invalid)?;
+        Ok(RangeResponse { bytes: copy_bytes(slice)?, total_len })
     }
 
     pub fn delete_prefix(&mut self, prefix: &str) -> Result<u32, StoreError> {
@@ -239,7 +325,7 @@ impl MockStore {
 #[derive(Drop)]
 struct CacheEntry {
     bytes: Vec<u8>,
-    index: Option<Index>,
+    index: Option<Directory>,
     charged: u64,
     older: Option<u32>,
     newer: Option<u32>,
@@ -325,7 +411,7 @@ impl BlockCache {
         Ok(())
     }
 
-    fn admit(&mut self, key: &str, bytes: &[u8], decoded: u64, index: Option<Index>) -> Result<bool, StoreError>
+    fn admit(&mut self, key: &str, bytes: &[u8], decoded: u64, index: Option<Directory>) -> Result<bool, StoreError>
         ensures { (self.new.budget ≡ self.old.budget) × (self.new.used ≤ self.old.budget) }
     {
         let payload = (bytes.len() as u64).checked_add(decoded).ok_or(StoreError::Limit)?;
@@ -367,37 +453,54 @@ impl BlockCache {
         self.admit(key, bytes, decoded_index_bytes, None)
     }
 
-    /// Decode once, before any eviction. Malformed blocks never take room.
+    /// Decode and verify a whole block once before any eviction. Cache keys can also be local aliases.
     pub fn insert_block(&mut self, key: &str, block: &[u8]) -> Result<bool, StoreError> {
-        let index = Index::open(block, block.len() as u64).map_err(of_block)?;
-        self.admit(key, block, index.decoded_heap_bytes(), Some(index))
+        let directory = Directory::decode(block, block.len() as u64)?;
+        self.admit(key, block, directory.index.decoded_heap_bytes(), Some(directory))
     }
 
-    /// Only whole blocks have directories. A borrowed hit needs no allocation, even for the key.
-    pub(crate) fn block(&mut self, key: &str) -> Option<(&[u8], &Index)> {
+    /// Charge just the decoded directory for a suffix. A complete probe can keep the pages too.
+    pub fn insert_tail(&mut self, key: &str, tail: &[u8], total: u64) -> Result<bool, StoreError> {
+        let directory = Directory::open(key, tail, total)?;
+        let decoded = directory.index.decoded_heap_bytes();
+        let bytes = if directory.verified && total.saturating_add(decoded).saturating_add(key.len() as u64) <= self.budget { tail } else { &[] };
+        self.admit(key, bytes, decoded, Some(directory))
+    }
+
+    pub(crate) fn directory(&mut self, key: &str) -> Option<&Directory> {
         let at = self.place(key)?;
         self.touch(at);
-        let entry = self.entry(at)?;
-        Some((&entry.bytes, entry.index.as_ref()?))
+        self.entry(at)?.index.as_ref()
     }
 
-    pub fn has_block(&self, key: &str) -> bool {
+    pub fn has_directory(&self, key: &str) -> bool {
         self.place(key).and_then(|at| self.entry(at)).map_or(false, |entry| entry.index.is_some())
     }
 
-    pub fn codec(&mut self, key: &str) -> Option<Codec> { Some(self.block(key)?.1.codec()) }
+    pub fn has_block(&self, key: &str) -> bool {
+        self.place(key).and_then(|at| self.entry(at)).map_or(false, |entry| entry.index.is_some() && !entry.bytes.is_empty())
+    }
 
-    pub fn page(&mut self, key: &str, at: usize) -> Option<Page> { self.block(key)?.1.page(at) }
+    pub fn codec(&mut self, key: &str) -> Option<Codec> { Some(self.directory(key)?.index.codec()) }
 
-    /// The bytes of one page, checked against the cached directory.
+    pub fn page(&mut self, key: &str, at: usize) -> Option<Page> { self.directory(key)?.index.page(at) }
+
+    /// A whole entry is immutable and every page was checked on admission.
     pub fn stored(&mut self, key: &str, at: usize) -> Result<&[u8], StoreError> {
-        let (bytes, index) = self.block(key).ok_or(StoreError::NotFound)?;
-        index.stored(at, bytes).map_err(of_block)
+        let slot = self.place(key).ok_or(StoreError::NotFound)?;
+        self.touch(slot);
+        let entry = self.entry(slot).ok_or(StoreError::NotFound)?;
+        if entry.bytes.is_empty() { return Err(StoreError::NotFound); }
+        let (start, len) = entry.index.as_ref().ok_or(StoreError::NotFound)?.index.extent(at).map_err(of_block)?;
+        let start = usize::try_from(start).map_err(|_| StoreError::Corrupt)?;
+        entry.bytes.get(start..start.saturating_add(len as usize)).ok_or(StoreError::Corrupt)
     }
 
     pub fn get(&mut self, key: &str) -> Result<Vec<u8>, StoreError> {
         let at = self.place(key).ok_or(StoreError::NotFound)?;
-        let bytes = copy_bytes(&self.entry(at).ok_or(StoreError::NotFound)?.bytes)?;
+        let entry = self.entry(at).ok_or(StoreError::NotFound)?;
+        if entry.index.is_some() && entry.bytes.is_empty() { return Err(StoreError::NotFound); }
+        let bytes = copy_bytes(&entry.bytes)?;
         self.touch(at);
         Ok(bytes)
     }

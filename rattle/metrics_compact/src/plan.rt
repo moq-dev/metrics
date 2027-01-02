@@ -73,10 +73,44 @@ struct Placed { end_ms: u64, start_ms: u64, hash: BlockHash, at: usize }
 
 /// Blocks of one tier, time partition and size go together.
 #[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
-struct Group { tier: Resolution, partition: u64, level: u32 }
+struct Group { tier: Resolution, partition: u64 }
 
 #[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
-struct Grouped { group: Group, at: usize }
+struct Grouped { group: Group, bytes: u64, at: usize }
+
+/// A position in one ordered sequence before filtering on size, ownership, partition or readiness.
+/// Coordinates are ring cursors, or times for an isolated prefix of imports followed by one ring.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Raw {
+    sequence: u128, first: u64, last: u64, at: usize,
+    /// Either all end together, or all start after the same preceding foreign end.
+    fixed: bool, boundary: u64,
+}
+
+fn adjacent(left: &Raw, right: &Raw) -> bool
+    ensures { result ≡ specs.raw_adjacent left.now right.now }
+{
+    left.sequence == right.sequence && left.last < right.first && left.fixed == right.fixed && left.boundary == right.boundary
+}
+
+/// A raw task is a slice of the unfiltered write order. Never pick around an intervening write.
+fn raw_task(run: &[Raw]) -> Result<Task, CompactError>
+    ensures {
+        (task : _) → result ≡ Ok task → (task.inputs ≡ specs.raw_places run.now) × (specs.raw_chain None run.now ≡ true)
+    }
+{
+    let mut inputs = Vec::new();
+    let mut previous: Option<&Raw> = None;
+    for row in run {
+        if row.first > row.last { return refused(CompactError::Invalid); }
+        if let Some(last) = previous {
+            if !adjacent(last, row) { return refused(CompactError::Invalid); }
+        }
+        inputs.try_push(row.at).map_err(|_| CompactError::Allocation)?;
+        previous = Some(row);
+    }
+    Ok(Task { output: Resolution::Raw, inputs })
+}
 
 /// The next coarser tier.
 fn above(tier: Resolution) -> Option<Resolution> {
@@ -88,21 +122,11 @@ fn below(tier: Resolution) -> Option<Resolution> {
     match tier { Resolution::Raw => None, Resolution::OneMinute => Some(Resolution::Raw), Resolution::OneHour => Some(Resolution::OneMinute) }
 }
 
+const RAW_PARTITION: u64 = 3_600_000;
+
 /// How much time the blocks of a tier may cover once they are merged: an hour, a day or thirty days.
 fn partition_ms(tier: Resolution) -> u64 {
-    match tier { Resolution::Raw => 3_600_000, Resolution::OneMinute => 86_400_000, Resolution::OneHour => 2_592_000_000 }
-}
-
-/// How many times `fanout` goes into a size, so that a block is rewritten about once for each.
-fn level_of(bytes: u64, fanout: u32) -> u32 {
-    let mut left = bytes;
-    let mut level = 0u32;
-    for _ in 0..64 {
-        left = left.checked_div(fanout as u64).unwrap_or(0);
-        if left == 0 { break; }
-        level = level.wrapping_add(1);
-    }
-    level
+    match tier { Resolution::Raw => RAW_PARTITION, Resolution::OneMinute => 86_400_000, Resolution::OneHour => 2_592_000_000 }
 }
 
 impl Catalog {
@@ -153,6 +177,11 @@ impl Catalog {
     /// The oldest blocks that a tier still lacks, once the first of their buckets has closed. Late data is just another
     /// block that the tier lacks, and so becomes a small rollup of its own. It passes over what is `stranded`.
     pub fn plan_rollup(&self, limits: &Limits, output: Resolution, now_ms: u64) -> Result<Option<Task>, CompactError> {
+        self.plan_available(limits, output, now_ms, &BlockSet::new())
+    }
+
+    /// A host can defer inputs that cannot fit in even one output directory. They stay visible for coverage.
+    pub fn plan_available(&self, limits: &Limits, output: Resolution, now_ms: u64, deferred: &BlockSet) -> Result<Option<Task>, CompactError> {
         let Some(input) = below(output) else { return refused(CompactError::Invalid); };
         let done = self.done(output)?;
         let mut picked = Provenance::empty();
@@ -162,7 +191,7 @@ impl Catalog {
         for block in &self.blocks {
             let is_closed = match stamp(block.start_ms, width_ms(output)) { Some(last) => last < now_ms, None => false };
             let is_free = block.resolution == input && self.is_own(at) && !done.shares_with(&block.provenance);
-            if is_closed && is_free && !picked.shares_with(&block.provenance) {
+            if is_closed && is_free && !deferred.has(block.hash) && !picked.shares_with(&block.provenance) {
                 let more = bytes.checked_add(block.bytes);
                 if !inputs.is_empty() && (inputs.len() as u64 >= limits.inputs as u64 || more.map_or(true, |size| size > limits.bytes)) { break; }
                 bytes = more.ok_or(CompactError::Limit)?;
@@ -191,51 +220,185 @@ impl Catalog {
         Ok(all)
     }
 
+    /// In a spool of unique imports followed by one ring, time is itself a write order
+    /// if ranges are disjoint and cursors advance. Every subset lists the imports first
+    /// by end, then the ring by cursor. A single block straddling the cut stays at the
+    /// cut whichever source sets its rank. Check the whole raw tier before using times.
+    fn time_order(&self) -> Result<Option<Vec<Raw>>, CompactError> {
+        let mut rows = Vec::new();
+        let mut imports = BTreeSet::new();
+        let mut ring = None;
+        let mut end = 0u64;
+        for (at, block) in self.blocks.iter().enumerate() {
+            if block.resolution != Resolution::Raw { continue; }
+            if block.start_ms < end { return Ok(None); }
+            let batches = block.provenance.imports()?;
+            if batches.is_empty() && rows.is_empty() { return Ok(None); }
+            if !batches.is_empty() && ring.is_some() { return Ok(None); }
+            for hash in batches {
+                if !imports.try_put(hash).map_err(|_| CompactError::Allocation)? { return Ok(None); }
+            }
+            for span in block.provenance.spans()? {
+                if let Some((epoch, last)) = ring {
+                    if epoch != span.ring_epoch || last >= span.min_cursor { return Ok(None); }
+                }
+                ring = Some((span.ring_epoch, span.max_cursor));
+            }
+            end = block.end_ms;
+            // One sequence for the entire listing, with no need to distinguish rings.
+            rows.try_push(Raw {
+                sequence: 0, first: block.start_ms, last: end.saturating_sub(1), at, fixed: false, boundary: 0,
+            }).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(Some(rows))
+    }
+
+    /// A reader ranks rings by the latest end it sees for each. A merge cannot move a ring
+    /// past another even in a narrower time selection. In catalog (end) order, record the last
+    /// foreign end. If it falls inside a block, or there is a tie, only join equal ends.
+    fn raw_order(&self) -> Result<Vec<Raw>, CompactError> {
+        if let Some(rows) = self.time_order()? { return Ok(rows); }
+        let mut raw: Vec<Raw> = Vec::new();
+        let mut mixed = BTreeSet::new();
+        let mut prior = None;
+        let mut end = 0u64;
+        let mut boundary = 0u64;
+        for (at, block) in self.blocks.iter().enumerate() {
+            if block.resolution != Resolution::Raw { continue; }
+            let span = block.provenance.ring_span();
+            let epoch = span.map(|s| s.ring_epoch);
+            if prior != epoch { boundary = end; }
+            let tied = end == block.end_ms;
+            if tied && prior.is_some() {
+                if let Some(last) = raw.last_mut() { last.fixed = true; last.boundary = end; }
+            }
+            end = block.end_ms;
+            prior = epoch;
+            let Some(span) = span else {
+                // Imports have no cursor order. A mixed input also prevents advancing any
+                // of its rings independently, including in a query which skips that input.
+                for part in block.provenance.spans()? { mixed.try_put(part.ring_epoch).map_err(|_| CompactError::Allocation)?; }
+                continue;
+            };
+            let fixed = tied || block.start_ms < boundary;
+            raw.try_push(Raw {
+                sequence: span.ring_epoch, first: span.min_cursor, last: span.max_cursor, at,
+                fixed, boundary: if fixed { end } else { boundary },
+            }).map_err(|_| CompactError::Allocation)?;
+        }
+        raw.retain(|row| !mixed.contains(&row.sequence));
+        sort(&mut raw)?;
+        Ok(raw)
+    }
+
+    /// Scan one sequence at a time. A repeated or partially shared cursor is a barrier
+    /// on both sides. All cuts, including deferrals and input limits, leave contiguous runs.
+    fn raw_merges(&self, limits: &Limits, done: &Provenance, deferred: &BlockSet) -> Result<Vec<Task>, CompactError> {
+        let rows = self.raw_order()?;
+        let mut tasks = Vec::new();
+        let mut start = 0usize;
+        let mut bytes = 0u64;
+        let mut smallest = u64::MAX;
+        let mut largest = 0u64;
+        let mut reach = None;
+        for (pos, row) in rows.iter().enumerate() {
+            let block = self.blocks.get(row.at).ok_or(CompactError::Invalid)?;
+            let earlier = match reach { Some((epoch, last)) if epoch == row.sequence => Some(last), _ => None };
+            reach = Some((row.sequence, earlier.unwrap_or(0).max(row.last)));
+            let next = rows.get(pos.saturating_add(1));
+            let shared = earlier.map_or(false, |last| row.first <= last) || next.map_or(false, |it| it.sequence == row.sequence && it.first <= row.last);
+            let eligible = !shared && block.bytes < limits.bytes && self.is_own(row.at) && !deferred.has(block.hash) && done.covers(&block.provenance);
+            let total = bytes.checked_add(block.bytes);
+            let full = total.map_or(true, |n| n > limits.bytes);
+            if start < pos {
+                let first = rows.get(start).ok_or(CompactError::Invalid)?;
+                let left = self.blocks.get(first.at).ok_or(CompactError::Invalid)?;
+                let same = eligible && adjacent(first, row) && left.start_ms / RAW_PARTITION == block.start_ms / RAW_PARTITION
+                    && largest.max(block.bytes) < smallest.min(block.bytes).max(1).saturating_mul(limits.fanout as u64);
+                let count = pos.saturating_sub(start);
+                if !same || full || count as u64 >= limits.inputs as u64 {
+                    if count as u64 >= limits.fanout as u64 || (same && full && count >= 2) {
+                        tasks.try_push(raw_task(rows.get(start..pos).ok_or(CompactError::Invalid)?)?).map_err(|_| CompactError::Allocation)?;
+                    }
+                    start = pos;
+                    bytes = 0;
+                    smallest = u64::MAX;
+                    largest = 0;
+                }
+            }
+            if !eligible { start = pos.saturating_add(1); continue; }
+            bytes = bytes.checked_add(block.bytes).ok_or(CompactError::Limit)?;
+            smallest = smallest.min(block.bytes);
+            largest = largest.max(block.bytes);
+        }
+        if rows.len().saturating_sub(start) as u64 >= limits.fanout as u64 {
+            tasks.try_push(raw_task(rows.get(start..).ok_or(CompactError::Invalid)?)?).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(tasks)
+    }
+
     /// Merges of blocks of one tier, time partition and about one size. A block that the next tier lacks waits, as a merge
     /// of it with one that is rolled up already couldn't be rolled up any more.
     pub fn plan_merges(&self, limits: &Limits) -> Result<Vec<Task>, CompactError> {
-        let minutes = self.done(Resolution::OneMinute)?;
+        self.merge_available(limits, &BlockSet::new())
+    }
+
+    pub fn merge_available(&self, limits: &Limits, deferred: &BlockSet) -> Result<Vec<Task>, CompactError> {
+        let mut tasks = self.raw_merges(limits, &self.done(Resolution::OneMinute)?, deferred)?;
         let hours = self.done(Resolution::OneHour)?;
         let mut ready = Vec::new();
         let mut at = 0usize;
         for block in &self.blocks {
             let is_ready = match above(block.resolution) {
                 None => true,
-                Some(Resolution::OneMinute) => minutes.covers(&block.provenance),
+                Some(Resolution::OneMinute) => false,
                 Some(_) => hours.covers(&block.provenance),
             };
-            if is_ready && self.is_own(at) && block.bytes < limits.bytes {
+            if is_ready && self.is_own(at) && block.bytes < limits.bytes && !deferred.has(block.hash) {
                 let partition = block.start_ms.checked_div(partition_ms(block.resolution)).unwrap_or(0);
-                let group = Group { tier: block.resolution, partition, level: level_of(block.bytes, limits.fanout) };
-                ready.try_push(Grouped { group, at }).map_err(|_| CompactError::Allocation)?;
+                let group = Group { tier: block.resolution, partition };
+                ready.try_push(Grouped { group, bytes: block.bytes, at }).map_err(|_| CompactError::Allocation)?;
             }
             at = at.wrapping_add(1);
         }
+        // Anchor each band at its smallest size so that nearby sizes stay together.
         sort(&mut ready)?;
-        let mut tasks = Vec::new();
-        let mut open: Option<(Group, Vec<usize>, u64, Provenance)> = None;
+        let mut band: Option<(Group, u64)> = None;
+        for candidate in &mut ready {
+            if let Some((group, first)) = band {
+                if candidate.group == group && candidate.bytes < first.max(1).saturating_mul(limits.fanout as u64) {
+                    candidate.bytes = first;
+                    continue;
+                }
+            }
+            band = Some((candidate.group, candidate.bytes));
+        }
+        sort(&mut ready)?;
+        let mut open: Option<(Grouped, Vec<usize>, u64, Provenance)> = None;
         for next in ready {
-            let Some(block) = self.blocks.get(next.at) else { return refused(CompactError::Invalid); };
+            let at = next.at;
+            let Some(block) = self.blocks.get(at) else { return refused(CompactError::Invalid); };
             open = Some(match open {
-                Some((group, mut inputs, bytes, picked)) => {
+                Some((first, mut inputs, bytes, picked)) => {
+                    let fits = first.group == next.group && first.bytes == next.bytes;
                     let more = bytes.checked_add(block.bytes);
-                    if group == next.group && picked.shares_with(&block.provenance) {
+                    if fits && picked.shares_with(&block.provenance) {
                         // A partial overlap cannot participate in this batch. Leave the open batch intact and
                         // let the overlapping block be considered only by a later plan.
-                        (group, inputs, bytes, picked)
-                    } else if group == next.group && (inputs.len() as u64) < limits.inputs as u64 && more.map_or(false, |size| size <= limits.bytes) {
+                        (first, inputs, bytes, picked)
+                    } else if fits && (inputs.len() as u64) < limits.inputs as u64 && more.map_or(false, |size| size <= limits.bytes) {
                         inputs.try_push(next.at).map_err(|_| CompactError::Allocation)?;
-                        (group, inputs, more.ok_or(CompactError::Limit)?, picked.union(&block.provenance)?)
+                        (first, inputs, more.ok_or(CompactError::Limit)?, picked.union(&block.provenance)?)
                     } else {
-                        let cut_by_bytes = group == next.group && more.map_or(true, |size| size > limits.bytes);
-                        add_task(&mut tasks, group.tier, inputs, limits, cut_by_bytes)?;
-                        (next.group, one(next.at)?, block.bytes, block.provenance.copy()?)
+                        let cut_by_bytes = fits && more.map_or(true, |size| size > limits.bytes);
+                        add_task(&mut tasks, first.group.tier, inputs, limits, cut_by_bytes)?;
+                        (next, one(at)?, block.bytes, block.provenance.copy()?)
                     }
                 }
-                None => (next.group, one(next.at)?, block.bytes, block.provenance.copy()?),
+                None => (next, one(at)?, block.bytes, block.provenance.copy()?),
             });
         }
-        if let Some((group, inputs, _, _)) = open { add_task(&mut tasks, group.tier, inputs, limits, false)?; }
+        if let Some((first, inputs, _, _)) = open { add_task(&mut tasks, first.group.tier, inputs, limits, false)?; }
         Ok(tasks)
     }
 

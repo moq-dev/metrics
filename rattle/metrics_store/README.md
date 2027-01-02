@@ -83,6 +83,8 @@ A reader gets every sample and event of a range once, whichever tier has it, and
 
 The reader seals the ring even for a historical query, so its cursor always identifies the cut. If the unflushed timestamps and marks cannot overlap the range, it builds no ring block. Otherwise it copies only candidate series and events into the snapshot. A durable flush still takes the entire cut.
 
+A reader orders stored writes [by provenance](../metrics_compact/README.md#what-counts-once) separately for each tenant and the root. A longer block of one tenant cannot change how another tenant's epochs rank in a root scan. The unflushed cut of each partition follows its stored writes, even when a correction arrives with an earlier timestamp. This priority ends at flush. Once stored, a late correction can lose to an older epoch that reached a later time in the selected blocks.
+
 For label equality the reader starts from the shortest posting. It also checks overflow and folded headers that can affect quality, including those above the selected scope. The reader verifies the scope, metric, kind and all predicates before requesting a page. This assumes complete postings from the block writer, as described by [metrics_block](../metrics_block/README.md).
 
 ### Which tier answers
@@ -122,7 +124,60 @@ A host can also call `Engine::range_reader` for a detached one-shot query. It bo
 
 A flush that failed has samples that no reader could find, so a reader ends that flush first, or fails.
 
-The driver reads a whole block even if only its footer is wanted ([issue 98](https://github.com/moq-dev/metrics/issues/98)). The cache keeps it for the pages.
+### Reading an immutable object
+
+A host must get the key from a trusted listing. An [MB04 block](../metrics_block/README.md) binds its directory to that name and every stored page to the directory. The hash does not authenticate the writer. There is no conversion from pre-release MB03. A reader, recovery of a flush file or a compactor encountering that format returns `Corrupt` and leaves the old data in place. Check the format before diagnosing disk damage.
+
+1. Ask for the last 64 KiB. Every response gives bytes and the total length of the same immutable object. A suffix returns exactly the smaller of its request and the object length. An exact request for `(offset, len)` must return all of `[offset, offset + len)`. Zero bytes at EOF is valid. Overflow, a start past EOF, a short response or a change of total length is an error.
+2. Call `tail_bytes(key, suffix, total)` to check the magic, key hash and footer length before allocating or fetching more. If needed, fetch only the missing prefix and concatenate. The 64 MiB limit on the encoded footer is the block codec's single-page limit, one quarter of the default compaction input budget. The 40-byte trailer is separate.
+3. Give the tail and total to `Engine::add_block_tail`, the detached `RangeReader::add_block_tail` or `Compactor::add_tail`. These authenticate the directory and check its layout, resolution and time range. A zero stored length makes the directory corrupt before any page request. A full probe also checks the leading magic and every page. A suffix alone cannot detect damage to a page it doesn't read.
+4. After planning, `wants_page` and `Compactor::wants` give a `PageSpan` with the object length, page number, offset, stored and raw lengths, codec and digest. Readers can look ahead in the same object with `page_at`. Use `page_range` to combine consecutive pages up to 64 MiB. `wants_whole` chooses the whole object up to that limit when all pages are wanted or the requested bytes reach half the object, so a dense selection costs at most twice its payload. Before decompression call `PageSpan::check` on each exact slice or verify the entire object against its name. Supply exactly the advertised raw length.
+
+The memory and local file backends implement this contract. HTTP ranges and version pinning belong to the S3 driver. The current HTTP test adapter reports an unsupported operation for a range.
+
+`BlockCache::insert_tail` can retain just the decoded directory. A directory hit can plan a query, but `get` and `stored` require the bytes. Compaction retains a directory per input across planning steps and reads primary merge inputs once per step within the job budget. For additional overlapping raw blocks and oversized singleton inputs, `Compactor::page_range` combines consecutive wanted event pages up to 64 MiB and selects individual series pages as needed. The driver releases each range before fetching the next. Before deleting, call `Compactor::to_verify(now_ms, leased)` and supply each listed whole object to `verify_block`. Only replacements of actual candidates, coarser blocks sharing the sources of an expiring block and a newer block of its tier when needed require checking. If there are no candidates, verification needs no reads. `expired` makes the deletion decision using the current listing, clock and leases. It refuses the whole decision if any supporting body is still unchecked. This also protects the inputs of a damaged replacement after an interrupted run.
+
+Writers reserve space before logging. The estimate counts repeated strings, labels, postings, headers and page digests even if the builder can share them. A single atomic envelope can use at most half the cap. Once the pending charge reaches half, the driver seals before the next append. The press checks a serialized upper bound and the final trailer. The writer measures the reopened directory against the 256 MiB query budget. Both encoded and decoded directories must also fit the configured compaction byte budget. Compaction splits an oversized job at input boundaries, deferring an indivisible input or pair so other jobs and retention can proceed without splitting provenance. A deferred raw block separates two runs in [cursor order](../metrics_compact/README.md#what-counts-once), even if their sizes would let them merge.
+
+### Cold read measurements
+
+The [benchmark](../../tests/metrics_store/ranged.rs) merged eight raw blocks into one with 1,024 series, two labels per series and 128 seeded counter samples per series, using zstd level 3. Each of 11 iterations started with no decoded directory or pages. Timings cover the in-memory request, copying, decoding the directory and verifying the fetched bytes on a shared x86-64 Linux host. They exclude network time, decompression and query evaluation. Times are median µs (minimum–maximum).
+
+| Target items | Pages | Block bytes | Footer bytes | Page hashes | Full GET | 64 KiB suffix + one page | 64 KiB suffix + adjacent quarter |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 1,024 | 632,633 | 85,029 | 32,768 B | 3,014 (2,945–3,065) | 552 (543–559) | 1,193 (1,179–1,207) |
+| 1,024 | 128 | 519,129 | 51,877 | 4,096 B | 2,411 (2,386–5,471) | 399 (395–401) | 894 (888–915) |
+| 4,096 | 32 | 504,952 | 48,356 | 1,024 B | 2,299 (2,284–2,364) | 429 (424–437) | 865 (861–871) |
+| 8,192 | 16 | 501,904 | 47,764 | 512 B | 2,313 (2,273–2,391) | 475 (472–482) | 835 (831–839) |
+| 16,384 | 8 | 500,848 | 47,460 | 256 B | 2,373 (2,276–2,421) | 613 (608–619) | 857 (853–863) |
+
+Chunks stay whole, so a target of 64 still read 128 samples per page. At the new 8,192 default, page hashes cost 1.07% of the footer and 0.10% of the block. Doubling the target again saved 1,056 bytes in the object but raised a sparse read from 93,911 to 122,204 bytes.
+
+| At 8,192 items | Requests | Transferred bytes | Median µs (min–max) |
+| --- | ---: | ---: | ---: |
+| Whole | 1 | 501,904 | 2,313 (2,273–2,391) |
+| 4 KiB suffix, rest of directory, one page | 3 | 76,179 | 485 (478–507) |
+| 16 KiB suffix, rest of directory, one page | 3 | 76,179 | 478 (472–494) |
+| 64 KiB suffix, one page | 2 | 93,911 | 475 (472–482) |
+| 64 KiB suffix, four adjacent pages | 2 | 179,060 | 835 (831–839) |
+
+The 64 KiB probe trades 17,732 extra bytes here for one fewer request. The smaller probes needed a second directory read at every target. A 64 KiB probe needed that only at 64 items. A small object takes one request if the complete probe remains cached until its pages are consumed. With insufficient cache space or after eviction, page reads can require another request.
+
+To repeat with optimized bindings, run from the repository root.
+
+```bash
+nix develop --command quest gate bash -ec '
+out=.tmp/ranges
+mkdir -p "$out"
+for crate in metrics_store metrics_wire metrics_block; do
+  snek fetch "$crate"
+  snek rs emit "$crate" --out "$out/$crate"
+  rustc --edition=2024 -Copt-level=3 --crate-type=lib --crate-name "$crate" "$out/$crate/lib.rs" --out-dir "$out"
+done
+rustc --edition=2024 -Copt-level=3 --test tests/metrics_store.rs --extern "metrics_store=$out/libmetrics_store.rlib" --extern "metrics_wire=$out/libmetrics_wire.rlib" --extern "metrics_block=$out/libmetrics_block.rlib" -o "$out/test"
+"$out/test" --ignored --nocapture ranged::measure_cold_reads
+'
+```
 
 ## Proofs
 
@@ -140,6 +195,7 @@ The driver reads a whole block even if only its footer is wanted ([issue 98](htt
 | An engine that runs out of memory refuses the batch, or halts until the log is replayed. | **Tested** by refusing each allocation in turn. |
 | Nothing outside of a source's grant and role is written, also after a replay. | **Tested.** The checks themselves are proven in [metrics_core](../metrics_core/README.md). |
 | A block and its marks have the scopes of one tenant only. | **Tested**. |
+| Sparse reads authenticate the directory and every fetched page, and a corrupt replacement cannot retire intact sources. | **Tested** in [ranged.rs](../../tests/metrics_store/ranged.rs) with damaged objects, bounded probes, failed reads in both durability modes, cache misses and interrupted compaction. |
 | The cache's charged byte count stays within budget. | **Proven** by the `BlockCache` invariant in [cold.rt](src/cold.rt) and its [eviction loop](proofs/Invariants.antt). The charges and eviction order are **tested** against a list, including refused allocations. |
 | A reader gets what a plain list of all that was sent has, or `ResolutionUnavailable` exactly if no tier that fits keeps the range. | **Tested** in Rust with random traffic, late samples, history, flushes, compactions, restarts, compactions that were cut off, and deleted blocks that came back. No theorem says it. |
 | A live range has each sample and event once, from hour rollups through minutes, raw blocks and the window to live frames, also if it comes late, at the same millisecond, or from a run after a restart. | **Tested** in Rust against the same list. No theorem says it. |

@@ -5,7 +5,7 @@
 use crate::fuzz::Rng;
 use crate::native_ffi::disk::LogStore;
 use crate::native_ffi::driver::{AppendOutcome, DriverError, StoreDriver};
-use crate::native_ffi::object_store::{ObjectStore, ObjectStoreError};
+use crate::native_ffi::object_store::{ByteRange, ObjectStore, ObjectStoreError, RangeResponse};
 use crate::native_ffi::zstd;
 use metrics_block as block;
 use metrics_store as store;
@@ -44,7 +44,9 @@ pub struct State {
     pub objects: BTreeMap<String, Vec<u8>>,
     /// Every block that was deleted. An object store may show one again after a crash.
     pub deleted: BTreeMap<String, Vec<u8>>,
-    /// How many more reads work, if they stop doing so.
+    /// Successful requests and response sizes, including whole reads.
+    pub reads: Vec<(Option<ByteRange>, usize)>,
+    /// How many more reads succeed before a single injected failure.
     pub reads_left: Option<u64>,
     /// The names that were written, in order.
     pub writes: Vec<String>,
@@ -227,7 +229,36 @@ impl LogStore for World {
     }
 }
 
+impl World {
+    fn read_object(
+        &self,
+        key: &str,
+        range: Option<ByteRange>,
+    ) -> Result<RangeResponse, ObjectStoreError> {
+        let mut state = self.state();
+        state.up().map_err(ObjectStoreError::Io)?;
+        if let Some(left) = state.reads_left {
+            state.reads_left = left.checked_sub(1);
+            if left == 0 {
+                state.failures += 1;
+                return Err(ObjectStoreError::Io(io::Error::other("injected read")));
+            }
+        }
+        let object = state.objects.get(key).ok_or(ObjectStoreError::NotFound)?;
+        let total_len = object.len() as u64;
+        let (offset, len) = range
+            .unwrap_or(ByteRange::Suffix(total_len))
+            .bounds(total_len)?;
+        let bytes = object[offset as usize..(offset + len) as usize].to_vec();
+        state.reads.push((range, bytes.len()));
+        Ok(RangeResponse { bytes, total_len })
+    }
+}
+
 impl ObjectStore for World {
+    fn range(&self, key: &str, range: ByteRange) -> Result<RangeResponse, ObjectStoreError> {
+        self.read_object(key, Some(range))
+    }
     fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<bool, ObjectStoreError> {
         let mut state = self.state();
         let loss = state.write(key).map_err(ObjectStoreError::Io)?;
@@ -240,18 +271,7 @@ impl ObjectStore for World {
         Ok(is_new)
     }
     fn get(&self, key: &str) -> Result<Vec<u8>, ObjectStoreError> {
-        let mut state = self.state();
-        state.up().map_err(ObjectStoreError::Io)?;
-        if let Some(left) = &mut state.reads_left {
-            *left = left
-                .checked_sub(1)
-                .ok_or_else(|| ObjectStoreError::Io(io::Error::other("injected")))?;
-        }
-        state
-            .objects
-            .get(key)
-            .cloned()
-            .ok_or(ObjectStoreError::NotFound)
+        Ok(self.read_object(key, None)?.bytes)
     }
     fn list(
         &self,

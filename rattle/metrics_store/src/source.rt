@@ -32,6 +32,20 @@ impl FrameSource {
 
     fn may_write(&self, scope: &Scope, name: &str) -> bool { self.grant.allows(scope) && self.role.allows_write(scope, name) }
 
+    fn item_charge(&self, scope: &Scope, name: &str, labels: &Labels) -> u64 {
+        // Page (three u32 varints and hash), header or event span, scope mark, two string lengths.
+        let fixed = 3u64 * 5 + 32 + (4 * 5 + 2 * 10 + 2) + 6 + 2 * 5;
+        let mut size = (fixed as u64).saturating_add(scope.as_str().len() as u64).saturating_add(name.len() as u64);
+        let mut labels = self.stamp(labels);
+        for _ in 0..labels.bound() {
+            let Some((label, rest)) = labels.next() else { break; };
+            // Two strings, two label ids (each with a flag), a run count and a singleton run.
+            size = size.saturating_add(2 * 5 + 2 * 11 + 3 * 5).saturating_add(label.key().len() as u64).saturating_add(label.value().len() as u64);
+            labels = rest;
+        }
+        size
+    }
+
     /// A peer's labels under those that were verified for it.
     pub(crate) fn stamp<'a>(&'a self, labels: &'a Labels) -> Stamped<'a> { Stamped { peer: labels.pairs(), verified: self.metadata.pairs() } }
 
@@ -157,6 +171,27 @@ impl Envelope {
         self.batches.try_reserve(1).map_err(|_| StoreError::Allocation)?;
         self.frames.try_push(bytes).map_err(|_| StoreError::Allocation)?;
         self.batches.try_push(batch).map_err(|_| StoreError::Allocation)
+    }
+
+    /// Reserve before logging. Count repeated dictionary strings and a page per group/event, so the
+    /// decision is independent of compression, sorting, deduplication and the page budget.
+    pub(crate) fn footer_charge(&self) -> u64 {
+        // Fixed metadata, list counts, cursor span and one extra loss mark with its tenant name.
+        let mut bytes = 2 * 10 + 2 + 10 * 5 + 5 * 10 + 6 + metrics_wire::model::MAX_SCOPE_BYTES as u64;
+        for batch in &self.batches {
+            bytes = bytes.saturating_add(32); // import digest
+            for group in batch.groups() {
+                let item = self.source.item_charge(group.scope(), group.name(), group.labels());
+                // End markers can apply to each of the eight stream kinds.
+                let kinds = if StreamKind::from_series_kind(group.kind()).is_some() { 1 } else { 8 };
+                bytes = bytes.saturating_add(item.saturating_mul(kinds));
+            }
+            for event in batch.events() {
+                bytes = bytes.saturating_add(self.source.item_charge(event.scope(), event.kind(), event.labels()));
+                for field in event.fields() { bytes = bytes.saturating_add(5).saturating_add(field.key().len() as u64); }
+            }
+        }
+        bytes
     }
 
     pub fn set_request(&mut self, digest: u128, expires_ms: u64) { self.request = Some((digest, expires_ms)); }

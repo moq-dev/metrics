@@ -6,6 +6,8 @@ mod fuzz;
 mod native_ffi;
 #[path = "metrics_store/range.rs"]
 mod range;
+#[path = "metrics_store/ranged.rs"]
+mod ranged;
 #[path = "metrics_store/world.rs"]
 mod world;
 
@@ -1393,7 +1395,8 @@ fn damage_is_refused_and_never_cut_off() {
     names.retain(|name| !name.ends_with(".tmp"));
     assert_eq!(names.len(), 3, "{names:?}");
     // Opening an empty store accounts for the ring. Replaying these files cost
-    // at most another 5,570 bytes for 822 bytes of log, checkpoint and flush.
+    // at most another 5,570 bytes for the MB04 fixture (890 bytes before
+    // truncation, 788 at the peak). This still fits the 16 bytes/byte ceiling.
     let heap = fuzz::HeapLimit {
         per_byte: 16,
         fixed: startup as usize,
@@ -2568,7 +2571,7 @@ fn cached_directories_survive_hits_without_allocating_and_oom_preserves_lru() {
     );
     driver.flush(NOW).unwrap();
     let block = world.state().objects.values().next().unwrap().clone();
-    let index = Index::open(&block, block.len() as u64).unwrap();
+    let index = metrics_block::Index::open(&block, block.len() as u64).unwrap();
     let charge = 8 + block.len() as u64 + index.decoded_heap_bytes();
     let mut cache = BlockCache::new(charge).unwrap();
     assert!(cache.insert_block("cached-a", &block).unwrap());
@@ -2580,10 +2583,10 @@ fn cached_directories_survive_hits_without_allocating_and_oom_preserves_lru() {
                 cache.page("cached-a", page).unwrap().raw_len,
                 index.page(page).unwrap().raw_len
             );
-            assert_eq!(
-                cache.stored("cached-a", page).unwrap(),
-                index.stored(page, &block).unwrap()
-            );
+            assert_eq!(cache.stored("cached-a", page).unwrap(), {
+                let (start, len) = index.extent(page).unwrap();
+                &block[start as usize..start as usize + len as usize]
+            });
         }
     });
     assert_eq!(refused, 0);
@@ -3018,9 +3021,9 @@ fn postings_match_a_full_scan_including_quality_and_requested_pages() {
             assert_eq!(plan, Ok(true));
             let mut supplied = vec![];
             while let Some(page) = engine.wants_page(id) {
-                supplied.push(page);
+                supplied.push(page.at);
                 engine
-                    .supply_page(id, index.stored(page, &bytes).unwrap())
+                    .supply_page(id, index.stored(page.at, &bytes).unwrap())
                     .unwrap();
             }
             assert_eq!(supplied, requested.into_iter().collect::<Vec<_>>());

@@ -11,7 +11,7 @@ use crate::index::{cached_granules, make_granule_starts, make_page_offsets, Inde
 use crate::model::{ChunkKey, Codec, EventSpan, Header, LabelId, MAX_PAGE_BYTES, OverflowClass, Page, Posting, Run, ScopeQuality};
 use crate::order::sort;
 use crate::page::{encode_chunks, encode_events};
-use crate::wire::{Wire, refused};
+use crate::wire::{Reader, Wire, refused};
 
 /// A label as its source wrote it.
 #[derive(Eq, PartialEq, Drop)]
@@ -63,6 +63,7 @@ pub struct BlockBuilder {
 /// A block whose pages are yet to be compressed.
 #[derive(Drop)]
 pub struct Draft {
+    footer_bound: u64,
     index: Index,
     pages: Vec<Vec<u8>>,
 }
@@ -108,12 +109,26 @@ impl BlockBuilder {
         let uncertain = crate::index::make_uncertain(&headers)?;
         let index = Index { uncertain, meta, strings, qualities, headers, postings, spans, pages: described, page_offsets, granule_starts };
         // Writing the footer checks all that opening it would. Its length hardly depends on the codec.
-        index.put(&mut Vec::new())?;
-        Ok(Draft { index, pages: raw })
+        let mut footer = Vec::new();
+        index.put(&mut footer)?;
+        // Only stored_len can grow after compression. At most four varint bytes for a 64 MiB page.
+        let footer_bound = (footer.len() as u64).saturating_add((raw.len() as u64).saturating_mul(3));
+        Ok(Draft { index, pages: raw, footer_bound })
     }
 }
 
 impl Draft {
+    pub fn footer_bound(&self) -> u64 { self.footer_bound }
+
+    /// Measure the reader's actual vector capacities, including nested lists and derived directories.
+    /// Compression changes stored lengths and hashes but none of the list or string counts.
+    pub fn reopened_heap_bytes(&self) -> Result<u64, BlockError> {
+        let mut footer = Vec::new();
+        self.index.put(&mut footer)?;
+        let reopened = Index::get(&mut Reader::new(&footer))?;
+        Ok(reopened.decoded_heap_bytes())
+    }
+
     pub fn index(&self) -> &Index { &self.index }
 
     /// The pages, to compress each apart from the others.
@@ -131,7 +146,7 @@ impl Draft {
 
     /// Makes the block of pages that the block's codec compressed.
     pub fn seal_stored(self, pages: Vec<Vec<u8>>) -> Result<Block, BlockError> {
-        let Draft { mut index, pages: raw } = self;
+        let Draft { mut index, pages: raw, .. } = self;
         if index.meta.codec == Codec::Raw { return refused(BlockError::Unsupported); }
         if pages.len() != raw.len() { return refused(BlockError::Invalid); }
         let mut at = 0usize;

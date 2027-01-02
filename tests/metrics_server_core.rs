@@ -1690,7 +1690,7 @@ fn ingest_allocation_refusal_can_only_commit_once_or_halt() {
     let duplicate = clean.respond(&bytes).unwrap().unwrap();
     assert!(read(&duplicate).1.contains("\"duplicate\":true"));
 
-    sweep_ingest(bytes, count, accepted, duplicate);
+    sweep_ingest(bytes, count, accepted, duplicate, None);
 }
 
 // io.prometheus.write.v2.Request with one unscoped counter, encoded
@@ -1706,6 +1706,22 @@ fn remote_request(partial: bool) -> Vec<u8> {
         series.extend((-1f64).to_le_bytes());
     }
     series.extend([42, 2, 8, 1]);
+    remote_literal(series)
+}
+
+fn histogram_request() -> Vec<u8> {
+    // An empty native histogram followed by a native stale marker.
+    let mut series = vec![10, 2, 1, 2, 26, 7, 120];
+    series.extend(fuzz::varint(NOW));
+    series.extend([26, 16, 25]);
+    series.extend(0x7ff0_0000_0000_0002u64.to_le_bytes());
+    series.push(120);
+    series.extend(fuzz::varint(NOW + 1));
+    series.extend([42, 2, 8, 3]);
+    remote_literal(series)
+}
+
+fn remote_literal(series: Vec<u8>) -> Vec<u8> {
     let mut data = b"\x22\x00\x22\x08__name__\x22\x04hits\x2a".to_vec();
     data.push(series.len() as u8);
     data.extend(series);
@@ -1725,32 +1741,42 @@ fn remote_request(partial: bool) -> Vec<u8> {
 
 #[test]
 fn remote_allocation_refusal_can_only_commit_once_or_halt() {
-    for (partial, status) in [(false, 204), (true, 400)] {
-        let bytes = remote_request(partial);
+    for (bytes, status, samples) in [
+        (remote_request(false), 204, 1),
+        (remote_request(true), 400, 1),
+        (histogram_request(), 204, 2),
+    ] {
         let mut clean = server(SETTINGS);
         let before = alloc::allocations();
         let accepted = clean.respond(&bytes).unwrap().unwrap();
         let count = alloc::allocations() - before;
         assert_eq!(read(&accepted).0, status, "{:?}", read(&accepted));
-        if partial {
+        if status == 400 {
             assert!(read(&accepted).1.contains("\"negative_counter\":1"));
         }
         let duplicate = clean.respond(&bytes).unwrap().unwrap();
         assert_eq!(accepted, duplicate);
-        sweep_ingest(bytes, count, accepted, duplicate);
+        sweep_ingest(bytes, count, accepted, duplicate, Some(samples));
     }
 }
 
-fn assert_remote_commit(server: &mut Server) {
+fn assert_remote_commit(server: &mut Server, samples: u32) {
     let (status, body) = send(server, "GET", "/health", "root", "");
     assert_eq!(status, 200);
     let health = Json::parse(&body);
-    for key in ["samples", "series", "unflushed_records"] {
+    assert_eq!(health.get("samples").number(), f64::from(samples), "{body}");
+    for key in ["series", "unflushed_records"] {
         assert_eq!(health.get(key).number(), 1.0, "{key}: {body}");
     }
 }
 
-fn sweep_ingest(bytes: Vec<u8>, count: u64, accepted: Vec<u8>, duplicate: Vec<u8>) {
+fn sweep_ingest(
+    bytes: Vec<u8>,
+    count: u64,
+    accepted: Vec<u8>,
+    duplicate: Vec<u8>,
+    remote: Option<u32>,
+) {
     for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
         for after in 0..count {
             let _step = alloc::Step::new("ingest", "refused allocation", after);
@@ -1765,7 +1791,7 @@ fn sweep_ingest(bytes: Vec<u8>, count: u64, accepted: Vec<u8>, duplicate: Vec<u8
                         // The store may fail to memoize the series digest after
                         // computing it. Success still requires a full durable write.
                         assert_eq!(answer, accepted);
-                        assert_remote_commit(&mut server);
+                        assert_remote_commit(&mut server, remote.unwrap());
                     } else {
                         assert!([401, 503].contains(&status), "{status} {body}");
                     }
@@ -1786,8 +1812,8 @@ fn sweep_ingest(bytes: Vec<u8>, count: u64, accepted: Vec<u8>, duplicate: Vec<u8
                         read(&retry)
                     );
                     assert_eq!(server.respond(&bytes).unwrap().unwrap(), duplicate);
-                    if matches!(read(&accepted).0, 204 | 400) {
-                        assert_remote_commit(&mut server);
+                    if let Some(samples) = remote {
+                        assert_remote_commit(&mut server, samples);
                     }
                 }
             });
@@ -2237,6 +2263,8 @@ fn hostile_input_is_the_same_everywhere() {
         remote_request(false),
         remote_request(true),
         remote_request(true),
+        histogram_request(),
+        histogram_request(),
         request("GET", "/health", "root", ""),
         request("POST", "/v1/query", "root", &asked),
         request("POST", "/v1/query", "read", &asked),

@@ -33,11 +33,11 @@ function varint(n) {
 }
 const bytes = (field, data) => [field * 8 + 2, ...varint(data.length), ...data];
 const number = (field, n) => [field * 8, ...varint(n)];
-const fixed = (value) => {
+const fixed = (value, field = 1) => {
 	const data = Buffer.alloc(8);
 	if (typeof value === "bigint") data.writeBigUInt64LE(value);
 	else data.writeDoubleLE(value);
-	return [9, ...data];
+	return [field * 8 + 1, ...data];
 };
 function request(...series) {
 	const names = ["", "__name__", "moq_scope"];
@@ -51,7 +51,7 @@ function request(...series) {
 		if (scope) labels.push(2, symbol(scope));
 		for (const [key, value] of Object.entries(tags)) labels.push(symbol(key), symbol(value));
 		const data = points.flatMap(([time, value, start]) => native
-			? bytes(3, [...number(1, value), ...number(6, value), ...number(15, time)])
+			? bytes(3, [...typeof value === "bigint" ? fixed(value, 3) : [...number(1, value), ...number(6, value)], ...number(15, time)])
 			: bytes(2, [...fixed(value), ...number(2, time), ...number(3, start ?? 0)]));
 		return bytes(5, [...bytes(1, labels.flatMap(varint)), ...data, ...bytes(5, number(1, kind)), ...exemplars ? bytes(4, []) : []]);
 	});
@@ -263,11 +263,12 @@ export function remoteWrite() {
 		const mixed = request(
 			{ name: "latency", kind: 3, points: [[t + 1, 3], [t + 3600000, 5]] },
 			{ name: "latency", kind: 3, native: false, points: [[t + 3600000, 0x7ff0000000000002n]] },
+			{ name: "latency", kind: 3, points: [[t + 3600000, 0x7ff0000000000002n]] },
 			{ name: "ok", points: [[t, 11]] },
 		);
 		for (const reply of [await write(server, mixed), await write(server, mixed)]) {
 			written(reply, 400, 1, 1);
-			assert.equal(reply.body.drops.future, 2);
+			assert.equal(reply.body.drops.future, 3);
 		}
 		const past = { name: "archived", kind: 3, points: [[t - 3600000, 4]] };
 		written(await write(server, request(past)), 204, 0, 1);

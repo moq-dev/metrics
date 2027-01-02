@@ -91,7 +91,7 @@ pub struct Decoded {
     drops: DropCounts,
     starts_discarded: u64,
     histograms: u64,
-    histogram_inputs: Vec<((usize, usize), u64, usize, bool)>,
+    histogram_ends: Vec<((usize, usize), u64, usize, bool)>,
     exemplars: u64,
     no_value: u64,
 }
@@ -103,20 +103,28 @@ impl Decoded {
     pub fn batch(&self, index: u32) -> Option<&Batch> { self.batches.get(index as usize) }
     /// Remote Write counts native histogram messages separately, including their stale markers.
     pub fn histograms(&self) -> u64 { self.histograms }
-    /// Zero-based (batch, group, point) positions. A stale histogram and a
-    /// float ending it share a canonical group. Match the native point order
-    /// by timestamp with input order as tie-breaker, even across TimeSeries.
-    pub fn into_histogram_points(mut self) -> Result<Vec<(usize, usize, usize)>, PromError> {
-        let mut points = Vec::new();
-        self.histogram_inputs.sort_unstable_by(|a, b| a.cmp(b));
-        let mut previous = None;
-        let mut offset = 0usize;
-        for (key, _, _, native) in self.histogram_inputs {
-            if previous != Some(key) { previous = Some(key); offset = 0; }
-            if native { points.try_push((key.0, key.1, offset)).map_err(|_| PromError::Allocation)?; }
-            offset = offset.saturating_add(1);
+    /// A float and a histogram can both end the same series. Only those
+    /// markers lose their wire type. Match them to canonical points in
+    /// timestamp order, preserving input order for ties across TimeSeries.
+    pub fn into_histogram_ends(mut self) -> Result<Vec<(usize, usize, usize)>, PromError> {
+        let mut ends = Vec::new();
+        if self.histogram_ends.is_empty() { return Ok(ends); }
+        self.histogram_ends.sort_unstable_by(|a, b| a.cmp(b));
+        let mut at = 0usize;
+        for (batch, frame) in self.batches.iter().enumerate() {
+            for (group, series) in frame.groups().iter().enumerate() {
+                if series.kind() != SeriesKind::CumulativeHistogram { continue; }
+                for offset in 0..series.points().len() {
+                    let point = series.points().get(offset).ok_or(PromError::Invalid)?;
+                    if !matches!(point.value(), metrics_wire::SamplePointValue::EndOfSeries) { continue; }
+                    let marker = self.histogram_ends.get(at).ok_or(PromError::Invalid)?;
+                    if marker.0 != (batch, group) || marker.1 != point.timestamp_ms() { return Err(PromError::Invalid); }
+                    if marker.3 { ends.try_push((batch, group, offset)).map_err(|_| PromError::Allocation)?; }
+                    at = at.saturating_add(1);
+                }
+            }
         }
-        Ok(points)
+        Ok(ends)
     }
     pub fn exemplars(&self) -> u64 { self.exemplars }
     /// The subset of invalid_value that means an idle gauge (e.g. a summary quantile).
@@ -158,7 +166,7 @@ pub(crate) struct Collector<'a> {
 
 impl<'a> Collector<'a> {
     pub(crate) fn new(context: &'a Context<'a>) -> Collector<'a> {
-        let out = Decoded { batches: Vec::new(), quality: Vec::new(), drops: DropCounts::none(), starts_discarded: 0, histograms: 0, histogram_inputs: Vec::new(), exemplars: 0, no_value: 0 };
+        let out = Decoded { batches: Vec::new(), quality: Vec::new(), drops: DropCounts::none(), starts_discarded: 0, histograms: 0, histogram_ends: Vec::new(), exemplars: 0, no_value: 0 };
         Collector { context, out, bytes: 0, samples: 0, strings: 0, referred: 0, dictionary: Dictionary::new(), incomplete: 0 }
     }
 
@@ -183,12 +191,13 @@ impl<'a> Collector<'a> {
         series.authorized(self.context.grant, self.context.role, self.context.scope, last)
     }
 
-    pub(crate) fn histogram(&mut self, group: Option<Group>, time: u64, native: bool) -> Result<(), PromError> {
+    pub(crate) fn histogram(&mut self) { self.out.histograms = self.out.histograms.saturating_add(1); }
+
+    pub(crate) fn histogram_end(&mut self, group: Option<Group>, time: u64, native: bool) -> Result<(), PromError> {
         let key = (self.out.batches.len().checked_sub(1).ok_or(PromError::Invalid)?, group.ok_or(PromError::Invalid)?.index as usize);
-        let inputs = &mut self.out.histogram_inputs;
+        let inputs = &mut self.out.histogram_ends;
         let order = inputs.len();
         inputs.try_push((key, time, order, native)).map_err(|_| PromError::Allocation)?;
-        if native { self.out.histograms = self.out.histograms.saturating_add(1); }
         Ok(())
     }
     pub(crate) fn exemplar(&mut self) { self.out.exemplars = self.out.exemplars.saturating_add(1); }

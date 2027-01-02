@@ -354,25 +354,28 @@ impl Engine {
             &append.staged, emitter, emitters, append.retirements, &append.ends)
     }
 
-    /// Resolve the original histogram positions against the very same trace
+    /// Resolve the original histogram markers against the very same trace
     /// encoded in the log. History was already resolved by staging, so skip
     /// the corresponding late entries in the live trace.
-    pub fn prepared_receipt(&mut self, envelope: &Envelope, points: &[(usize, usize, usize)]) -> Option<Receipt> {
+    pub fn prepared_receipt(&mut self, envelope: &Envelope, histogram_ends: &[(usize, usize, usize)]) -> Option<Receipt> {
         let append = self.append.as_mut()?;
         let summary = append.summary;
         let mut dropped_histograms = append.dropped_histograms;
-        if !points.is_empty() && summary.dropped() > summary.unmatched_ends {
+        if summary.dropped() > summary.unmatched_ends {
             let mut from = 0;
             for (index, (batch, end)) in envelope.batches.iter().zip(&append.ends).enumerate() {
                 let Some((to, _)) = end else { continue; };
                 for item in self.window.samples().get(from..*to)? {
                     let Outcome::Dropped(reason) = &item.outcome else { continue; };
                     if matches!(reason, Dropped::UnmatchedEnd) { continue; }
-                    if points.binary_search_by(|key| key.cmp(&(index, item.group, item.point))).is_err() { continue; }
                     let point = batch.groups().get(item.group)?.points().get(item.point)?;
-                    if !crate::history::is_history(point.timestamp_ms(), append.now_ms, self.window_ms) {
-                        dropped_histograms = dropped_histograms.saturating_add(1);
-                    }
+                    if crate::history::is_history(point.timestamp_ms(), append.now_ms, self.window_ms) { continue; }
+                    let histogram = match point.value() {
+                        SamplePointValue::Histogram(_) => true,
+                        SamplePointValue::EndOfSeries => histogram_ends.binary_search_by(|key| key.cmp(&(index, item.group, item.point))).is_ok(),
+                        _ => false,
+                    };
+                    if histogram { dropped_histograms = dropped_histograms.saturating_add(1); }
                 }
                 from = *to;
             }

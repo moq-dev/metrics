@@ -172,6 +172,27 @@ impl Index {
         Ok(())
     }
 
+    /// Checks both magic words, the footer root digest against `expected_hash`, exact framing,
+    /// and every stored page against this already-opened directory without re-decoding the footer.
+    pub fn verify_body(&self, block: &[u8], expected_hash: BlockHash) -> Result<(), BlockError> {
+        if block.len() < MAGIC_BYTES { return refused(BlockError::Truncated); }
+        if get_word(&mut Reader::new(block))? != MAGIC { return refused(BlockError::Unsupported); }
+        let trailer = Trailer::read(block)?;
+        if trailer.hash != expected_hash { return refused(BlockError::Checksum); }
+        let end = end_from(MAGIC_BYTES as u64, &self.pages)?;
+        let need = end.checked_add(trailer.footer_len as u64)
+            .and_then(|n| n.checked_add(TRAILER_BYTES as u64))
+            .ok_or(BlockError::Limit)?;
+        if block.len() as u64 != need { return refused(BlockError::Invalid); }
+        let start = usize::try_from(end).map_err(|_| BlockError::Limit)?;
+        let Some((_, tail)) = block.split_at_checked(start) else { return refused(BlockError::Truncated); };
+        let Some((footer, _)) = tail.split_at_checked(trailer.footer_len as usize) else { return refused(BlockError::Truncated); };
+        if root(footer, trailer.footer_len)? != expected_hash { return refused(BlockError::Checksum); }
+        let Some((_, data)) = block.split_at_checked(MAGIC_BYTES) else { return refused(BlockError::Truncated); };
+        if !check_pages(&self.pages, data)? { return refused(BlockError::Checksum); }
+        Ok(())
+    }
+
     /// Where a page's stored bytes are in the block, and how many there are.
     pub fn extent(&self, at: usize) -> Result<(u64, u32), BlockError>
         ensures { (place : _) → result ≡ Ok place → specs.extent 4 self.now.pages at ≡ Some place }

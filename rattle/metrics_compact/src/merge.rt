@@ -16,7 +16,7 @@ use crate::happen::{Happenings, Tally, sort_events, tally};
 use crate::head::{Head, compare_heads, compare_tally};
 use crate::order::sort;
 use crate::plan::Job;
-use crate::points::{Columns, Points, concat_disjoint};
+use crate::points::{Columns, Points, concat_disjoint, rollup_disjoint};
 use crate::provenance::Provenance;
 use crate::rollup::{stamp, width_ms};
 
@@ -345,11 +345,7 @@ impl Merger {
                     let Some(head) = self.heads.get(at) else { return refused(CompactError::Invalid); };
                     let Some(header) = head.header() else { return refused(CompactError::Invalid); };
                     let kind = header.key.kind;
-                    let gathering = if self.width == 1 {
-                        Gathering::Disjoint { chunks: Vec::new(), last_ts: None, total_samples: 0 }
-                    } else {
-                        Gathering::Merged(Points::new(kind))
-                    };
+                    let gathering = Gathering::Disjoint { chunks: Vec::new(), last_ts: None, total_samples: 0 };
                     self.open = Some(Open { head: at, header: head.at(), kind, gathering, ends: Vec::new(), latest: None });
                     if !self.take(at)? { return Ok(()); }
                 }
@@ -500,25 +496,51 @@ impl Merger {
         };
         match gathering {
             Gathering::Disjoint { chunks, last_ts: _, total_samples } => {
-                let mut owned = Vec::new();
-                owned.try_reserve_exact(chunks.len()).map_err(|_| CompactError::Allocation)?;
-                for Buffered { chunk, .. } in chunks {
-                    if is_newest_ref(&latest, chunk.latest()) {
-                        let (k, ts, st, rs, vals, cends, lat) = chunk.into_parts();
-                        latest = lat;
-                        let rebuilt = Chunk::new(k, ts, st, rs, vals, cends, None).map_err(of_block)?;
-                        owned.try_push(rebuilt).map_err(|_| CompactError::Allocation)?;
-                    } else {
-                        owned.try_push(chunk).map_err(|_| CompactError::Allocation)?;
+                let (out_chunks, out_kind, is_exact) = if self.width == 1 {
+                    let mut owned = Vec::new();
+                    owned.try_reserve_exact(chunks.len()).map_err(|_| CompactError::Allocation)?;
+                    for Buffered { chunk, .. } in chunks {
+                        if is_newest_ref(&latest, chunk.latest()) {
+                            let (k, ts, st, rs, vals, cends, lat) = chunk.into_parts();
+                            latest = lat;
+                            let rebuilt = Chunk::new(k, ts, st, rs, vals, cends, None).map_err(of_block)?;
+                            owned.try_push(rebuilt).map_err(|_| CompactError::Allocation)?;
+                        } else {
+                            owned.try_push(chunk).map_err(|_| CompactError::Allocation)?;
+                        }
                     }
+                    (concat_disjoint(kind, owned, total_samples, self.shape.chunk_samples as usize, ends, latest)?, kind, true)
+                } else {
+                    let mut owned = Vec::new();
+                    owned.try_reserve_exact(chunks.len()).map_err(|_| CompactError::Allocation)?;
+                    for Buffered { chunk, written, .. } in chunks {
+                        if is_newest_ref(&latest, chunk.latest()) {
+                            let (k, ts, st, rs, vals, cends, lat) = chunk.into_parts();
+                            latest = lat;
+                            let rebuilt = Chunk::new(k, ts, st, rs, vals, cends, None).map_err(of_block)?;
+                            owned.try_push((rebuilt, written)).map_err(|_| CompactError::Allocation)?;
+                        } else {
+                            owned.try_push((chunk, written)).map_err(|_| CompactError::Allocation)?;
+                        }
+                    }
+                    let (built, exact) = rollup_disjoint(kind, owned, self.width, self.shape.chunk_samples as usize, ends, latest)?;
+                    (built, rolled(kind), exact)
+                };
+                if !is_exact {
+                    let Some(writer) = self.writer.as_mut() else { return refused(CompactError::Invalid); };
+                    writer.push_quality_id(scope, DataQuality::CARDINALITY_SHED).map_err(of_block)?;
                 }
-                let out_chunks = concat_disjoint(kind, owned, total_samples, self.shape.chunk_samples as usize, ends, latest)?;
                 let count = out_chunks.len();
+                let mut labels = Some(labels);
                 let mut at = 0usize;
                 for chunk in out_chunks {
                     let Some((first_ms, _)) = chunk.span() else { return refused(CompactError::Invalid); };
-                    let chunk_labels = if at.saturating_add(1) == count { copy_labels(&labels)? } else { copy_labels(&labels)? };
-                    let key = ChunkKey { scope, class, metric, labels: chunk_labels, kind, first_ms };
+                    let chunk_labels = if at.saturating_add(1) == count {
+                        labels.take().ok_or(CompactError::Invalid)?
+                    } else {
+                        copy_labels(labels.as_ref().ok_or(CompactError::Invalid)?)?
+                    };
+                    let key = ChunkKey { scope, class, metric, labels: chunk_labels, kind: out_kind, first_ms };
                     let Some(writer) = self.writer.as_mut() else { return refused(CompactError::Invalid); };
                     writer.push_chunk_ids(key, chunk).map_err(of_block)?;
                     at = at.saturating_add(1);

@@ -146,6 +146,58 @@ impl Provenance {
         Ok(Provenance { stretches: joined(&self.stretches)? })
     }
 
+    /// Merges another sorted, joined provenance into `self` in linear time without sorting.
+    /// When `other` starts at or after the last stretch of `self`, appends/extends in place.
+    pub fn merge_sorted(&mut self, other: &Provenance) -> Result<(), CompactError> {
+        if other.stretches.is_empty() { return Ok(()); }
+        if self.stretches.is_empty() {
+            self.stretches.try_extend_from_copies(&other.stretches).map_err(|_| CompactError::Allocation)?;
+            return Ok(());
+        }
+        let fast = match (self.stretches.last(), other.stretches.first()) {
+            (Some(last), Some(first)) => precedes(&last.source, &first.source) || (is_same(&last.source, &first.source) && last.first <= first.first),
+            _ => false,
+        };
+        if fast {
+            self.stretches.try_reserve(other.stretches.len()).map_err(|_| CompactError::Allocation)?;
+            for next in &other.stretches {
+                if let Some(last) = self.stretches.last_mut() {
+                    if extends(last, next) {
+                        if last.last < next.last { last.last = next.last; }
+                        continue;
+                    }
+                }
+                self.stretches.try_push(*next).map_err(|_| CompactError::Allocation)?;
+            }
+            return Ok(());
+        }
+        let mut merged: Vec<Stretch> = Vec::new();
+        let total = self.stretches.len().saturating_add(other.stretches.len());
+        merged.try_reserve(total).map_err(|_| CompactError::Allocation)?;
+        let (mut i, mut j) = (0usize, 0usize);
+        let mut open: Option<Stretch> = None;
+        for _ in 0..total {
+            let next = match (self.stretches.get(i), other.stretches.get(j)) {
+                (Some(a), Some(b)) => if *a <= *b { i = i.saturating_add(1); *a } else { j = j.saturating_add(1); *b },
+                (Some(a), None) => { i = i.saturating_add(1); *a }
+                (None, Some(b)) => { j = j.saturating_add(1); *b }
+                (None, None) => break,
+            };
+            open = match open {
+                None => Some(next),
+                Some(last) => if extends(&last, &next) {
+                    Some(Stretch { source: last.source, first: last.first, last: if last.last < next.last { next.last } else { last.last } })
+                } else {
+                    merged.try_push(last).map_err(|_| CompactError::Allocation)?;
+                    Some(next)
+                },
+            };
+        }
+        if let Some(last) = open { merged.try_push(last).map_err(|_| CompactError::Allocation)?; }
+        self.stretches = merged;
+        Ok(())
+    }
+
     fn beside(&self, other: &Provenance) -> Result<Vec<Stretch>, CompactError>
         ensures {
             (all : _) → result ≡ Ok all → (source cursor : ℕ)

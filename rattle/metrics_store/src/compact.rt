@@ -47,7 +47,7 @@ struct Listed { key: String, directory: Directory }
 struct Work { inputs: Vec<usize>, count: usize, output: Resolution, merger: Merger }
 
 #[derive(Drop)]
-pub struct Compactor { tenant: Option<Scope>, limits: Limits, max_bytes: u64, shape: Shape, retention: Retention, listed: Vec<Listed>, deferred: BlockSet, batch: Option<usize>, work: Option<Work>, press: Press }
+pub struct Compactor { tenant: Option<Scope>, limits: Limits, max_bytes: u64, shape: Shape, retention: Retention, listed: Vec<Listed>, infos: Vec<BlockInfo>, deferred: BlockSet, batch: Option<usize>, work: Option<Work>, press: Press }
 
 /// A scope of a block, which may have only events, or only marks of what was lost.
 fn first_scope(index: &Index) -> Option<&str> {
@@ -81,7 +81,7 @@ impl Compactor {
             max_bytes: config.max_bytes,
             shape: Shape::new(Codec::Zstd, config.page_items, config.chunk_samples).map_err(|_| StoreError::Invalid)?,
             retention,
-            listed: Vec::new(), deferred: BlockSet::new(), batch: None,
+            listed: Vec::new(), infos: Vec::new(), deferred: BlockSet::new(), batch: None,
             work: None,
             press: Press::new(),
         })
@@ -93,10 +93,18 @@ impl Compactor {
         self.add_tail(key, block, block.len() as u64, before)
     }
 
+    fn push_listed(&mut self, key: String, directory: Directory) -> Result<(), StoreError> {
+        let info = BlockInfo::of(&directory.index, directory.hash, directory.total).map_err(of_compact)?;
+        self.listed.try_reserve(1).map_err(|_| StoreError::Allocation)?;
+        self.infos.try_reserve(1).map_err(|_| StoreError::Allocation)?;
+        self.listed.try_push(Listed { key, directory }).map_err(|_| StoreError::Allocation)?;
+        self.infos.try_push(info).map_err(|_| StoreError::Allocation)
+    }
+
     pub fn add_tail(&mut self, key: &str, tail: &[u8], total: u64, before: u64) -> Result<(), StoreError> {
         let directory = Directory::open(key, tail, total)?;
         if directory.index.meta().written.map_or(false, |span| span.last >= before) { return Ok(()); }
-        self.listed.try_push(Listed { key: copy_text(key)?, directory }).map_err(|_| StoreError::Allocation)
+        self.push_listed(copy_text(key)?, directory)
     }
 
     pub fn add_cached(&mut self, key: &str, cache: &mut BlockCache, before: u64) -> Result<(), StoreError> {
@@ -105,7 +113,7 @@ impl Compactor {
         if parts.hash != cached.hash || cached.index.time_range() != (parts.start_ms, parts.end_ms) || cached.index.resolution() != parts.resolution { return Err(StoreError::Corrupt); }
         if cached.index.meta().written.map_or(false, |span| span.last >= before) { return Ok(()); }
         let directory = Directory { index: cached.index.copy().map_err(of_block)?, total: cached.total, hash: cached.hash, verified: cached.verified };
-        self.listed.try_push(Listed { key: copy_text(key)?, directory }).map_err(|_| StoreError::Allocation)
+        self.push_listed(copy_text(key)?, directory)
     }
 
     pub fn total(&self, at: usize) -> Option<u64> { Some(self.listed.get(at)?.directory.total) }
@@ -122,14 +130,15 @@ impl Compactor {
     pub fn verify_block(&mut self, at: usize, bytes: &[u8]) -> Result<(), StoreError> {
         let block = self.listed.get_mut(at).ok_or(StoreError::Invalid)?;
         if block.directory.total != bytes.len() as u64 { return Err(StoreError::Corrupt); }
-        crate::cold::check_block(block.key.as_str(), bytes)?;
+        block.directory.index.verify_body(bytes, block.directory.hash).map_err(of_block)?;
         block.directory.verified = true;
         Ok(())
     }
 
-    fn infos(&self) -> Result<Vec<BlockInfo>, StoreError> {
+    fn copy_infos(&self) -> Result<Vec<BlockInfo>, StoreError> {
         let mut infos = Vec::new();
-        for block in &self.listed { infos.try_push(BlockInfo::of(&block.directory.index, block.directory.hash, block.directory.total).map_err(of_compact)?).map_err(|_| StoreError::Allocation)?; }
+        infos.try_reserve_exact(self.infos.len()).map_err(|_| StoreError::Allocation)?;
+        for info in &self.infos { infos.try_push(info.copy().map_err(of_compact)?).map_err(|_| StoreError::Allocation)?; }
         Ok(infos)
     }
 
@@ -156,7 +165,7 @@ impl Compactor {
     pub fn plan(&mut self, now_ms: u64) -> Result<bool, StoreError> {
         self.work = None;
         self.press = Press::new();
-        let catalog = Catalog::new(self.infos()?).map_err(of_compact)?;
+        let catalog = Catalog::new(self.copy_infos()?).map_err(of_compact)?;
         let Some(task) = self.task(&catalog, now_ms)? else { return Ok(false); };
         let job = catalog.job(&task).map_err(of_compact)?;
         let mut inputs = Vec::new();
@@ -249,7 +258,7 @@ impl Compactor {
                 Directory::open(key.as_str(), bytes, bytes.len() as u64)?
             }
         };
-        self.listed.try_push(Listed { key, directory }).map_err(|_| StoreError::Allocation)
+        self.push_listed(key, directory)
     }
 
     /// Number of finished raw output pages ready for parallel compression.
@@ -301,7 +310,7 @@ impl Compactor {
 
     /// How many blocks no rollup can take any more, which is worth an alarm. A store never makes one.
     pub fn stranded(&self) -> Result<usize, StoreError> {
-        let catalog = Catalog::new(self.infos()?).map_err(of_compact)?;
+        let catalog = Catalog::new(self.copy_infos()?).map_err(of_compact)?;
         let mut count = 0usize;
         for output in [Resolution::OneMinute, Resolution::OneHour] { count = count.saturating_add(catalog.stranded(output).map_err(of_compact)?.len()); }
         Ok(count)
@@ -367,22 +376,29 @@ impl Compactor {
     /// deletion, and it checks again against the current listing, time and leases.
     pub fn to_verify(&self, now_ms: u64, leased: &BlockSet) -> Result<Vec<usize>, StoreError> {
         if self.listed.iter().all(|block| block.directory.verified) { return Ok(Vec::new()); }
-        let infos = self.infos()?;
-        let gone = prune(&infos, &Policy::new(self.retention), now_ms, leased).map_err(of_compact)?;
-        self.required(&infos, &gone)
+        let gone = prune(&self.infos, &Policy::new(self.retention), now_ms, leased).map_err(of_compact)?;
+        self.required(&self.infos, &gone)
     }
 
     /// The blocks that may be deleted, by their places in the listing. Fail the whole
     /// decision if any replacement, coverage or horizon it uses still needs checking.
     pub fn expired(&self, now_ms: u64, leased: &BlockSet, engine: &crate::engine::Engine) -> Result<crate::expiry::Expiry, StoreError> {
-        let infos = self.infos()?;
-        let gone = prune(&infos, &Policy::new(self.retention), now_ms, leased).map_err(of_compact)?;
-        if !self.required(&infos, &gone)?.is_empty() { return Err(StoreError::Invalid); }
-        crate::expiry::Expiry::prepare(engine, crate::cold::directory(&self.tenant)?, &infos, gone, self.retention, now_ms)
+        let gone = prune(&self.infos, &Policy::new(self.retention), now_ms, leased).map_err(of_compact)?;
+        if !self.required(&self.infos, &gone)?.is_empty() { return Err(StoreError::Invalid); }
+        crate::expiry::Expiry::prepare(engine, crate::cold::directory(&self.tenant)?, &self.infos, gone, self.retention, now_ms)
     }
 
     /// Takes a block out of the listing that was deleted, so that the next round needn't read all others again.
-    pub fn forget(&mut self, key: &str) { self.listed.retain(|block| block.key.as_str() != key); }
+    pub fn forget(&mut self, key: &str) {
+        let mut at = self.listed.len();
+        for _ in 0..self.listed.len() {
+            at = at.saturating_sub(1);
+            if self.listed.get(at).map_or(false, |block| block.key.as_str() == key) {
+                if at < self.listed.len() { self.listed.remove(at); }
+                if at < self.infos.len() { self.infos.remove(at); }
+            }
+        }
+    }
 
     pub fn has(&self, key: &str) -> bool { self.listed.iter().any(|block| block.key.as_str() == key) }
 

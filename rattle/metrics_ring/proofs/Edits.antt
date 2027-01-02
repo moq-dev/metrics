@@ -1,0 +1,295 @@
+-- The edits at either end of a ring keep its runs of starts and its extras canonical.
+from RattleGenerated.Prelude use ThisTarget
+mod Edits ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.metrics_ring.crate.proofs.Points use
+    extras_list_bounds, extras_list_snoc, rule_eq_refl, rule_eq_true, starts_runs_bounds, starts_runs_snoc, wrap_sub_add
+from Rattle.metrics_ring.crate.proofs.Window use newest_more, newest_off_more
+from Rattle.metrics_ring.specs.Points use
+    extras_list, extras_popped, extras_trimmed, fits_compact, last_rule_of, rule_eq, rule_of, starts_led, starts_popped, starts_runs, starts_trimmed, U64_MOD, wrap_sub
+from Rattle.metrics_ring.specs.Ring use newest, newest_off
+from RattleGenerated.Prelude use Bool, cond, false, length, List, None, Some, true, [], refl, ◌++◌, ◌≡◌, ◌∷◌
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use points-Extra, points-StartRule, points-StartRun, series-Point, series-StreamKind
+
+abbrev NONE : points-StartRule
+NONE = types.points-StartRule.None
+
+-- ---- Popping the oldest
+
+-- No run of the points after this one begins at it.
+starts_apart : (kind : series-StreamKind) (base off : ℕ) (prev : points-StartRule) (items : List series-Point) → suc off + length items ≤ U64_MOD
+    → (run : points-StartRun) (i : ℕ) → get_elem? (starts_runs kind ((base + suc off) % U64_MOD) prev items) i ≡ Some run → run.seq ≢ (base + off) % U64_MOD
+starts_apart kind base off prev items fits run i got same =
+    let far = ((starts_runs_bounds kind base (suc off) prev items fits).1 i run got).0 in
+    omega (far, wrap_sub_add base off omega, ap (λ s. wrap_sub s base) same)
+
+extras_apart : (kind : series-StreamKind) (base off : ℕ) (items : List series-Point) → suc off + length items ≤ U64_MOD
+    → (extra : points-Extra) (i : ℕ) → get_elem? (extras_list kind ((base + suc off) % U64_MOD) items) i ≡ Some extra → extra.seq ≢ (base + off) % U64_MOD
+extras_apart kind base off items fits extra i got same =
+    let far = ((extras_list_bounds kind base (suc off) items fits).1 i extra got).0 in
+    omega (far, wrap_sub_add base off omega, ap (λ s. wrap_sub s base) same)
+
+popped_other : (base next : ℕ) (is_last : Bool) (runs : List points-StartRun)
+    → ((run : points-StartRun) → get_elem? runs 0 ≡ Some run → run.seq ≢ base) → starts_popped base next is_last runs ≡ runs
+popped_other _ _ _ [] _ = refl
+popped_other base next is_last (first ∷ []) apart = let ne : eqb first.seq base ≡ false = grind only (apart first refl) in rw ne refl
+popped_other base next is_last (first ∷ second ∷ rest) apart = let ne : eqb first.seq base ≡ false = grind only (apart first refl) in rw ne refl
+
+popped_run : (base next : ℕ) (rule : points-StartRule) (runs : List points-StartRun)
+    → ((run : points-StartRun) → get_elem? runs 0 ≡ Some run → run.seq ≢ next)
+    → starts_popped base next false (record { seq = base; rule = rule } ∷ runs) ≡ record { seq = next; rule = rule } ∷ runs
+popped_run base next rule [] _ = let is : eqb base base ≡ true = grind in rw is refl
+popped_run base next rule (second ∷ rest) apart =
+    let is : eqb base base ≡ true = grind in
+    let ne : eqb second.seq next ≡ false = grind only (apart second refl) in
+    rw (is, ne) refl
+
+popped_next : (base next : ℕ) (rule second : points-StartRule) (runs : List points-StartRun)
+    → starts_popped base next false (record { seq = base; rule = rule } ∷ (record { seq = next; rule = second } ∷ runs))
+      ≡ cond (rule_eq second NONE) runs (record { seq = next; rule = second } ∷ runs)
+popped_next base next rule second runs =
+    let is : eqb base base ≡ true = grind in
+    let at : eqb next next ≡ true = grind in
+    rw (is, at) refl
+
+pub starts_after_pop : (kind : series-StreamKind) (base : ℕ) (q : series-Point) (rest : List series-Point)
+    → base < U64_MOD → suc (length rest) ≤ U64_MOD
+    → starts_popped base ((base + 1) % U64_MOD) (eqb (length rest) 0) (starts_runs kind base NONE (q ∷ rest)) ≡ starts_runs kind ((base + 1) % U64_MOD) NONE rest
+starts_after_pop kind base q rest small fits =
+    let r = rule_of kind q.timestamp_ms q.start_ms in
+    let next = (base + 1) % U64_MOD in
+    let at0 : (base + 0) % U64_MOD ≡ base = omega small in
+    elim (rule_eq r NONE) as (λ b. rule_eq r NONE ≡ b
+        → starts_popped base next (eqb (length rest) 0) (cond b (starts_runs kind next r rest) (record { seq = base; rule = r } ∷ starts_runs kind next r rest)) ≡ starts_runs kind next NONE rest)
+      [ true ↦ λ is. let same : r ≡ NONE = rule_eq_true r NONE is in
+          rw same (popped_other base next (eqb (length rest) 0) (starts_runs kind next NONE rest)
+              (λ run got. subst (λ b. run.seq ≢ b) at0 (starts_apart kind base 0 NONE rest (omega fits) run 0 got)))
+      | false ↦ λ isnt. kept r isnt rest fits ] refl
+  where
+    kept : (r : points-StartRule) → rule_eq r NONE ≡ false → (rest : List series-Point) → suc (length rest) ≤ U64_MOD
+        → starts_popped base ((base + 1) % U64_MOD) (eqb (length rest) 0) (record { seq = base; rule = r } ∷ starts_runs kind ((base + 1) % U64_MOD) r rest)
+          ≡ starts_runs kind ((base + 1) % U64_MOD) NONE rest
+    kept r isnt [] _ = let is : eqb base base ≡ true = grind in rw is refl
+    kept r isnt (s ∷ more) fits =
+        let next = (base + 1) % U64_MOD in
+        let rs = rule_of kind s.timestamp_ms s.start_ms in
+        let step : (next + 1) % U64_MOD ≡ (base + 2) % U64_MOD = omega in
+        let tail = starts_runs kind ((next + 1) % U64_MOD) rs more in
+        let apart : (run : points-StartRun) → get_elem? tail 0 ≡ Some run → run.seq ≢ next = λ run got.
+            starts_apart kind base 1 rs more omega run 0 (rw step at got) in
+        let some : eqb (suc (length more)) 0 ≡ false = grind in
+        rw some (elim (rule_eq rs r) as (λ b. rule_eq rs r ≡ b
+            → starts_popped base next false (record { seq = base; rule = r } ∷ cond b tail (record { seq = next; rule = rs } ∷ tail))
+              ≡ cond (rule_eq rs NONE) tail (record { seq = next; rule = rs } ∷ tail))
+          [ true ↦ λ is.
+              let same : rs ≡ r = rule_eq_true rs r is in
+              let not_none : rule_eq rs NONE ≡ false = ap (λ x. rule_eq x NONE) same ∙ isnt in
+              popped_run base next r tail apart ∙ ap (λ x. record { seq = next; rule = x } ∷ tail) (sym same)
+                ∙ sym (ap (λ b. cond b tail (record { seq = next; rule = rs } ∷ tail)) not_none)
+          | false ↦ λ _. popped_next base next r rs tail ] refl)
+
+pub extras_after_pop : (kind : series-StreamKind) (base : ℕ) (q : series-Point) (rest : List series-Point)
+    → base < U64_MOD → suc (length rest) ≤ U64_MOD
+    → extras_popped base (extras_list kind base (q ∷ rest)) ≡ extras_list kind ((base + 1) % U64_MOD) rest
+extras_after_pop kind base q rest small fits =
+    let next = (base + 1) % U64_MOD in
+    let at0 : (base + 0) % U64_MOD ≡ base = omega small in
+    let is : eqb base base ≡ true = grind in
+    elim (fits_compact kind q) as (λ b. extras_popped base (cond b (extras_list kind next rest) (record { seq = base; point = q } ∷ extras_list kind next rest)) ≡ extras_list kind next rest)
+      [ true ↦ other (extras_list kind next rest) (λ extra got. subst (λ b. extra.seq ≢ b) at0 (extras_apart kind base 0 rest (omega fits) extra 0 got))
+      | false ↦ rw is refl ]
+  where
+    other : (extras : List points-Extra) → ((extra : points-Extra) → get_elem? extras 0 ≡ Some extra → extra.seq ≢ base) → extras_popped base extras ≡ extras
+    other [] _ = refl
+    other (first ∷ rest) apart = let ne : eqb first.seq base ≡ false = grind only (apart first refl) in rw ne refl
+
+-- ---- A point before the oldest
+
+led_none : (base seq : ℕ) (is_first : Bool) (runs : List points-StartRun) → starts_led base seq NONE is_first runs ≡ runs
+led_none _ _ _ [] = refl
+led_none _ _ _ (_ ∷ _) = refl
+
+led_gap : (base seq : ℕ) (rule : points-StartRule) (runs : List points-StartRun) → rule_eq rule NONE ≡ false
+    → ((run : points-StartRun) → get_elem? runs 0 ≡ Some run → run.seq ≢ base)
+    → starts_led base seq rule false runs ≡ record { seq = seq; rule = rule } ∷ (record { seq = base; rule = NONE } ∷ runs)
+led_gap base seq rule [] isnt _ = rw isnt refl
+led_gap base seq rule (first ∷ rest) isnt apart = let ne : eqb first.seq base ≡ false = grind only (apart first refl) in rw (isnt, ne) refl
+
+pub starts_after_lead : (kind : series-StreamKind) (base seq : ℕ) (p : series-Point) (items : List series-Point)
+    → base < U64_MOD → (seq + 1) % U64_MOD ≡ base → suc (length items) ≤ U64_MOD
+    → starts_led base seq (rule_of kind p.timestamp_ms p.start_ms) (eqb (length items) 0) (starts_runs kind base NONE items) ≡ starts_runs kind seq NONE (p ∷ items)
+starts_after_lead kind base seq p items small follows fits =
+    let r = rule_of kind p.timestamp_ms p.start_ms in
+    rw follows (elim (rule_eq r NONE) as (λ b. rule_eq r NONE ≡ b
+        → starts_led base seq r (eqb (length items) 0) (starts_runs kind base NONE items) ≡ cond b (starts_runs kind base r items) (record { seq = seq; rule = r } ∷ starts_runs kind base r items))
+      [ true ↦ λ is. let same : r ≡ NONE = rule_eq_true r NONE is in rw same (led_none base seq (eqb (length items) 0) (starts_runs kind base NONE items))
+      | false ↦ λ isnt. kept r isnt items fits ] refl)
+  where
+    kept : (r : points-StartRule) → rule_eq r NONE ≡ false → (items : List series-Point) → suc (length items) ≤ U64_MOD
+        → starts_led base seq r (eqb (length items) 0) (starts_runs kind base NONE items) ≡ record { seq = seq; rule = r } ∷ starts_runs kind base r items
+    kept r isnt [] _ = rw isnt refl
+    kept r isnt (s ∷ more) fits =
+        let rs = rule_of kind s.timestamp_ms s.start_ms in
+        let at0 : (base + 0) % U64_MOD ≡ base = omega small in
+        let tail = starts_runs kind ((base + 1) % U64_MOD) rs more in
+        let apart : (run : points-StartRun) → get_elem? tail 0 ≡ Some run → run.seq ≢ base = λ run got.
+            subst (λ b. run.seq ≢ b) at0 (starts_apart kind base 0 rs more omega run 0 got) in
+        let some : eqb (suc (length more)) 0 ≡ false = grind in
+        let is_base : eqb base base ≡ true = grind in
+        rw some (elim (rule_eq rs NONE) as (λ b. rule_eq rs NONE ≡ b
+            → starts_led base seq r false (cond b tail (record { seq = base; rule = rs } ∷ tail))
+              ≡ record { seq = seq; rule = r } ∷ cond (rule_eq rs r) tail (record { seq = base; rule = rs } ∷ tail))
+          [ true ↦ λ is.
+              let none : rs ≡ NONE = rule_eq_true rs NONE is in
+              let differ : rule_eq rs r ≡ false = unlike rs r none isnt in
+              led_gap base seq r tail isnt apart ∙ ap (λ x. record { seq = seq; rule = r } ∷ (record { seq = base; rule = x } ∷ tail)) (sym none)
+                ∙ sym (ap (λ b. record { seq = seq; rule = r } ∷ cond b tail (record { seq = base; rule = rs } ∷ tail)) differ)
+          | false ↦ λ _. rw (isnt, is_base) (elim (rule_eq rs r) as (λ b. rule_eq rs r ≡ b
+              → cond b (record { seq = seq; rule = rs } ∷ tail) (record { seq = seq; rule = r } ∷ (record { seq = base; rule = rs } ∷ tail))
+                ≡ record { seq = seq; rule = r } ∷ cond b tail (record { seq = base; rule = rs } ∷ tail))
+            [ true ↦ λ is. ap (λ x. record { seq = seq; rule = x } ∷ tail) (rule_eq_true rs r is)
+            | false ↦ λ _. refl ] refl) ] refl)
+      where
+        unlike : (one two : points-StartRule) → one ≡ NONE → rule_eq two NONE ≡ false → rule_eq one two ≡ false
+        unlike types.points-StartRule.None types.points-StartRule.None _ bad = absurd (grind only bad)
+        unlike types.points-StartRule.None (types.points-StartRule.Fixed _) _ _ = refl
+        unlike types.points-StartRule.None (types.points-StartRule.Window _) _ _ = refl
+        unlike (types.points-StartRule.Fixed _) _ bad _ = absurd (grind only bad)
+        unlike (types.points-StartRule.Window _) _ bad _ = absurd (grind only bad)
+
+-- ---- Taking the newest
+
+pub split_last : {A : Type 0} (x : A) (xs : List A)
+    → (init : List A) × (last : A) × (x ∷ xs ≡ init ++ (last ∷ [])) × (newest_off (x ∷ xs) ≡ init) × (newest (x ∷ xs) ≡ Some last)
+split_last x [] = ([], x, refl, refl, refl)
+split_last x (y ∷ ys) =
+    let (init, last, whole, off, top) = split_last y ys in
+    (x ∷ init, last, ap (λ l. x ∷ l) whole, ap (λ l. x ∷ l) off, top)
+
+newest_at : {A : Type 0} (xs : List A) (x : A) → newest xs ≡ Some x → (i : ℕ) × (get_elem? xs i ≡ Some x)
+newest_at [] _ bad = absurd (grind only bad)
+newest_at (_ ∷ []) x is = (0, is)
+newest_at (_ ∷ y ∷ ys) x is = let (i, at) = newest_at (y ∷ ys) x is in (suc i, at)
+
+trimmed_other : (seq : ℕ) (runs : List points-StartRun) → ((run : points-StartRun) (i : ℕ) → get_elem? runs i ≡ Some run → run.seq ≢ seq) → starts_trimmed seq runs ≡ runs
+trimmed_other seq runs apart =
+    elim (newest runs) as (λ top. newest runs ≡ top → elim top [ Some last ↦ cond (eqb last.seq seq) (newest_off runs) runs | None ↦ runs ] ≡ runs)
+      [ Some last ↦ λ is. let (i, at) = newest_at runs last is in let ne : eqb last.seq seq ≡ false = grind only (apart last i at) in rw ne refl
+      | None ↦ λ _. refl ] refl
+
+trimmed_last : (seq : ℕ) (rule : points-StartRule) (runs : List points-StartRun) → starts_trimmed seq (runs ++ (record { seq = seq; rule = rule } ∷ [])) ≡ runs
+trimmed_last seq rule runs =
+    let is : eqb seq seq ≡ true = grind in
+    rw (newest_more runs (record { seq = seq; rule = rule }), is, newest_off_more runs (record { seq = seq; rule = rule })) refl
+
+extras_other : (seq : ℕ) (extras : List points-Extra) → ((extra : points-Extra) (i : ℕ) → get_elem? extras i ≡ Some extra → extra.seq ≢ seq) → extras_trimmed seq extras ≡ extras
+extras_other seq extras apart =
+    elim (newest extras) as (λ top. newest extras ≡ top → elim top [ Some last ↦ cond (eqb last.seq seq) (newest_off extras) extras | None ↦ extras ] ≡ extras)
+      [ Some last ↦ λ is. let (i, at) = newest_at extras last is in let ne : eqb last.seq seq ≡ false = grind only (apart last i at) in rw ne refl
+      | None ↦ λ _. refl ] refl
+
+extras_last : (seq : ℕ) (point : series-Point) (extras : List points-Extra) → extras_trimmed seq (extras ++ (record { seq = seq; point = point } ∷ [])) ≡ extras
+extras_last seq point extras =
+    let is : eqb seq seq ≡ true = grind in
+    rw (newest_more extras (record { seq = seq; point = point }), is, newest_off_more extras (record { seq = seq; point = point })) refl
+
+pub starts_after_trim : (kind : series-StreamKind) (base : ℕ) (init : List series-Point) (p : series-Point)
+    → base < U64_MOD → suc (length init) ≤ U64_MOD
+    → starts_trimmed ((base + length init) % U64_MOD) (starts_runs kind base NONE (init ++ (p ∷ []))) ≡ starts_runs kind base NONE init
+starts_after_trim kind base init p small fits =
+    let r = rule_of kind p.timestamp_ms p.start_ms in
+    let runs = starts_runs kind base NONE init in
+    let at0 : (base + 0) % U64_MOD ≡ base = omega small in
+    let bounds = subst (λ s. (i : ℕ) (run : points-StartRun) → get_elem? (starts_runs kind s NONE init) i ≡ Some run → (0 ≤ wrap_sub run.seq base) × (wrap_sub run.seq base < 0 + length init))
+        at0 (starts_runs_bounds kind base 0 NONE init omega).1 in
+    let apart : (run : points-StartRun) (i : ℕ) → get_elem? runs i ≡ Some run → run.seq ≢ (base + length init) % U64_MOD = λ run i got same.
+        omega ((bounds i run got).1, wrap_sub_add base (length init) omega, ap (λ s. wrap_sub s base) same) in
+    rw (starts_runs_snoc kind base NONE init p small)
+      (elim (rule_eq r (last_rule_of kind NONE init)) as (λ b. starts_trimmed ((base + length init) % U64_MOD)
+            (cond b runs (runs ++ (record { seq = (base + length init) % U64_MOD; rule = r } ∷ []))) ≡ runs)
+        [ true ↦ trimmed_other ((base + length init) % U64_MOD) runs apart
+        | false ↦ trimmed_last ((base + length init) % U64_MOD) r runs ])
+
+pub extras_after_trim : (kind : series-StreamKind) (base : ℕ) (init : List series-Point) (p : series-Point)
+    → base < U64_MOD → suc (length init) ≤ U64_MOD
+    → extras_trimmed ((base + length init) % U64_MOD) (extras_list kind base (init ++ (p ∷ []))) ≡ extras_list kind base init
+extras_after_trim kind base init p small fits =
+    let extras = extras_list kind base init in
+    let at0 : (base + 0) % U64_MOD ≡ base = omega small in
+    let bounds = subst (λ s. (i : ℕ) (e : points-Extra) → get_elem? (extras_list kind s init) i ≡ Some e → (0 ≤ wrap_sub e.seq base) × (wrap_sub e.seq base < 0 + length init))
+        at0 (extras_list_bounds kind base 0 init omega).1 in
+    let apart : (extra : points-Extra) (i : ℕ) → get_elem? extras i ≡ Some extra → extra.seq ≢ (base + length init) % U64_MOD = λ extra i got same.
+        omega ((bounds i extra got).1, wrap_sub_add base (length init) omega, ap (λ s. wrap_sub s base) same) in
+    rw (extras_list_snoc kind base init p small)
+      (elim (fits_compact kind p) as (λ b. extras_trimmed ((base + length init) % U64_MOD)
+            (cond b extras (extras ++ (record { seq = (base + length init) % U64_MOD; point = p } ∷ []))) ≡ extras)
+        [ true ↦ extras_other ((base + length init) % U64_MOD) extras apart
+        | false ↦ extras_last ((base + length init) % U64_MOD) p extras ])
+
+-- ---- Changing the value of one
+
+pub starts_after_set : (kind : series-StreamKind) (seq : ℕ) (prev : points-StartRule) (items : List series-Point) (i : ℕ) (p p' : series-Point)
+    → get_elem? items i ≡ Some p → rule_of kind p'.timestamp_ms p'.start_ms ≡ rule_of kind p.timestamp_ms p.start_ms
+    → starts_runs kind seq prev (set items i p') ≡ starts_runs kind seq prev items
+starts_after_set _ _ _ [] _ _ _ bad _ = absurd (grind only bad)
+starts_after_set kind seq prev (q ∷ rest) zero p p' at same =
+    let is : q ≡ p = grind only at in
+    rw (is, same) refl
+starts_after_set kind seq prev (q ∷ rest) (suc j) p p' at same =
+    let r = rule_of kind q.timestamp_ms q.start_ms in
+    ap (λ l. cond (rule_eq r prev) l (record { seq = seq; rule = r } ∷ l)) (starts_after_set kind ((seq + 1) % U64_MOD) r rest j p p' at same)
+
+pub extras_unset : (kind : series-StreamKind) (seq : ℕ) (items : List series-Point) (i : ℕ) (p p' : series-Point)
+    → get_elem? items i ≡ Some p → fits_compact kind p ≡ true → fits_compact kind p' ≡ true
+    → extras_list kind seq (set items i p') ≡ extras_list kind seq items
+extras_unset _ _ [] _ _ _ bad _ _ = absurd (grind only bad)
+extras_unset kind seq (q ∷ rest) zero p p' at fits fits' =
+    let is : q ≡ p = grind only at in
+    rw (is, fits, fits') refl
+extras_unset kind seq (q ∷ rest) (suc j) p p' at fits fits' =
+    ap (λ l. cond (fits_compact kind q) l (record { seq = seq; point = q } ∷ l)) (extras_unset kind ((seq + 1) % U64_MOD) rest j p p' at fits fits')
+
+pub extras_after_set : (kind : series-StreamKind) (base off : ℕ) (items : List series-Point) (i : ℕ) (p p' : series-Point) (k : ℕ) (e : points-Extra)
+    → off + length items ≤ U64_MOD → get_elem? items i ≡ Some p → fits_compact kind p ≡ false → fits_compact kind p' ≡ false
+    → get_elem? (extras_list kind ((base + off) % U64_MOD) items) k ≡ Some e → wrap_sub e.seq base ≡ off + i
+    → set (extras_list kind ((base + off) % U64_MOD) items) k (record { seq = e.seq; point = p' }) ≡ extras_list kind ((base + off) % U64_MOD) (set items i p')
+extras_after_set _ _ _ [] _ _ _ _ _ _ bad _ _ _ _ = absurd (grind only bad)
+extras_after_set kind base off (q ∷ rest) zero p p' k e fits at wide wide' got there =
+    let is : q ≡ p = grind only at in
+    let seq = (base + off) % U64_MOD in
+    let tail = extras_list kind ((seq + 1) % U64_MOD) rest in
+    let step : (seq + 1) % U64_MOD ≡ (base + suc off) % U64_MOD = omega in
+    let not_q : fits_compact kind q ≡ false = ap (fits_compact kind) is ∙ wide in
+    rw (not_q, wide') (pick seq tail (λ j at_j.
+        let far = ((extras_list_bounds kind base (suc off) rest (omega fits)).1 j e (rw step at at_j)).0 in omega (far, there)) k (rw not_q at got))
+  where
+    pick : (seq : ℕ) (tail : List points-Extra) → ((j : ℕ) → get_elem? tail j ≡ Some e → ⊥) → (k : ℕ) → get_elem? (record { seq = seq; point = q } ∷ tail) k ≡ Some e
+        → set (record { seq = seq; point = q } ∷ tail) k (record { seq = e.seq; point = p' }) ≡ record { seq = seq; point = p' } ∷ tail
+    pick seq tail _ zero at =
+        let is : seq ≡ e.seq = grind only at in
+        ap (λ s. record { seq = s; point = p' } ∷ tail) (sym is)
+    pick seq tail never (suc j) at = absurd (never j at)
+extras_after_set kind base off (q ∷ rest) (suc j) p p' k e fits at wide wide' got there =
+    let seq = (base + off) % U64_MOD in
+    let tail = extras_list kind ((seq + 1) % U64_MOD) rest in
+    let tail' = extras_list kind ((seq + 1) % U64_MOD) (set rest j p') in
+    let step : (seq + 1) % U64_MOD ≡ (base + suc off) % U64_MOD = omega in
+    let new : points-Extra = record { seq = e.seq; point = p' } in
+    let more : (m : ℕ) → get_elem? tail m ≡ Some e → set tail m new ≡ tail' =
+        λ m at_m. rw step (extras_after_set kind base (suc off) rest j p p' m e (omega fits) at wide wide' (rw step at at_m) (omega there)) in
+    let here : wrap_sub seq base ≡ off = wrap_sub_add base off (omega fits) in
+    elim (fits_compact kind q) as (λ b. get_elem? (cond b tail (record { seq = seq; point = q } ∷ tail)) k ≡ Some e
+        → set (cond b tail (record { seq = seq; point = q } ∷ tail)) k new ≡ cond b tail' (record { seq = seq; point = q } ∷ tail'))
+      [ true ↦ λ at_k. more k at_k
+      | false ↦ λ at_k. pick seq tail tail' new (λ same. omega (there, here, ap (λ s. wrap_sub s base) same)) more k at_k ] got
+  where
+    pick : (seq : ℕ) (tail tail' : List points-Extra) (new : points-Extra) → (seq ≡ e.seq → ⊥) → ((m : ℕ) → get_elem? tail m ≡ Some e → set tail m new ≡ tail') → (k : ℕ)
+        → get_elem? (record { seq = seq; point = q } ∷ tail) k ≡ Some e → set (record { seq = seq; point = q } ∷ tail) k new ≡ record { seq = seq; point = q } ∷ tail'
+    pick seq tail tail' new never _ zero at = absurd (never (grind only at))
+    pick seq tail tail' new _ more (suc m) at = ap (λ l. record { seq = seq; point = q } ∷ l) (more m at)

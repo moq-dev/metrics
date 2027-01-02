@@ -1,0 +1,1247 @@
+-- Proofs for the chunked circular buffer `ChunkedRing`.
+from RattleGenerated.Prelude use ThisTarget
+mod Chunks ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from RattleLanguage.Target use address_space
+from Rattle.metrics_ring.crate.needs use
+    chunks-swap_prefix-loop-i-preserved-goal,
+    chunks-insert_chunk-loop-i-preserved-goal,
+    chunks-insert_chunk-loop-i-2-init-goal,
+    chunks-insert_chunk-loop-i-2-preserved-goal,
+    chunks-remove_chunk-loop-i-preserved-goal,
+    chunks-remove_chunk-loop-i-2-preserved-goal,
+    chunks-phys_cap_of-overflow_mul-result-goal,
+    chunks-impl-ChunkedRing-T-len-returns-goal,
+    chunks-impl-ChunkedRing-T-is_full-returns-goal,
+    chunks-impl-ChunkedRing-T-get-returns-then-index-len-goal,
+    chunks-impl-ChunkedRing-T-get-returns-goal,
+    chunks-impl-ChunkedRing-T-get_mut-returns-then-index-len-goal,
+    chunks-impl-ChunkedRing-T-get_mut-invariant_of-self-2-goal,
+    chunks-impl-ChunkedRing-T-get_mut-returns-goal,
+    chunks-impl-ChunkedRing-T-push-invariant_of-self-goal,
+    chunks-impl-ChunkedRing-T-push-returns-goal,
+    chunks-impl-ChunkedRing-T-pop-invariant_of-self-goal,
+    chunks-impl-ChunkedRing-T-pop-returns-goal,
+    chunks-impl-ChunkedRing-T-push_first-invariant_of-self-goal,
+    chunks-impl-ChunkedRing-T-push_first-returns-goal,
+    chunks-impl-ChunkedRing-T-pop_last-invariant_of-self-goal,
+    chunks-impl-ChunkedRing-T-pop_last-returns-goal,
+    chunks-impl-ChunkedRing-T-rehouse_small-loop-i-preserved-goal,
+    chunks-impl-ChunkedRing-T-rehouse_small-returns-goal,
+    chunks-impl-ChunkedRing-T-grow_chunk-swap_prefix-requires-goal,
+    chunks-impl-ChunkedRing-T-grow_chunk-invariant_of-self-goal,
+    chunks-impl-ChunkedRing-T-grow_chunk-returns-goal,
+    chunks-impl-ChunkedRing-T-shrink_chunk-swap_prefix-requires-goal,
+    chunks-impl-ChunkedRing-T-shrink_chunk-invariant_of-self-goal,
+    chunks-impl-ChunkedRing-T-shrink_chunk-returns-goal,
+    chunks-impl-ChunkedRing-Option-T-rehouse_small_opt-loop-i-preserved-goal,
+    chunks-impl-ChunkedRing-Option-T-rehouse_small_opt-returns-goal
+from Rattle.metrics_ring.specs.Chunks use AllSixtyFour, chunk_count, MAX_CHUNKED_CAP, phys_cap, Round, set_at, Shape, slot_at, window
+from Rattle.metrics_ring.specs.Ring use after, front, newest, newest_off, oldest, oldest_off, place
+from Rattle.metrics_ring.crate.proofs.Circle use take_short
+from Rattle.metrics_ring.crate.proofs.Window use apart, lands, newest_more, newest_off_more, starts, stays_in, steps_on
+from RattleGenerated.Prelude use inl, inr, length, List, None, Option, Some, [], refl, ⊤, ◌++◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from std.Logic use ◌≢◌
+from native.List use get_elem?, get_elem?-eq-none, length-append, length-set, set, take
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Basic list helpers
+
+dec_eq : {P : Type 0} (a b : ℕ) → (a ≡ b → P) → (a ≢ b → P) → P
+dec_eq zero zero y _ = y refl
+dec_eq zero (suc _) _ n = n (λ bad. absurd omega)
+dec_eq (suc _) zero _ n = n (λ bad. absurd omega)
+dec_eq (suc a) (suc b) y n = dec_eq a b (λ eq. y (ap suc eq)) (λ ne. n (λ eq. ne omega))
+
+dec_lt : {P : Type 0} (a b : ℕ) → (a < b → P) → (b ≤ a → P) → P
+dec_lt _ zero _ ge = ge omega
+dec_lt zero (suc _) lt _ = lt omega
+dec_lt (suc a) (suc b) lt ge = dec_lt a b (λ l. lt omega) (λ g. ge omega)
+
+dec_le : (a b : ℕ) → (a ≤ b) ⊎ (b < a)
+dec_le zero _ = inl omega
+dec_le (suc _) zero = inr omega
+dec_le (suc a) (suc b) = elim (dec_le a b) [ inl le ↦ inl omega | inr gt ↦ inr omega ]
+
+get_set_same : {A : Type 0} (xs : List A) (i : ℕ) (v : A) → i < length xs → get_elem? (set xs i v) i ≡ Some v
+get_set_same [] i v bad = absurd omega
+get_set_same (_ ∷ _) zero v _ = refl
+get_set_same (_ ∷ rest) (suc i) v lt = get_set_same rest i v omega
+
+get_set_ne : {A : Type 0} (xs : List A) (i j : ℕ) (v : A) → i ≢ j → get_elem? (set xs i v) j ≡ get_elem? xs j
+get_set_ne [] _ _ _ _ = refl
+get_set_ne (_ ∷ _) zero zero _ ne = absurd (ne refl)
+get_set_ne (_ ∷ _) zero (suc _) _ _ = refl
+get_set_ne (_ ∷ _) (suc _) zero _ _ = refl
+get_set_ne (_ ∷ rest) (suc i) (suc j) v ne = get_set_ne rest i j v (λ eq. ne (ap suc eq))
+
+get_lt : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (v : A) × (get_elem? xs i ≡ Some v)
+get_lt [] _ bad = absurd omega
+get_lt (x ∷ _) zero _ = (x, refl)
+get_lt (_ ∷ rest) (suc i) lt = get_lt rest i omega
+
+got_lt : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → i < length xs
+got_lt [] _ _ bad = absurd (grind only bad)
+got_lt (_ ∷ _) zero _ _ = omega
+got_lt (_ ∷ rest) (suc i) x is = omega (got_lt rest i x is)
+
+take_set_next : {A : Type 0} (xs : List A) (i : ℕ) (v : A) → i < length xs → take (suc i) (set xs i v) ≡ take i xs ++ (v ∷ [])
+take_set_next [] _ _ bad = absurd omega
+take_set_next (_ ∷ _) zero v _ = refl
+take_set_next (x ∷ rest) (suc i) v lt = ap (λ r. x ∷ r) (take_set_next rest i v omega)
+
+take_all_list : {A : Type 0} (n : ℕ) (one two : List A) → length one ≡ n → take n (one ++ two) ≡ one
+take_all_list zero [] _ _ = refl
+take_all_list zero (_ ∷ _) _ bad = absurd omega
+take_all_list (suc n) [] _ bad = absurd omega
+take_all_list (suc n) (x ∷ rest) two eq = ap (λ r. x ∷ r) (take_all_list n rest two omega)
+
+take_len_le : {A : Type 0} (n : ℕ) (xs : List A) → n ≤ length xs → length (take n xs) ≡ n
+take_len_le zero _ _ = refl
+take_len_le (suc _) [] bad = absurd omega
+take_len_le (suc n) (_ ∷ rest) le = ap suc (take_len_le n rest omega)
+
+nil_of_len : {A : Type 0} (xs : List A) → length xs ≡ 0 → xs ≡ []
+nil_of_len [] _ = refl
+nil_of_len (_ ∷ _) bad = absurd omega
+
+pop_cons : {A : Type 0} (xs rest : List A) (v : A) → oldest xs ≡ Some v → rest ≡ oldest_off xs → xs ≡ v ∷ rest
+pop_cons [] _ _ bad _ = absurd (grind only bad)
+pop_cons (_ ∷ _) _ _ is off = grind (is, off)
+
+pop_nonempty : {A : Type 0} (xs : List A) → 0 < length xs → oldest xs ≡ None → ⊥
+pop_nonempty [] bad _ = absurd omega
+pop_nonempty (_ ∷ _) _ bad = absurd (grind only bad)
+
+-- ---- Shape & slot_at lemmas
+
+front_len : {T : Type 0} (value : Option T) (rest : List T) → length (front value rest) ≤ suc (length rest)
+front_len None rest = omega
+front_len (Some _) rest = omega
+
+pub chunk_window_at_most : {T : Type 0} (chunks : List (List T)) (at n : ℕ) → length (window chunks at n) ≤ n
+chunk_window_at_most chunks at zero = omega
+chunk_window_at_most chunks at (suc n) =
+    omega (chunk_window_at_most chunks (after (phys_cap chunks) at) n, front_len (slot_at chunks at) (window chunks (after (phys_cap chunks) at) n))
+
+pub chunk_round_fits : {T S : Type 0} (chunks_t : List (List T)) (chunks_s : List (List S)) (head len cap : ℕ) → Round chunks_s head len cap → length (window chunks_t head len) ≤ cap
+chunk_round_fits chunks_t _ head len cap (_, fits, _) = omega (chunk_window_at_most chunks_t head len, fits)
+
+all64_at : {T : Type 0} (chunks : List (List T)) (i : ℕ) → AllSixtyFour chunks → i < length chunks → (c : List T) × (get_elem? chunks i ≡ Some c) × (length c ≡ 64)
+all64_at [] _ _ bad = absurd omega
+all64_at (c ∷ _) zero (l64, _) _ = (c, refl, l64)
+all64_at (_ ∷ rest) (suc i) (_, more) lt = all64_at rest i more omega
+
+all64_set : {T : Type 0} (chunks : List (List T)) (i : ℕ) (c : List T) → AllSixtyFour chunks → length c ≡ 64 → AllSixtyFour (set chunks i c)
+all64_set [] _ _ _ _ = tt
+all64_set (_ ∷ rest) zero c (_, more) l64 = (l64, more)
+all64_set (first ∷ rest) (suc i) c (l1, more) l64 = (l1, all64_set rest i c more l64)
+
+all64_from_elem : {T : Type 0} (chunks : List (List T)) → ((i : ℕ) → i < length chunks → (c : List T) × (get_elem? chunks i ≡ Some c) × (length c ≡ 64)) → AllSixtyFour chunks
+all64_from_elem [] _ = tt
+all64_from_elem (c ∷ rest) h =
+    let (_, eq, l64) = h 0 omega in
+    (grind (eq, l64), all64_from_elem rest (λ i lt. h (suc i) omega))
+
+shape_cap_le_phys : {T : Type 0} (chunks : List (List T)) (cap : ℕ) → Shape chunks cap → cap ≤ phys_cap chunks
+shape_cap_le_phys [] cap eq = omega
+shape_cap_le_phys (_ ∷ []) cap (_, _, eq) = omega
+shape_cap_le_phys (_ ∷ _ ∷ _) cap (_, _, hi, _) = hi
+
+shape_chunk_count : {T : Type 0} (chunks : List (List T)) (cap : ℕ) → Shape chunks cap → length chunks ≡ chunk_count cap
+shape_chunk_count [] cap eq = grind (eq)
+shape_chunk_count (_ ∷ []) cap (gt, le, _) = go cap gt le
+  where
+    go : (c : ℕ) → 0 < c → c ≤ 64 → 1 ≡ chunk_count c
+    go zero bad _ = absurd omega
+    go (suc n) _ le = grind_qf
+shape_chunk_count (_ ∷ _ ∷ rest) cap (_, lo, hi, _) = omega (go cap (length rest) lo hi)
+  where
+    go : (c r : ℕ) → (1 + r) * 64 < c → c ≤ (2 + r) * 64 → 2 + r ≡ chunk_count c
+    go zero _ bad _ = absurd omega
+    go (suc n) r lo hi = grind_qf
+
+shape_slot_some : {T : Type 0} (chunks : List (List T)) (cap p : ℕ) → Shape chunks cap → p < phys_cap chunks
+    → (c : List T) × (v : T) × (get_elem? chunks (p / 64) ≡ Some c) × (get_elem? c (p % 64) ≡ Some v) × (slot_at chunks p ≡ Some v)
+shape_slot_some [] _ _ _ bad = absurd omega
+shape_slot_some (only ∷ []) cap p (gt, le, eq) lt =
+    let d0 : p / 64 ≡ 0 = grind_qf in
+    let m0 : p % 64 ≡ p = grind_qf in
+    let (v, at) = get_lt only p lt in
+    (only, v, rw d0 refl, rw m0 at, rw (d0, m0) at)
+shape_slot_some (c1 ∷ c2 ∷ rest) cap p (all, _, _, _) lt =
+    let (c, got, l64) = all64_at (c1 ∷ c2 ∷ rest) (p / 64) all (grind_qf) in
+    let (v, at) = get_lt c (p % 64) (grind_qf) in
+    (c, v, got, at, rw got at)
+
+shape_set_at : {T : Type 0} (chunks : List (List T)) (cap p : ℕ) (v : T) → Shape chunks cap → p < phys_cap chunks
+    → Shape (set_at chunks p v) cap × (phys_cap (set_at chunks p v) ≡ phys_cap chunks)
+shape_set_at [] _ _ _ _ bad = absurd omega
+shape_set_at (only ∷ []) cap p v (gt, le, eq) lt =
+    let d0 : p / 64 ≡ 0 = grind_qf in
+    let m0 : p % 64 ≡ p = grind_qf in
+    rw (d0, m0) ((gt, le, length-set only p v ∙ eq), length-set only p v)
+shape_set_at {T = T} (c1 ∷ c2 ∷ rest) cap p v (all, lo, hi, bound) lt =
+    let (c, got, l64) = all64_at (c1 ∷ c2 ∷ rest) (p / 64) all (grind_qf) in
+    let c' = set c (p % 64) v in
+    let l64' : length c' ≡ 64 = length-set c (p % 64) v ∙ l64 in
+    let new_all : AllSixtyFour (set (c1 ∷ c2 ∷ rest) (p / 64) c') = all64_set (c1 ∷ c2 ∷ rest) (p / 64) c' all l64' in
+    let shape' : Shape (set (c1 ∷ c2 ∷ rest) (p / 64) c') cap × (phys_cap (set (c1 ∷ c2 ∷ rest) (p / 64) c') ≡ phys_cap (c1 ∷ c2 ∷ rest)) =
+        go (set (c1 ∷ c2 ∷ rest) (p / 64) c') (omega (length-set (c1 ∷ c2 ∷ rest) (p / 64) c')) new_all in
+    rw got shape'
+  where
+    go : (xs : List (List T)) → length xs ≡ 2 + length rest → AllSixtyFour xs → Shape xs cap × (phys_cap xs ≡ (2 + length rest) * 64)
+    go [] bad _ = absurd omega
+    go (_ ∷ []) bad _ = absurd omega
+    go (a ∷ b ∷ rs) len_eq all' = ((all', omega (lo, len_eq), omega (hi, len_eq), bound), omega (len_eq))
+
+slot_at_set_same : {T : Type 0} (chunks : List (List T)) (cap p : ℕ) (v : T) → Shape chunks cap → p < phys_cap chunks
+    → slot_at (set_at chunks p v) p ≡ Some v
+slot_at_set_same chunks cap p v sh lt =
+    let (c, _, got, at, _) = shape_slot_some chunks cap p sh lt in
+    let q_lt : p / 64 < length chunks = got_lt chunks (p / 64) c got in
+    let r_lt : p % 64 < length c = got_lt c (p % 64) _ at in
+    let step1 : get_elem? (set chunks (p / 64) (set c (p % 64) v)) (p / 64) ≡ Some (set c (p % 64) v) = get_set_same chunks (p / 64) (set c (p % 64) v) q_lt in
+    let step2 : get_elem? (set c (p % 64) v) (p % 64) ≡ Some v = get_set_same c (p % 64) v r_lt in
+    rw (got, step1) step2
+
+slot_at_set_ne : {T : Type 0} (chunks : List (List T)) (cap p q : ℕ) (v : T) → Shape chunks cap → p < phys_cap chunks → p ≢ q
+    → slot_at (set_at chunks p v) q ≡ slot_at chunks q
+slot_at_set_ne chunks cap p q v sh lt ne =
+    let (c, _, got, _, _) = shape_slot_some chunks cap p sh lt in
+    let q_lt : p / 64 < length chunks = got_lt chunks (p / 64) c got in
+    rw got (dec_eq (p / 64) (q / 64)
+      (λ div_eq.
+          let rem_ne : p % 64 ≢ q % 64 = λ r_eq. ne (grind_qf) in
+          let step1 : get_elem? (set chunks (p / 64) (set c (p % 64) v)) (q / 64) ≡ Some (set c (p % 64) v) =
+              rw (sym div_eq) (get_set_same chunks (p / 64) (set c (p % 64) v) q_lt) in
+          let step2 : get_elem? chunks (q / 64) ≡ Some c = rw (sym div_eq) got in
+          rw (step1, step2) (get_set_ne c (p % 64) (q % 64) v rem_ne))
+      (λ div_ne.
+          rw (get_set_ne chunks (p / 64) (q / 64) (set c (p % 64) v) div_ne) refl))
+
+-- ---- Window lemmas for ChunkedRing
+
+front_more : {T : Type 0} (value : Option T) (one two : List T) → front value one ++ two ≡ front value (one ++ two)
+front_more None _ _ = refl
+front_more (Some _) _ _ = refl
+
+window_len : {T : Type 0} (chunks : List (List T)) (cap at n : ℕ) → Shape chunks cap → (at < phys_cap chunks ⊎ at ≡ 0) → n ≤ phys_cap chunks
+    → length (window chunks at n) ≡ n
+window_len chunks cap at zero _ _ _ = refl
+window_len chunks cap at (suc n) sh there le =
+    let start = starts (phys_cap chunks) at omega there in
+    let (_, v, _, _, has) = shape_slot_some chunks cap at sh start in
+    let rest = window_len chunks cap (after (phys_cap chunks) at) n sh (inl (stays_in (phys_cap chunks) at start)) omega in
+    rw has (ap suc rest)
+
+window_nth : {T : Type 0} (chunks : List (List T)) (cap at n i : ℕ) → Shape chunks cap → at < phys_cap chunks → n ≤ phys_cap chunks → i < n
+    → (v : T) × (slot_at chunks (place (phys_cap chunks) at i) ≡ Some v) × (get_elem? (window chunks at n) i ≡ Some v)
+window_nth chunks cap at zero i _ _ _ bad = absurd omega
+window_nth chunks cap at (suc n) zero sh a b _ =
+    let (_, v, _, _, has) = shape_slot_some chunks cap at sh a in
+    let here : place (phys_cap chunks) at 0 ≡ at = grind_qf in
+    (v, rw here has, rw has refl)
+window_nth chunks cap at (suc n) (suc i) sh a b lt =
+    let l = phys_cap chunks in
+    let (_, v0, _, _, has0) = shape_slot_some chunks cap at sh a in
+    let (v, s, g) = window_nth chunks cap (after l at) n i sh (stays_in l at a) omega omega in
+    (v, ap (slot_at chunks) (sym (steps_on l at i a omega)) ∙ s, rw has0 g)
+
+window_last : {T : Type 0} (chunks : List (List T)) (cap at n : ℕ) → Shape chunks cap → at < phys_cap chunks → n < phys_cap chunks
+    → window chunks at (suc n) ≡ window chunks at n ++ front (slot_at chunks (place (phys_cap chunks) at n)) []
+window_last chunks cap at zero sh a b =
+    let here : place (phys_cap chunks) at 0 ≡ at = grind_qf in
+    rw here refl
+window_last chunks cap at (suc n) sh a b =
+    let l = phys_cap chunks in
+    let rest = window_last chunks cap (after l at) n sh (stays_in l at a) omega in
+    let same = steps_on l at n a omega in
+    let deeper = ap (front (slot_at chunks at)) (rest ∙ ap (λ p. window chunks (after l at) n ++ front (slot_at chunks p) []) same) in
+    deeper ∙ sym (front_more (slot_at chunks at) (window chunks (after l at) n) _)
+
+window_outside : {T : Type 0} (chunks : List (List T)) (cap p : ℕ) (v : T) (at n : ℕ) → Shape chunks cap → p < phys_cap chunks → at < phys_cap chunks → n ≤ phys_cap chunks
+    → ((i : ℕ) → i < n → place (phys_cap chunks) at i ≢ p)
+    → window (set_at chunks p v) at n ≡ window chunks at n
+window_outside chunks cap p v at zero _ _ _ _ _ = refl
+window_outside chunks cap p v at (suc n) sh plt a b other =
+    let l = phys_cap chunks in
+    let (_, same_l) = shape_set_at chunks cap p v sh plt in
+    let here : place l at 0 ≡ at = grind_qf in
+    let first = slot_at_set_ne chunks cap p at v sh plt (λ eq. other 0 omega (here ∙ sym eq)) in
+    let rest = window_outside chunks cap p v (after l at) n sh plt (stays_in l at a) omega (λ i lt eq. other (suc i) omega (sym (steps_on l at i a omega) ∙ eq)) in
+    rw (same_l, first) (ap (front (slot_at chunks at)) rest)
+
+window_inside : {T : Type 0} (chunks : List (List T)) (cap at n i : ℕ) (v : T) → Shape chunks cap → at < phys_cap chunks → n ≤ phys_cap chunks → i < n
+    → window (set_at chunks (place (phys_cap chunks) at i) v) at n ≡ set (window chunks at n) i v
+window_inside chunks cap at zero i _ _ _ _ bad = absurd omega
+window_inside chunks cap at (suc n) zero v sh a b _ =
+    let l = phys_cap chunks in
+    let (_, _, _, _, has0) = shape_slot_some chunks cap at sh a in
+    let here : place l at 0 ≡ at = grind_qf in
+    let (_, same_l) = shape_set_at chunks cap at v sh a in
+    let first = slot_at_set_same chunks cap at v sh a in
+    let others = window_outside chunks cap at v (after l at) n sh a (stays_in l at a) omega
+        (λ i lt eq. absurd (omega only (apart l at (suc i) 0 a omega omega (sym (steps_on l at i a omega) ∙ eq ∙ sym here)))) in
+    rw (here, same_l, first, has0) (ap (λ r. v ∷ r) others)
+window_inside chunks cap at (suc n) (suc i) v sh a b lt =
+    let l = phys_cap chunks in
+    let (_, v0, _, _, has0) = shape_slot_some chunks cap at sh a in
+    let p = place l at (suc i) in
+    let plt = lands l at (suc i) a omega in
+    let here : place l at 0 ≡ at = grind_qf in
+    let (_, same_l) = shape_set_at chunks cap p v sh plt in
+    let first = slot_at_set_ne chunks cap p at v sh plt (λ eq. absurd (omega only (apart l at (suc i) 0 a omega omega (eq ∙ sym here)))) in
+    let deeper = window_inside chunks cap (after l at) n i v sh (stays_in l at a) omega omega in
+    let there = ap (λ q. window (set_at chunks q v) (after l at) n) (sym (steps_on l at i a omega)) ∙ deeper in
+    rw (same_l, first, has0) (ap (λ r. v0 ∷ r) there)
+
+window_eq : {T : Type 0} (a b : List (List T)) (cap_a cap_b head_a head_b n : ℕ)
+    → Shape a cap_a → Shape b cap_b
+    → (head_a < phys_cap a ⊎ head_a ≡ 0) → (head_b < phys_cap b ⊎ head_b ≡ 0)
+    → n ≤ phys_cap a → n ≤ phys_cap b
+    → ((i : ℕ) → i < n → slot_at a (place (phys_cap a) head_a i) ≡ slot_at b (place (phys_cap b) head_b i))
+    → window a head_a n ≡ window b head_b n
+window_eq a b cap_a cap_b head_a head_b zero _ _ _ _ _ _ _ = refl
+window_eq a b cap_a cap_b head_a head_b (suc n) sha shb ta tb lea leb eq =
+    let sa = starts (phys_cap a) head_a omega ta in
+    let sb = starts (phys_cap b) head_b omega tb in
+    let ha : place (phys_cap a) head_a 0 ≡ head_a = grind_qf in
+    let hb : place (phys_cap b) head_b 0 ≡ head_b = grind_qf in
+    let first : slot_at a head_a ≡ slot_at b head_b = ap (slot_at a) (sym ha) ∙ eq 0 omega ∙ ap (slot_at b) hb in
+    let rest = window_eq a b cap_a cap_b (after (phys_cap a) head_a) (after (phys_cap b) head_b) n sha shb
+        (inl (stays_in (phys_cap a) head_a sa)) (inl (stays_in (phys_cap b) head_b sb)) omega omega
+        (λ i lt. ap (slot_at a) (steps_on (phys_cap a) head_a i sa omega) ∙ eq (suc i) omega ∙ ap (slot_at b) (sym (steps_on (phys_cap b) head_b i sb omega))) in
+    rw first (ap (front (slot_at b head_b)) rest)
+
+window_single_take : {T : Type 0} (slots : List T) (n : ℕ) → length slots ≤ 64 → n ≤ length slots → window (slots ∷ []) 0 n ≡ take n slots
+window_single_take slots zero _ _ = refl
+window_single_take slots (suc n) le64 le =
+    let sh : Shape (slots ∷ []) (length slots) = (omega, le64, refl) in
+    let step = window_last (slots ∷ []) (length slots) 0 n sh omega omega in
+    let ih = window_single_take slots n le64 omega in
+    let p_is : place (length slots) 0 n ≡ n = grind_qf in
+    let d0 : n / 64 ≡ 0 = grind_qf in
+    let m0 : n % 64 ≡ n = grind_qf in
+    let (v, at) = get_lt slots n omega in
+    let sl : slot_at (slots ∷ []) (place (length slots) 0 n) ≡ Some v = rw (p_is, d0, m0) at in
+    step ∙ rw (ih, sl) (sym (take_next slots n v at))
+  where
+    take_next : {A : Type 0} (xs : List A) (i : ℕ) (v : A) → get_elem? xs i ≡ Some v → take (suc i) xs ≡ take i xs ++ (v ∷ [])
+    take_next [] _ _ bad = absurd (grind only bad)
+    take_next (x ∷ _) zero v is = grind only is
+    take_next (x ∷ rest) (suc i) v is = ap (λ r. x ∷ r) (take_next rest i v is)
+
+-- ---- Helper loop proofs
+
+pub chunks-swap_prefix-loop-i-preserved {𝓁} : chunks-swap_prefix-loop-i-preserved-goal {𝓁}
+chunks-swap_prefix-loop-i-preserved generics known =
+    let inv = known.loop-i.invariant in
+    let i = known.loop-i.i in
+    let lt_a : i < length known.loop-i.a = omega (known.loop-i-test.is, known.requires, inv.0) in
+    let lt_b : i < length known.loop-i.b = omega (known.loop-i-test.is, known.requires, inv.1) in
+    elim known.after-match.branch [
+      | inl way ↦
+          let (ha, a_eq) : (get_elem? known.loop-i.a i ≡ Some way.in-Some.field-0.old) × (known.borrow-deref_mut.new ≡ set known.loop-i.a i way.in-Some.field-0.new) = grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-Some.is, lt_a) in
+          let (hb, b_eq) : (get_elem? known.loop-i.b i ≡ Some way.in-Some-2.field-0.old) × (known.borrow-deref_mut-2.new ≡ set known.loop-i.b i way.in-Some-2.field-0.new) = grind (known.deref_mut-2.ensures, known.get_mut-2.ensures.value, way.in-Some-2.is, lt_b) in
+          let ea : known.borrow-deref_mut.new ≡ set known.loop-i.a i way.in-Some-2.field-0.old = grind (a_eq, way.swap.ensures) in
+          let eb : known.borrow-deref_mut-2.new ≡ set known.loop-i.b i way.in-Some.field-0.old = grind (b_eq, way.swap.ensures) in
+          let next_i : (i + 1) % (address_space known.target) ≡ suc i = grind (known.loop-i-test.is, known.ranges.count) in
+          rw (ea, eb, next_i) (
+            length-set known.loop-i.a i _ ∙ inv.0,
+            length-set known.loop-i.b i _ ∙ inv.1,
+            λ j jlt. dec_eq j i (λ eq. rw eq (get_set_same known.loop-i.a i _ lt_a ∙ sym hb ∙ inv.5 i omega)) (λ ne. get_set_ne known.loop-i.a i j _ (λ e. ne (sym e)) ∙ inv.2 j omega),
+            λ j jlt. dec_eq j i (λ eq. rw eq (get_set_same known.loop-i.b i _ lt_b ∙ sym ha ∙ inv.4 i omega)) (λ ne. get_set_ne known.loop-i.b i j _ (λ e. ne (sym e)) ∙ inv.3 j omega),
+            λ j jge. get_set_ne known.loop-i.a i j _ (λ eq. absurd omega) ∙ inv.4 j omega,
+            λ j jge. get_set_ne known.loop-i.b i j _ (λ eq. absurd omega) ∙ inv.5 j omega )
+      | inr way ↦ absurd (elim way.not-in-Some.branch [
+          | inl arm ↦ grind (known.deref_mut.ensures, known.get_mut.ensures.value, arm.in-None.is, lt_a)
+          | inr arm ↦ grind (known.deref_mut-2.ensures, known.get_mut-2.ensures.value, arm.in-None-2.is, lt_b) ]) ]
+
+pub chunks-insert_chunk-loop-i-preserved {𝓁} : chunks-insert_chunk-loop-i-preserved-goal {𝓁}
+chunks-insert_chunk-loop-i-preserved generics known =
+    let inv = known.loop-i.invariant in
+    let i = known.loop-i.i in
+    let lt_s : i < length known.loop-i.src = omega (known.loop-i-test.is, known.requires, inv.0) in
+    let lt_d : i < length known.loop-i.dst = omega (known.loop-i-test.is, known.requires, inv.1) in
+    elim known.after-match.branch [
+      | inl way ↦
+          let (hs, s_eq) : (get_elem? known.loop-i.src i ≡ Some way.in-Some.field-0.old) × (known.borrow-deref_mut.new ≡ set known.loop-i.src i way.in-Some.field-0.new) = grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-Some.is, lt_s) in
+          let (_, d_eq) : (get_elem? known.loop-i.dst i ≡ Some way.in-Some-2.field-0.old) × (known.borrow-deref_mut-2.new ≡ set known.loop-i.dst i way.in-Some-2.field-0.new) = grind (known.deref_mut-2.ensures, known.get_mut-2.ensures.value, way.in-Some-2.is, lt_d) in
+          let ed : known.borrow-deref_mut-2.new ≡ set known.loop-i.dst i way.in-Some.field-0.old = grind (d_eq, way.swap.ensures) in
+          let next_i : (i + 1) % (address_space known.target) ≡ suc i = grind (known.loop-i-test.is, known.ranges.at) in
+          rw (s_eq, ed, next_i) (
+            length-set known.loop-i.src i _ ∙ inv.0,
+            length-set known.loop-i.dst i _ ∙ inv.1,
+            λ j jlt. dec_eq j i (λ eq. rw eq (get_set_same known.loop-i.dst i _ lt_d ∙ sym hs ∙ inv.3 i omega)) (λ ne. get_set_ne known.loop-i.dst i j _ (λ e. ne (sym e)) ∙ inv.2 j omega),
+            λ j jge. get_set_ne known.loop-i.src i j _ (λ eq. absurd omega) ∙ inv.3 j omega )
+      | inr way ↦ absurd (elim way.not-in-Some.branch [
+          | inl arm ↦ grind (known.deref_mut.ensures, known.get_mut.ensures.value, arm.in-None.is, lt_s)
+          | inr arm ↦ grind (known.deref_mut-2.ensures, known.get_mut-2.ensures.value, arm.in-None-2.is, lt_d) ]) ]
+
+pub chunks-insert_chunk-loop-i-2-init {𝓁} : chunks-insert_chunk-loop-i-2-init-goal {𝓁}
+chunks-insert_chunk-loop-i-2-init generics known =
+    let inv = known.loop-i.invariant in
+    let at_lt : known.args.at < length known.loop-i.dst = omega (known.requires, inv.1) in
+    elim known.after-match-get_mut.branch [
+      | inl way ↦
+          let (_, d_eq) : (get_elem? known.loop-i.dst known.args.at ≡ Some way.in-Some-get_mut.field-0.old) × (known.borrow-deref_mut-3.new ≡ set known.loop-i.dst known.args.at way.in-Some-get_mut.field-0.new) = grind (known.deref_mut-3.ensures, known.get_mut-3.ensures.value, way.in-Some-get_mut.is, at_lt) in
+          let ed : known.borrow-deref_mut-3.new ≡ set known.loop-i.dst known.args.at known.args.extra = grind (d_eq, way.swap-in-Some.ensures) in
+          rw ed (
+            inv.0,
+            length-set known.loop-i.dst known.args.at _ ∙ inv.1,
+            λ j jlt. get_set_ne known.loop-i.dst known.args.at j _ (λ eq. absurd omega) ∙ inv.2 j (omega (jlt, known.loop-i-test.is)),
+            get_set_same known.loop-i.dst known.args.at known.args.extra at_lt,
+            λ j jge jlt. absurd omega,
+            λ j jge. inv.3 j (omega (jge, known.loop-i.is-between)) )
+      | inr way ↦ absurd (grind (known.deref_mut-3.ensures, known.get_mut-3.ensures.value, way.in-None-get_mut.is, at_lt)) ]
+
+pub chunks-insert_chunk-loop-i-2-preserved {𝓁} : chunks-insert_chunk-loop-i-2-preserved-goal {𝓁}
+chunks-insert_chunk-loop-i-2-preserved generics known =
+    let inv = known.loop-i-2.invariant in
+    let i = known.loop-i-2.i in
+    let lt_s : i < length known.loop-i-2.src = omega (known.loop-i-2-test.is, known.len-total.ensures.value, inv.0) in
+    let lt_d : i + 1 < length known.loop-i-2.dst = omega (known.loop-i-2-test.is, known.len-total.ensures.value, inv.1) in
+    elim known.after-match-2.branch [
+      | inl way ↦
+          let (hs, s_eq) : (get_elem? known.loop-i-2.src i ≡ Some way.in-Some-3.field-0.old) × (known.borrow-deref_mut-4.new ≡ set known.loop-i-2.src i way.in-Some-3.field-0.new) = grind (known.deref_mut-4.ensures, known.get_mut-4.ensures.value, way.in-Some-3.is, lt_s) in
+          let (_, d_eq) : (get_elem? known.loop-i-2.dst (i + 1) ≡ Some way.in-Some-4.field-0.old) × (known.borrow-deref_mut-5.new ≡ set known.loop-i-2.dst (i + 1) way.in-Some-4.field-0.new) = grind (known.deref_mut-5.ensures, known.get_mut-5.ensures.value, way.in-Some-4.is, lt_d) in
+          let ed : known.borrow-deref_mut-5.new ≡ set known.loop-i-2.dst (i + 1) way.in-Some-3.field-0.old = grind (d_eq, way.swap-in-Some-2.ensures) in
+          let next_i : (i + 1) % (address_space known.target) ≡ suc i = grind (known.loop-i-2-test.is, known.len-total.range) in
+          rw (s_eq, ed, next_i) (
+            length-set known.loop-i-2.src i _ ∙ inv.0,
+            length-set known.loop-i-2.dst (i + 1) _ ∙ inv.1,
+            λ j jlt. get_set_ne known.loop-i-2.dst (i + 1) j _ (λ eq. absurd (omega (eq, jlt, known.loop-i-2.is-between.0))) ∙ inv.2 j jlt,
+            get_set_ne known.loop-i-2.dst (i + 1) known.args.at _ (λ eq. absurd (omega (eq, known.loop-i-2.is-between.0))) ∙ inv.3,
+            λ j jge jlt. dec_eq j i (λ eq. rw eq (get_set_same known.loop-i-2.dst (i + 1) _ lt_d ∙ sym hs ∙ inv.5 i omega)) (λ ne. get_set_ne known.loop-i-2.dst (i + 1) (j + 1) _ (λ eq. ne omega) ∙ inv.4 j jge omega),
+            λ j jge. get_set_ne known.loop-i-2.src i j _ (λ eq. absurd omega) ∙ inv.5 j omega )
+      | inr way ↦ absurd (elim way.not-in-Some-3.branch [
+          | inl arm ↦ grind (known.deref_mut-4.ensures, known.get_mut-4.ensures.value, arm.in-None-3.is, lt_s)
+          | inr arm ↦ grind (known.deref_mut-5.ensures, known.get_mut-5.ensures.value, arm.in-None-4.is, lt_d) ]) ]
+
+pub chunks-remove_chunk-loop-i-preserved {𝓁} : chunks-remove_chunk-loop-i-preserved-goal {𝓁}
+chunks-remove_chunk-loop-i-preserved generics known =
+    let inv = known.loop-i.invariant in
+    let i = known.loop-i.i in
+    let lt_s : i < length known.loop-i.src = omega (known.loop-i-test.is, known.requires, inv.0) in
+    let lt_d : i < length known.loop-i.dst = omega (known.loop-i-test.is, known.requires, inv.1) in
+    elim known.after-match.branch [
+      | inl way ↦
+          let (hs, s_eq) : (get_elem? known.loop-i.src i ≡ Some way.in-Some.field-0.old) × (known.borrow-deref_mut.new ≡ set known.loop-i.src i way.in-Some.field-0.new) = grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-Some.is, lt_s) in
+          let (_, d_eq) : (get_elem? known.loop-i.dst i ≡ Some way.in-Some-2.field-0.old) × (known.borrow-deref_mut-2.new ≡ set known.loop-i.dst i way.in-Some-2.field-0.new) = grind (known.deref_mut-2.ensures, known.get_mut-2.ensures.value, way.in-Some-2.is, lt_d) in
+          let ed : known.borrow-deref_mut-2.new ≡ set known.loop-i.dst i way.in-Some.field-0.old = grind (d_eq, way.swap.ensures) in
+          let next_i : (i + 1) % (address_space known.target) ≡ suc i = grind (known.loop-i-test.is, known.ranges.at) in
+          rw (s_eq, ed, next_i) (
+            length-set known.loop-i.src i _ ∙ inv.0,
+            length-set known.loop-i.dst i _ ∙ inv.1,
+            λ j jlt. dec_eq j i (λ eq. rw eq (get_set_same known.loop-i.dst i _ lt_d ∙ sym hs ∙ inv.3 i omega)) (λ ne. get_set_ne known.loop-i.dst i j _ (λ e. ne (sym e)) ∙ inv.2 j omega),
+            λ j jge. get_set_ne known.loop-i.src i j _ (λ eq. absurd omega) ∙ inv.3 j omega )
+      | inr way ↦ absurd (elim way.not-in-Some.branch [
+          | inl arm ↦ grind (known.deref_mut.ensures, known.get_mut.ensures.value, arm.in-None.is, lt_s)
+          | inr arm ↦ grind (known.deref_mut-2.ensures, known.get_mut-2.ensures.value, arm.in-None-2.is, lt_d) ]) ]
+
+pub chunks-remove_chunk-loop-i-2-preserved {𝓁} : chunks-remove_chunk-loop-i-2-preserved-goal {𝓁}
+chunks-remove_chunk-loop-i-2-preserved generics known =
+    let inv = known.loop-i-2.invariant in
+    let i = known.loop-i-2.i in
+    let lt_s : i + 1 < length known.loop-i-2.src = omega (known.loop-i-2-test.is, known.len-total.ensures.value, inv.0) in
+    let lt_d : i < length known.loop-i-2.dst = omega (known.loop-i-2-test.is, known.len-total.ensures.value, inv.1) in
+    elim known.after-match-2.branch [
+      | inl way ↦
+          let (hs, s_eq) : (get_elem? known.loop-i-2.src (i + 1) ≡ Some way.in-Some-3.field-0.old) × (known.borrow-deref_mut-3.new ≡ set known.loop-i-2.src (i + 1) way.in-Some-3.field-0.new) = grind (known.deref_mut-3.ensures, known.get_mut-3.ensures.value, way.in-Some-3.is, lt_s) in
+          let (_, d_eq) : (get_elem? known.loop-i-2.dst i ≡ Some way.in-Some-4.field-0.old) × (known.borrow-deref_mut-4.new ≡ set known.loop-i-2.dst i way.in-Some-4.field-0.new) = grind (known.deref_mut-4.ensures, known.get_mut-4.ensures.value, way.in-Some-4.is, lt_d) in
+          let ed : known.borrow-deref_mut-4.new ≡ set known.loop-i-2.dst i way.in-Some-3.field-0.old = grind (d_eq, way.swap-in-Some.ensures) in
+          let next_i : (i + 1) % (address_space known.target) ≡ suc i = grind (known.loop-i-2-test.is, known.len-total.range) in
+          rw (s_eq, ed, next_i) (
+            length-set known.loop-i-2.src (i + 1) _ ∙ inv.0,
+            length-set known.loop-i-2.dst i _ ∙ inv.1,
+            λ j jlt. get_set_ne known.loop-i-2.dst i j _ (λ eq. absurd (omega (eq, jlt, known.loop-i-2.is-between.0))) ∙ inv.2 j jlt,
+            λ j jge jlt. dec_eq j i (λ eq. rw eq (get_set_same known.loop-i-2.dst i _ lt_d ∙ sym hs ∙ inv.4 (i + 1) omega)) (λ ne. get_set_ne known.loop-i-2.dst i j _ (λ e. ne (sym e)) ∙ inv.3 j jge omega),
+            λ j jgt. get_set_ne known.loop-i-2.src (i + 1) j _ (λ eq. absurd omega) ∙ inv.4 j omega )
+      | inr way ↦ absurd (elim way.not-in-Some-2.branch [
+          | inl arm ↦ grind (known.deref_mut-3.ensures, known.get_mut-3.ensures.value, arm.in-None-3.is, lt_s)
+          | inr arm ↦ grind (known.deref_mut-4.ensures, known.get_mut-4.ensures.value, arm.in-None-4.is, lt_d) ]) ]
+
+-- ---- ChunkedRing method proofs
+
+pub chunks-phys_cap_of-overflow_mul-result {𝓁} : chunks-phys_cap_of-overflow_mul-result-goal {𝓁}
+chunks-phys_cap_of-overflow_mul-result generics known =
+    go known.args.chunks.now known.requires known.if-capacity-le64.is known.len.ensures.value
+  where
+    go : (cs : List (List generics.T.Value)) → Shape cs known.args.capacity → 64 < known.args.capacity → known.len.result ≡ length cs → (known.len.result * 64) < (address_space known.target)
+    go [] eq gt _ = absurd (omega (eq, gt))
+    go (_ ∷ []) (_, le, _) gt _ = absurd (omega (le, gt))
+    go (_ ∷ _ ∷ rest) (_, lo, hi, bound) _ len_eq = grind (len_eq, lo, bound, known.target-width)
+
+pub chunks-impl-ChunkedRing-T-len-returns {𝓁} : chunks-impl-ChunkedRing-T-len-returns-goal {𝓁}
+chunks-impl-ChunkedRing-T-len-returns generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let le : self.len ≤ phys_cap self.chunks = omega (fits, shape_cap_le_phys self.chunks self.capacity sh) in
+    rw self.is (sym (window_len self.chunks self.capacity self.head self.len sh there le))
+
+pub chunks-impl-ChunkedRing-T-is_full-returns {𝓁} : chunks-impl-ChunkedRing-T-is_full-returns-goal {𝓁}
+chunks-impl-ChunkedRing-T-is_full-returns generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let le : self.len ≤ phys_cap self.chunks = omega (fits, shape_cap_le_phys self.chunks self.capacity sh) in
+    let wl = window_len self.chunks self.capacity self.head self.len sh there le in
+    grind (self.is, wl)
+
+pub chunks-impl-ChunkedRing-T-get-returns-then-index-len {𝓁} : chunks-impl-ChunkedRing-T-get-returns-then-index-len-goal {𝓁}
+chunks-impl-ChunkedRing-T-get-returns-then-index-len generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let le : self.len ≤ phys_cap self.chunks = omega (fits, shape_cap_le_phys self.chunks self.capacity sh) in
+    let wl = window_len self.chunks self.capacity self.head self.len sh there le in
+    rw self.is (get_elem?-eq-none (window self.chunks self.head self.len) (omega (wl, known.if-index-len.is)))
+
+pub chunks-impl-ChunkedRing-T-get-returns {𝓁} : chunks-impl-ChunkedRing-T-get-returns-goal {𝓁}
+unfolding shape_slot_some
+chunks-impl-ChunkedRing-T-get-returns generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let le : self.len ≤ phys_cap self.chunks = omega (fits, shape_cap_le_phys self.chunks self.capacity sh) in
+    let start = starts (phys_cap self.chunks) self.head omega there in
+    let p = place (phys_cap self.chunks) self.head known.args.index in
+    let plt = lands (phys_cap self.chunks) self.head known.args.index start omega in
+    let (c, v, got_c, got_v, _) = shape_slot_some self.chunks self.capacity p sh plt in
+    let (_, slot_eq, item_eq) = window_nth self.chunks self.capacity self.head self.len known.args.index sh start le known.if-index-len.is in
+    grind (auto, self.is, got_c, got_v, slot_eq, item_eq)
+
+pub chunks-impl-ChunkedRing-T-get_mut-returns-then-index-len {𝓁} : chunks-impl-ChunkedRing-T-get_mut-returns-then-index-len-goal {𝓁}
+chunks-impl-ChunkedRing-T-get_mut-returns-then-index-len generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let le : self.len ≤ phys_cap self.chunks = omega (fits, shape_cap_le_phys self.chunks self.capacity sh) in
+    let wl = window_len self.chunks self.capacity self.head self.len sh there le in
+    (rw self.is (get_elem?-eq-none (window self.chunks self.head self.len) (omega (wl, known.if-index-len.is))), known.end-self)
+
+shape_replace_chunk : {T : Type 0} (chunks : List (List T)) (cap q : ℕ) (old new : List T)
+    → Shape chunks cap → get_elem? chunks q ≡ Some old → length new ≡ length old
+    → Shape (set chunks q new) cap × (phys_cap (set chunks q new) ≡ phys_cap chunks)
+shape_replace_chunk [] _ _ _ _ _ bad _ = absurd (grind only bad)
+shape_replace_chunk (only ∷ []) cap zero old new (gt, le, is) got len_eq =
+    let eq : only ≡ old = grind only got in
+    ((gt, le, len_eq ∙ sym (ap length eq) ∙ is), len_eq ∙ sym (ap length eq))
+shape_replace_chunk (_ ∷ []) _ (suc _) _ _ _ bad _ = absurd (grind only bad)
+shape_replace_chunk {T = T} (c1 ∷ c2 ∷ rest) cap q old new (all, lo, hi, bound) got len_eq =
+    let q_lt : q < length (c1 ∷ c2 ∷ rest) = got_lt (c1 ∷ c2 ∷ rest) q old got in
+    let (ch, got', l64) = all64_at (c1 ∷ c2 ∷ rest) q all q_lt in
+    let eq : ch ≡ old = grind (got, got') in
+    let new_all = all64_set (c1 ∷ c2 ∷ rest) q new all (len_eq ∙ sym (ap length eq) ∙ l64) in
+    go (set (c1 ∷ c2 ∷ rest) q new) (omega (length-set (c1 ∷ c2 ∷ rest) q new)) new_all
+  where
+    go : (xs : List (List T)) → length xs ≡ 2 + length rest → AllSixtyFour xs → Shape xs cap × (phys_cap xs ≡ (2 + length rest) * 64)
+    go [] bad _ = absurd omega
+    go (_ ∷ []) bad _ = absurd omega
+    go (a ∷ b ∷ rs) l_eq all' = ((all', omega (lo, l_eq), omega (hi, l_eq), bound), omega (l_eq))
+
+pub chunks-impl-ChunkedRing-T-get_mut-invariant_of-self-2 {𝓁} : chunks-impl-ChunkedRing-T-get_mut-invariant_of-self-2-goal {𝓁}
+unfolding shape_slot_some
+chunks-impl-ChunkedRing-T-get_mut-invariant_of-self-2 generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let le : self.len ≤ phys_cap self.chunks = omega (fits, shape_cap_le_phys self.chunks self.capacity sh) in
+    let start = starts (phys_cap self.chunks) self.head omega there in
+    let p = place (phys_cap self.chunks) self.head known.args.index in
+    let plt = lands (phys_cap self.chunks) self.head known.args.index start omega in
+    let (c, v, got_c, got_v, _) = shape_slot_some self.chunks self.capacity p sh plt in
+    let c_lt = got_lt self.chunks (p / 64) c got_c in
+    let (old_eq, set_eq) : (known.in_ok-get_mut.field-0.old ≡ c) × (known.borrow-deref_mut.new ≡ set self.chunks (p / 64) known.in_ok-get_mut.field-0.new) =
+        grind (auto, got_c, c_lt) in
+    let len_eq : length known.in_ok-get_mut.field-0.new ≡ length c =
+        grind (known.deref_mut-2.ensures, known.deref_mut-2.range-last_length, old_eq) in
+    let (sh', same_l) = shape_replace_chunk self.chunks self.capacity (p / 64) c known.in_ok-get_mut.field-0.new sh got_c len_eq in
+    record { round = rw set_eq (sh', fits, subst (λ pc. (self.head < pc) ⊎ (self.head ≡ 0)) (sym same_l) there) }
+
+pub chunks-impl-ChunkedRing-T-get_mut-returns {𝓁} : chunks-impl-ChunkedRing-T-get_mut-returns-goal {𝓁}
+unfolding shape_slot_some
+chunks-impl-ChunkedRing-T-get_mut-returns generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let le : self.len ≤ phys_cap self.chunks = omega (fits, shape_cap_le_phys self.chunks self.capacity sh) in
+    let start = starts (phys_cap self.chunks) self.head omega there in
+    let p = place (phys_cap self.chunks) self.head known.args.index in
+    let plt = lands (phys_cap self.chunks) self.head known.args.index start omega in
+    let (c, v, got_c, got_v, _) = shape_slot_some self.chunks self.capacity p sh plt in
+    let c_lt = got_lt self.chunks (p / 64) c got_c in
+    let v_lt = got_lt c (p % 64) v got_v in
+    let (_, slot_eq, item_eq) = window_nth self.chunks self.capacity self.head self.len known.args.index sh start le known.if-index-len.is in
+    let win_set = λ (val : generics.T.Value). window_inside self.chunks self.capacity self.head self.len known.args.index val sh start le known.if-index-len.is in
+    grind (auto, self.is, got_c, got_v, c_lt, v_lt, slot_eq, item_eq, win_set)
+
+pub chunks-impl-ChunkedRing-T-push-invariant_of-self {𝓁} : chunks-impl-ChunkedRing-T-push-invariant_of-self-goal {𝓁}
+unfolding shape_slot_some
+chunks-impl-ChunkedRing-T-push-invariant_of-self generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let cap_le = shape_cap_le_phys self.chunks self.capacity sh in
+    let wl = window_len self.chunks self.capacity self.head self.len sh there (omega (fits, cap_le)) in
+    let room : self.len < self.capacity = grind (known.is_full.ensures.value, known.if-is_full.is, self.is, wl) in
+    let start = starts (phys_cap self.chunks) self.head omega there in
+    let p = place (phys_cap self.chunks) self.head self.len in
+    let plt = lands (phys_cap self.chunks) self.head self.len start (omega (room, cap_le)) in
+    let (c, v, got_c, got_v, _) = shape_slot_some self.chunks self.capacity p sh plt in
+    let c_lt = got_lt self.chunks (p / 64) c got_c in
+    let v_lt = got_lt c (p % 64) v got_v in
+    let (sh', same_l) = shape_set_at self.chunks self.capacity p known.args.value sh plt in
+    record { round = grind (auto, got_c, got_v, c_lt, v_lt, sh', same_l, room) }
+
+pub chunks-impl-ChunkedRing-T-push-returns {𝓁} : chunks-impl-ChunkedRing-T-push-returns-goal {𝓁}
+unfolding shape_slot_some
+chunks-impl-ChunkedRing-T-push-returns generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let cap_le = shape_cap_le_phys self.chunks self.capacity sh in
+    let wl = window_len self.chunks self.capacity self.head self.len sh there (omega (fits, cap_le)) in
+    let room : self.len < self.capacity = grind (known.is_full.ensures.value, known.if-is_full.is, self.is, wl) in
+    let start = starts (phys_cap self.chunks) self.head omega there in
+    let p = place (phys_cap self.chunks) self.head self.len in
+    let plt = lands (phys_cap self.chunks) self.head self.len start (omega (room, cap_le)) in
+    let (c, v, got_c, got_v, _) = shape_slot_some self.chunks self.capacity p sh plt in
+    let c_lt = got_lt self.chunks (p / 64) c got_c in
+    let v_lt = got_lt c (p % 64) v got_v in
+    let (sh', same_l) = shape_set_at self.chunks self.capacity p known.args.value sh plt in
+    let ends = window_last (set_at self.chunks p known.args.value) self.capacity self.head self.len sh' (rw same_l start) (omega (same_l, room, cap_le)) in
+    let others = window_outside self.chunks self.capacity p known.args.value self.head self.len sh plt start (omega (fits, cap_le))
+        (λ i lt eq. absurd (omega only (apart (phys_cap self.chunks) self.head i self.len start omega (omega (room, cap_le)) eq, lt))) in
+    let new_slot = slot_at_set_same self.chunks self.capacity p known.args.value sh plt in
+    let shape : window (set_at self.chunks p known.args.value) self.head (suc self.len) ≡ window self.chunks self.head self.len ++ (known.args.value ∷ []) =
+        ends ∙ rw (same_l, others, new_slot) refl in
+    grind (auto, self.is, got_c, got_v, c_lt, v_lt, shape, room, wl)
+
+pub chunks-impl-ChunkedRing-T-pop-invariant_of-self {𝓁} : chunks-impl-ChunkedRing-T-pop-invariant_of-self-goal {𝓁}
+unfolding shape_slot_some
+chunks-impl-ChunkedRing-T-pop-invariant_of-self generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let cap_le = shape_cap_le_phys self.chunks self.capacity sh in
+    let start = starts (phys_cap self.chunks) self.head (omega (fits, cap_le, known.if-len-eq0.is)) there in
+    let (c, v, got_c, got_v, _) = shape_slot_some self.chunks self.capacity self.head sh start in
+    let c_lt = got_lt self.chunks (self.head / 64) c got_c in
+    let v_lt = got_lt c (self.head % 64) v got_v in
+    let (sh', same_l) = shape_set_at self.chunks self.capacity self.head known.args.blank sh start in
+    let next_in = stays_in (phys_cap self.chunks) self.head start in
+    record { round = grind (auto, got_c, got_v, c_lt, v_lt, sh', same_l, next_in) }
+
+pop_unfold : {T : Type 0} (chunks : List (List T)) (cap head n : ℕ) (blank v : T) → Shape chunks cap → head < phys_cap chunks → n ≤ phys_cap chunks → ¬ (n ≡ 0)
+    → slot_at chunks head ≡ Some v
+    → window chunks head n ≡ v ∷ window (set_at chunks head blank) (after (phys_cap chunks) head) (n - 1)
+pop_unfold _ _ _ zero _ _ _ _ _ bad _ = absurd (bad refl)
+pop_unfold chunks cap head (suc m) blank v sh start le _ has0 =
+    let l = phys_cap chunks in
+    let here : place l head 0 ≡ head = grind_qf in
+    let others = window_outside chunks cap head blank (after l head) m sh start (stays_in l head start) omega
+        (λ i lt eq. absurd (omega only (apart l head (suc i) 0 start omega omega (sym (steps_on l head i start omega) ∙ eq ∙ sym here)))) in
+    let less : suc m - 1 ≡ m = omega in
+    rw (has0, less) (ap (λ r. v ∷ r) (sym others))
+
+pub chunks-impl-ChunkedRing-T-pop-returns {𝓁} : chunks-impl-ChunkedRing-T-pop-returns-goal {𝓁}
+unfolding shape_slot_some
+chunks-impl-ChunkedRing-T-pop-returns generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let cap_le = shape_cap_le_phys self.chunks self.capacity sh in
+    let start = starts (phys_cap self.chunks) self.head (omega (fits, cap_le, known.if-len-eq0.is)) there in
+    let (c, v, got_c, got_v, has0) = shape_slot_some self.chunks self.capacity self.head sh start in
+    let c_lt = got_lt self.chunks (self.head / 64) c got_c in
+    let v_lt = got_lt c (self.head % 64) v got_v in
+    let (_, same_l) = shape_set_at self.chunks self.capacity self.head known.args.blank sh start in
+    let unfold_win = pop_unfold self.chunks self.capacity self.head self.len known.args.blank v sh start (omega (fits, cap_le)) known.if-len-eq0.is has0 in
+    grind (auto, self.is, got_c, got_v, c_lt, v_lt, unfold_win, same_l)
+
+pub chunks-impl-ChunkedRing-T-push_first-invariant_of-self {𝓁} : chunks-impl-ChunkedRing-T-push_first-invariant_of-self-goal {𝓁}
+unfolding shape_slot_some
+chunks-impl-ChunkedRing-T-push_first-invariant_of-self generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let cap_le = shape_cap_le_phys self.chunks self.capacity sh in
+    let wl = window_len self.chunks self.capacity self.head self.len sh there (omega (fits, cap_le)) in
+    let room : self.len < self.capacity = grind (known.is_full.ensures.value, known.if-is_full.is, self.is, wl) in
+    let at = known.if-head-eq0.at in
+    let inside : at < phys_cap self.chunks = grind (known.if-head-eq0.branch, there, room, cap_le) in
+    let (c, v, got_c, got_v, _) = shape_slot_some self.chunks self.capacity at sh inside in
+    let c_lt = got_lt self.chunks (at / 64) c got_c in
+    let v_lt = got_lt c (at % 64) v got_v in
+    let (sh', same_l) = shape_set_at self.chunks self.capacity at known.args.value sh inside in
+    record { round = grind (auto, got_c, got_v, c_lt, v_lt, sh', same_l, room, inside) }
+
+pub chunks-impl-ChunkedRing-T-push_first-returns {𝓁} : chunks-impl-ChunkedRing-T-push_first-returns-goal {𝓁}
+unfolding shape_slot_some
+chunks-impl-ChunkedRing-T-push_first-returns generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let cap_le = shape_cap_le_phys self.chunks self.capacity sh in
+    let wl = window_len self.chunks self.capacity self.head self.len sh there (omega (fits, cap_le)) in
+    let room : self.len < self.capacity = grind (known.is_full.ensures.value, known.if-is_full.is, self.is, wl) in
+    let l = phys_cap self.chunks in
+    let at = known.if-head-eq0.at in
+    let inside : at < l = grind (known.if-head-eq0.branch, there, room, cap_le) in
+    let next : after l at ≡ self.head = grind (known.if-head-eq0.branch, there, room, cap_le) in
+    let (c, v, got_c, got_v, _) = shape_slot_some self.chunks self.capacity at sh inside in
+    let c_lt = got_lt self.chunks (at / 64) c got_c in
+    let v_lt = got_lt c (at % 64) v got_v in
+    let (sh', same_l) = shape_set_at self.chunks self.capacity at known.args.value sh inside in
+    let here : place l at 0 ≡ at = grind_qf in
+    let new_slot = slot_at_set_same self.chunks self.capacity at known.args.value sh inside in
+    let others = window_outside self.chunks self.capacity at known.args.value (after l at) self.len sh inside (stays_in l at inside) (omega (fits, cap_le))
+        (λ i lt eq. absurd (omega only (apart l at (suc i) 0 inside omega omega (sym (steps_on l at i inside omega) ∙ eq ∙ sym here)))) in
+    let shape : window (set_at self.chunks at known.args.value) at (suc self.len) ≡ known.args.value ∷ window self.chunks self.head self.len =
+        rw (same_l, new_slot) (ap (λ r. known.args.value ∷ r) (others ∙ ap (λ h. window self.chunks h self.len) next)) in
+    grind (auto, self.is, got_c, got_v, c_lt, v_lt, shape, room, wl)
+
+pub chunks-impl-ChunkedRing-T-pop_last-invariant_of-self {𝓁} : chunks-impl-ChunkedRing-T-pop_last-invariant_of-self-goal {𝓁}
+unfolding shape_slot_some
+chunks-impl-ChunkedRing-T-pop_last-invariant_of-self generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let cap_le = shape_cap_le_phys self.chunks self.capacity sh in
+    let start = starts (phys_cap self.chunks) self.head (omega (fits, cap_le, known.if-len-eq0.is)) there in
+    let p = place (phys_cap self.chunks) self.head (self.len - 1) in
+    let plt = lands (phys_cap self.chunks) self.head (self.len - 1) start omega in
+    let (c, v, got_c, got_v, _) = shape_slot_some self.chunks self.capacity p sh plt in
+    let c_lt = got_lt self.chunks (p / 64) c got_c in
+    let v_lt = got_lt c (p % 64) v got_v in
+    let (sh', same_l) = shape_set_at self.chunks self.capacity p known.args.blank sh plt in
+    record { round = grind (auto, got_c, got_v, c_lt, v_lt, sh', same_l) }
+
+pop_last_unfold : {T : Type 0} (chunks : List (List T)) (cap head n : ℕ) (blank v : T) → Shape chunks cap → head < phys_cap chunks → n ≤ phys_cap chunks → ¬ (n ≡ 0)
+    → slot_at chunks (place (phys_cap chunks) head (n - 1)) ≡ Some v
+    → window chunks head n ≡ window (set_at chunks (place (phys_cap chunks) head (n - 1)) blank) head (n - 1) ++ (v ∷ [])
+pop_last_unfold _ _ _ zero _ _ _ _ _ bad _ = absurd (bad refl)
+pop_last_unfold chunks cap head (suc m) blank v sh start le _ has_p =
+    let l = phys_cap chunks in
+    let less : suc m - 1 ≡ m = omega in
+    let p = place l head m in
+    let has_p' : slot_at chunks p ≡ Some v = rw less at has_p in
+    let plt = lands l head m start omega in
+    let others = window_outside chunks cap p blank head m sh plt start omega
+        (λ i lt eq. absurd (omega only (apart l head i m start omega omega eq, lt))) in
+    let step = window_last chunks cap head m sh start omega in
+    rw less (step ∙ rw (has_p', others) refl)
+
+pub chunks-impl-ChunkedRing-T-pop_last-returns {𝓁} : chunks-impl-ChunkedRing-T-pop_last-returns-goal {𝓁}
+unfolding shape_slot_some
+chunks-impl-ChunkedRing-T-pop_last-returns generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let cap_le = shape_cap_le_phys self.chunks self.capacity sh in
+    let l = phys_cap self.chunks in
+    let start = starts l self.head (omega (fits, cap_le, known.if-len-eq0.is)) there in
+    let p = place l self.head (self.len - 1) in
+    let plt = lands l self.head (self.len - 1) start omega in
+    let (c, v, got_c, got_v, has_p) = shape_slot_some self.chunks self.capacity p sh plt in
+    let c_lt = got_lt self.chunks (p / 64) c got_c in
+    let v_lt = got_lt c (p % 64) v got_v in
+    let unfold_win = pop_last_unfold self.chunks self.capacity self.head self.len known.args.blank v sh start (omega (fits, cap_le)) known.if-len-eq0.is has_p in
+    let left = newest_off_more (window (set_at self.chunks p known.args.blank) self.head (self.len - 1)) v in
+    let it = newest_more (window (set_at self.chunks p known.args.blank) self.head (self.len - 1)) v in
+    grind (auto, self.is, got_c, got_v, c_lt, v_lt, unfold_win, left, it)
+
+-- ---- rehouse_small & rehouse_small_opt proofs
+
+small_shape : {T : Type 0} (cs : List (List T)) (c target_c : ℕ) → Shape cs c → 0 < c → c ≤ 64 → c ≡ target_c
+    → (only : List T) × (cs ≡ only ∷ []) × (length only ≡ target_c)
+small_shape [] c _ eq gt _ _ = absurd (omega (eq, gt))
+small_shape (only ∷ []) c _ (_, _, is) _ _ ceq = (only, refl, is ∙ ceq)
+small_shape (_ ∷ _ ∷ _) c _ (_, lo, _, _) _ le _ = absurd (omega (lo, le))
+
+pub chunks-impl-ChunkedRing-T-rehouse_small-loop-i-preserved {𝓁} : chunks-impl-ChunkedRing-T-rehouse_small-loop-i-preserved-goal {𝓁}
+chunks-impl-ChunkedRing-T-rehouse_small-loop-i-preserved generics known =
+    let inv = known.loop-i.invariant in
+    let i = known.loop-i.i in
+    let next_i : (i + 1) % (address_space known.target) ≡ suc i = grind (known.loop-i-test.is, known.min-keep.range) in
+    let lt_slots : i < length known.loop-i.slots = omega (known.loop-i-test.is, known.min-keep.ensures.value, inv.1) in
+    let len_old : length known.args.self.old.items ≡ known.fields_of-self.len =
+        let (sh, fits, there) = known.invariant_of-self.round in
+        rw known.fields_of-self.is (window_len known.fields_of-self.chunks known.fields_of-self.capacity known.fields_of-self.head known.fields_of-self.len sh there (omega (fits, shape_cap_le_phys known.fields_of-self.chunks known.fields_of-self.capacity sh))) in
+    let len_rem : length known.loop-i.self.items ≡ known.fields_of-self.len - i =
+        let l1 = ap length inv.2 ∙ len_old in
+        let l2 = length-append (take i known.loop-i.slots) known.loop-i.self.items in
+        let l3 = take_len_le i known.loop-i.slots omega in
+        omega (l1, l2, l3) in
+    elim known.after-match-pop.branch [
+      | inl way ↦
+          let (v_eq, pop_eq) = known.pop.ensures.value in
+          let head_eq : known.loop-i.self.items ≡ way.in-Some.field-0 ∷ known.borrow-pop.new.items =
+              pop_cons known.loop-i.self.items known.borrow-pop.new.items way.in-Some.field-0 (sym v_eq ∙ way.in-Some.is) (ap (λ r. r.items) pop_eq) in
+          elim way.after-match-get_mut.branch [
+            | inl arm ↦
+                let s_eq : way.borrow-deref_mut.new ≡ set known.loop-i.slots i way.in-Some.field-0 =
+                    grind (way.deref_mut.ensures, way.get_mut.ensures.value, arm.in-Some-get_mut.is, arm.end-slot, lt_slots) in
+                rw (next_i, way.slots-is, s_eq) (
+                    ap (λ r. r.capacity) pop_eq ∙ inv.0,
+                    length-set known.loop-i.slots i _ ∙ inv.1,
+                    ap (λ t. t ++ known.borrow-pop.new.items) (take_set_next known.loop-i.slots i way.in-Some.field-0 lt_slots)
+                      ∙ append_assoc (take i known.loop-i.slots) (way.in-Some.field-0 ∷ []) known.borrow-pop.new.items
+                      ∙ ap (λ r. take i known.loop-i.slots ++ r) (sym head_eq)
+                      ∙ inv.2 )
+            | inr arm ↦ absurd (grind (way.deref_mut.ensures, way.get_mut.ensures.value, arm.in-None-get_mut.is, lt_slots)) ]
+      | inr way ↦ absurd (pop_nonempty known.loop-i.self.items (omega (len_rem, known.loop-i-test.is, known.min-keep.ensures.value)) (sym known.pop.ensures.value.0 ∙ way.in-None.is)) ]
+
+pub chunks-impl-ChunkedRing-T-rehouse_small-returns {𝓁} : chunks-impl-ChunkedRing-T-rehouse_small-returns-goal {𝓁}
+chunks-impl-ChunkedRing-T-rehouse_small-returns generics known =
+    let inv = known.loop-i.invariant in
+    let keep = known.min-keep.result in
+    let next_cap = known.len-next_cap.result in
+    let keep_eq : known.loop-i.i ≡ keep = omega (known.loop-i.is-between, known.loop-i-test.is) in
+    let take_keep : take keep known.loop-i.slots ++ known.loop-i.self.items ≡ known.args.self.old.items = rw keep_eq at inv.2 in
+    let len_old : length known.args.self.old.items ≡ known.fields_of-self.len =
+        let (sh, fits, there) = known.invariant_of-self.round in
+        rw known.fields_of-self.is (window_len known.fields_of-self.chunks known.fields_of-self.capacity known.fields_of-self.head known.fields_of-self.len sh there (omega (fits, shape_cap_le_phys known.fields_of-self.chunks known.fields_of-self.capacity sh))) in
+    let items_eq : take keep known.loop-i.slots ≡ take next_cap known.args.self.old.items =
+        let tk_len = take_len_le keep known.loop-i.slots (omega (known.min-keep.ensures.value, inv.1, known.len-next_cap.ensures.value)) in
+        elim (dec_le known.fields_of-self.len next_cap) [
+          | inl le ↦
+              let k_is : keep ≡ known.fields_of-self.len = omega (known.min-keep.ensures.value, le) in
+              let rem0 : known.loop-i.self.items ≡ [] = nil_of_len known.loop-i.self.items (omega (ap length take_keep, length-append (take keep known.loop-i.slots) known.loop-i.self.items, tk_len, len_old, k_is)) in
+              sym (append-nil (take keep known.loop-i.slots)) ∙ ap (λ r. take keep known.loop-i.slots ++ r) (sym rem0) ∙ take_keep ∙ sym (take_short next_cap known.args.self.old.items (omega (len_old, le)))
+          | inr gt ↦
+              let k_is : keep ≡ next_cap = omega (known.min-keep.ensures.value, gt) in
+              sym (take_all_list next_cap (take keep known.loop-i.slots) known.loop-i.self.items (tk_len ∙ k_is)) ∙ ap (take next_cap) take_keep ] in
+    let win_eq : window (known.loop-i.slots ∷ []) 0 keep ≡ take keep known.loop-i.slots =
+        window_single_take known.loop-i.slots keep (omega (inv.1, known.requires)) (omega (known.min-keep.ensures.value, inv.1, known.len-next_cap.ensures.value)) in
+    let sh_end = known.invariant_of-self-2.round.0 in
+    let cap_end : known.fields_of-self-2.capacity ≡ known.args.self.old.capacity = ap (λ r. r.capacity) (sym known.fields_of-self-2.is) ∙ inv.0 in
+    let one_chunk = small_shape known.fields_of-self-2.chunks known.fields_of-self-2.capacity known.args.self.old.capacity sh_end (omega (cap_end, known.requires)) (omega (cap_end, known.requires)) cap_end in
+    grind (auto, win_eq, items_eq, one_chunk, known.len-next_cap.ensures.value, inv.1)
+
+pub chunks-impl-ChunkedRing-Option-T-rehouse_small_opt-loop-i-preserved {𝓁} : chunks-impl-ChunkedRing-Option-T-rehouse_small_opt-loop-i-preserved-goal {𝓁}
+chunks-impl-ChunkedRing-Option-T-rehouse_small_opt-loop-i-preserved generics known =
+    let inv = known.loop-i.invariant in
+    let i = known.loop-i.i in
+    let next_i : (i + 1) % (address_space known.target) ≡ suc i = grind (known.loop-i-test.is, known.min-keep.range) in
+    let lt_slots : i < length known.loop-i.slots = omega (known.loop-i-test.is, known.min-keep.ensures.value, inv.1) in
+    let len_old : length known.args.self.old.items ≡ known.fields_of-self.len =
+        let (sh, fits, there) = known.invariant_of-self.round in
+        rw known.fields_of-self.is (window_len known.fields_of-self.chunks known.fields_of-self.capacity known.fields_of-self.head known.fields_of-self.len sh there (omega (fits, shape_cap_le_phys known.fields_of-self.chunks known.fields_of-self.capacity sh))) in
+    let len_rem : length known.loop-i.self.items ≡ known.fields_of-self.len - i =
+        let l1 = ap length inv.2 ∙ len_old in
+        let l2 = length-append (take i known.loop-i.slots) known.loop-i.self.items in
+        let l3 = take_len_le i known.loop-i.slots omega in
+        omega (l1, l2, l3) in
+    elim known.after-match-pop.branch [
+      | inl way ↦
+          let (v_eq, pop_eq) = known.pop.ensures.value in
+          let head_eq : known.loop-i.self.items ≡ way.in-Some.field-0 ∷ known.borrow-pop.new.items =
+              pop_cons known.loop-i.self.items known.borrow-pop.new.items way.in-Some.field-0 (sym v_eq ∙ way.in-Some.is) (ap (λ r. r.items) pop_eq) in
+          elim way.after-match-get_mut.branch [
+            | inl arm ↦
+                let s_eq : way.borrow-deref_mut.new ≡ set known.loop-i.slots i way.in-Some.field-0 =
+                    grind (way.deref_mut.ensures, way.get_mut.ensures.value, arm.in-Some-get_mut.is, arm.end-slot, lt_slots) in
+                rw (next_i, way.slots-is, s_eq) (
+                    ap (λ r. r.capacity) pop_eq ∙ inv.0,
+                    length-set known.loop-i.slots i _ ∙ inv.1,
+                    ap (λ t. t ++ known.borrow-pop.new.items) (take_set_next known.loop-i.slots i way.in-Some.field-0 lt_slots)
+                      ∙ append_assoc (take i known.loop-i.slots) (way.in-Some.field-0 ∷ []) known.borrow-pop.new.items
+                      ∙ ap (λ r. take i known.loop-i.slots ++ r) (sym head_eq)
+                      ∙ inv.2 )
+            | inr arm ↦ absurd (grind (way.deref_mut.ensures, way.get_mut.ensures.value, arm.in-None-get_mut.is, lt_slots)) ]
+      | inr way ↦ absurd (pop_nonempty known.loop-i.self.items (omega (len_rem, known.loop-i-test.is, known.min-keep.ensures.value)) (sym known.pop.ensures.value.0 ∙ way.in-None.is)) ]
+
+pub chunks-impl-ChunkedRing-Option-T-rehouse_small_opt-returns {𝓁} : chunks-impl-ChunkedRing-Option-T-rehouse_small_opt-returns-goal {𝓁}
+chunks-impl-ChunkedRing-Option-T-rehouse_small_opt-returns generics known =
+    let inv = known.loop-i.invariant in
+    let keep = known.min-keep.result in
+    let next_cap = known.len-next_cap.result in
+    let keep_eq : known.loop-i.i ≡ keep = omega (known.loop-i.is-between, known.loop-i-test.is) in
+    let take_keep : take keep known.loop-i.slots ++ known.loop-i.self.items ≡ known.args.self.old.items = rw keep_eq at inv.2 in
+    let len_old : length known.args.self.old.items ≡ known.fields_of-self.len =
+        let (sh, fits, there) = known.invariant_of-self.round in
+        rw known.fields_of-self.is (window_len known.fields_of-self.chunks known.fields_of-self.capacity known.fields_of-self.head known.fields_of-self.len sh there (omega (fits, shape_cap_le_phys known.fields_of-self.chunks known.fields_of-self.capacity sh))) in
+    let items_eq : take keep known.loop-i.slots ≡ take next_cap known.args.self.old.items =
+        let tk_len = take_len_le keep known.loop-i.slots (omega (known.min-keep.ensures.value, inv.1, known.len-next_cap.ensures.value)) in
+        elim (dec_le known.fields_of-self.len next_cap) [
+          | inl le ↦
+              let k_is : keep ≡ known.fields_of-self.len = omega (known.min-keep.ensures.value, le) in
+              let rem0 : known.loop-i.self.items ≡ [] = nil_of_len known.loop-i.self.items (omega (ap length take_keep, length-append (take keep known.loop-i.slots) known.loop-i.self.items, tk_len, len_old, k_is)) in
+              sym (append-nil (take keep known.loop-i.slots)) ∙ ap (λ r. take keep known.loop-i.slots ++ r) (sym rem0) ∙ take_keep ∙ sym (take_short next_cap known.args.self.old.items (omega (len_old, le)))
+          | inr gt ↦
+              let k_is : keep ≡ next_cap = omega (known.min-keep.ensures.value, gt) in
+              sym (take_all_list next_cap (take keep known.loop-i.slots) known.loop-i.self.items (tk_len ∙ k_is)) ∙ ap (take next_cap) take_keep ] in
+    let win_eq : window (known.loop-i.slots ∷ []) 0 keep ≡ take keep known.loop-i.slots =
+        window_single_take known.loop-i.slots keep (omega (inv.1, known.requires)) (omega (known.min-keep.ensures.value, inv.1, known.len-next_cap.ensures.value)) in
+    let sh_end = known.invariant_of-self-2.round.0 in
+    let cap_end : known.fields_of-self-2.capacity ≡ known.args.self.old.capacity = ap (λ r. r.capacity) (sym known.fields_of-self-2.is) ∙ inv.0 in
+    let one_chunk = small_shape known.fields_of-self-2.chunks known.fields_of-self-2.capacity known.args.self.old.capacity sh_end (omega (cap_end, known.requires)) (omega (cap_end, known.requires)) cap_end in
+    grind (auto, win_eq, items_eq, one_chunk, known.len-next_cap.ensures.value, inv.1)
+
+-- ---- grow_chunk & shrink_chunk proofs
+
+shape_mult64 : {T : Type 0} (chunks : List (List T)) (cap : ℕ) → Shape chunks cap → 64 ≤ cap → cap % 64 ≡ 0
+    → AllSixtyFour chunks × (phys_cap chunks ≡ length chunks * 64) × (cap ≡ length chunks * 64)
+shape_mult64 [] cap eq ge _ = absurd (omega (eq, ge))
+shape_mult64 (only ∷ []) cap (gt, le, is) ge _ =
+    let c64 : cap ≡ 64 = omega (le, ge) in
+    ((is ∙ c64, tt), is ∙ c64, c64)
+shape_mult64 (c1 ∷ c2 ∷ rest) cap (all, lo, hi, _) _ rem0 =
+    let eq : cap ≡ (2 + length rest) * 64 = grind_qf in
+    (all, omega, omega (eq))
+
+shape_ge2 : {T : Type 0} (chunks : List (List T)) (cap : ℕ) → Shape chunks cap → 64 < cap
+    → AllSixtyFour chunks × (phys_cap chunks ≡ length chunks * 64) × (2 ≤ length chunks)
+shape_ge2 [] cap eq gt = absurd (omega (eq, gt))
+shape_ge2 (_ ∷ []) cap (_, le, _) gt = absurd (omega (le, gt))
+shape_ge2 (c1 ∷ c2 ∷ rest) cap (all, _, _, _) _ = (all, omega, omega)
+
+shape_from_all64 : {T : Type 0} (chunks : List (List T)) (cap : ℕ) → AllSixtyFour chunks → 1 ≤ length chunks → 64 ≤ cap
+    → (length chunks - 1) * 64 < cap → cap ≤ length chunks * 64 → cap ≤ MAX_CHUNKED_CAP
+    → Shape chunks cap × (phys_cap chunks ≡ length chunks * 64)
+shape_from_all64 [] _ _ bad _ _ _ _ = absurd omega
+shape_from_all64 (only ∷ []) cap (l64, _) _ ge64 lo hi _ =
+    let c_is : cap ≡ 64 = omega (ge64, hi) in
+    ((omega (c_is), omega (c_is), l64 ∙ sym c_is), l64)
+shape_from_all64 (c1 ∷ c2 ∷ rest) cap all _ _ lo hi bound =
+    ((all, omega (lo), omega (hi), bound), omega)
+
+chunk_count_bounds : (cap k : ℕ) → 0 < cap → chunk_count cap ≡ k → ((k - 1) * 64 < cap) × (cap ≤ k * 64)
+chunk_count_bounds zero _ bad _ = absurd omega
+chunk_count_bounds (suc n) k _ eq = grind_qf
+
+shape_bound : {T : Type 0} (cs : List (List T)) (cap : ℕ) → Shape cs cap → cap ≤ MAX_CHUNKED_CAP
+shape_bound [] cap eq = omega
+shape_bound (_ ∷ []) cap (_, le, _) = omega
+shape_bound (_ ∷ _ ∷ _) cap (_, _, _, b) = b
+
+phys_of_ge64 : {T : Type 0} (cs : List (List T)) (cap : ℕ) → Shape cs cap → 64 ≤ cap → phys_cap cs ≡ length cs * 64
+phys_of_ge64 [] cap eq ge = absurd (omega (eq, ge))
+phys_of_ge64 (only ∷ []) cap (_, le, is) ge = is ∙ omega (le, ge)
+phys_of_ge64 (_ ∷ _ ∷ _) _ _ _ = omega
+
+abbrev if_gt0 : ℕ → ℕ
+if_gt0 zero = 0
+if_gt0 (suc m) = m
+
+pub chunks-impl-ChunkedRing-T-grow_chunk-swap_prefix-requires {𝓁} : chunks-impl-ChunkedRing-T-grow_chunk-swap_prefix-requires-goal {𝓁}
+chunks-impl-ChunkedRing-T-grow_chunk-swap_prefix-requires generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let (all, phys_eq, cap_eq) = shape_mult64 self.chunks self.capacity sh (grind (known.requires, self.is)) (grind (known.requires, self.is)) in
+    let c_lt : known.c.result < length self.chunks = grind (there, phys_eq, cap_eq, known.requires, self.is) in
+    let (split, got, l64) = all64_at self.chunks known.c.result all c_lt in
+    let eq : known.in-Some.field-0.old ≡ split = grind (known.deref_mut.ensures, known.get_mut.ensures.value, known.in-Some.is, got) in
+    (omega (ap length eq, l64, known.r.is), omega (known.requires, known.r.is))
+
+pub chunks-impl-ChunkedRing-T-grow_chunk-invariant_of-self {𝓁} : chunks-impl-ChunkedRing-T-grow_chunk-invariant_of-self-goal {𝓁}
+chunks-impl-ChunkedRing-T-grow_chunk-invariant_of-self generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let (all, phys_eq, cap_eq) = shape_mult64 self.chunks self.capacity sh (grind (known.requires, self.is)) (grind (known.requires, self.is)) in
+    let k = length self.chunks in
+    let c = known.c.result in
+    let c_lt : c < k = grind (there, phys_eq, cap_eq, known.requires, self.is) in
+    let (split, got, l64) = all64_at self.chunks c all c_lt in
+    let mid_all : AllSixtyFour known.borrow-deref_mut.new × (length known.borrow-deref_mut.new ≡ k) × (length known.after-match-get_mut.new_chunk ≡ 64) =
+        elim known.after-match-get_mut.branch [
+          | inl way ↦
+              let (_, eq_arr) : (way.in-Some.field-0.old ≡ split) × (known.borrow-deref_mut.new ≡ set self.chunks c way.in-Some.field-0.new) = grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-Some.is, got) in
+              let l_a : length way.in-Some.field-0.new ≡ 64 = way.swap_prefix.ensures.value.0 ∙ ap length (grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-Some.is, got)) ∙ l64 in
+              let l_b : length known.after-match-get_mut.new_chunk ≡ 64 = ap length way.new_chunk-is ∙ way.swap_prefix.ensures.value.1 ∙ known.requires.0 in
+              (rw eq_arr (all64_set self.chunks c _ all l_a), rw eq_arr (length-set self.chunks c _), l_b)
+          | inr way ↦ absurd (grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-None.is, got)) ] in
+    let ins = known.insert_chunk.ensures.value in
+    let new_all : AllSixtyFour known.borrow-insert_chunk-2.new =
+        all64_from_elem known.borrow-insert_chunk-2.new (λ i ilt.
+            dec_lt i c
+                (λ lt. let (ch, g, l) = all64_at known.borrow-deref_mut.new i mid_all.0 omega in (ch, ins.2 i lt ∙ g, l))
+                (λ ge. dec_eq i c
+                    (λ eq. (known.after-match-get_mut.new_chunk, rw eq ins.3, mid_all.2))
+                    (λ ne. let (ch, g, l) = all64_at known.borrow-deref_mut.new (i - 1) mid_all.0 (omega (ilt, ins.1, mid_all.1)) in
+                           (ch, ap (get_elem? known.borrow-insert_chunk-2.new) (omega (ge, ne)) ∙ ins.4 (i - 1) omega (omega (ilt, ins.1, mid_all.1)) ∙ g, l)))) in
+    let new_len : length known.borrow-insert_chunk-2.new ≡ k + 1 = ins.1 ∙ ap (λ n. n + 1) mid_all.1 in
+    let (sh', phys') = shape_from_all64 known.borrow-insert_chunk-2.new known.args.new_capacity new_all (omega (new_len)) (grind (known.requires, self.is))
+        (grind (new_len, cap_eq, known.requires, self.is)) (grind (new_len, cap_eq, known.requires, self.is)) (grind (known.requires)) in
+    let cap_lt : self.capacity < known.args.new_capacity = grind (known.requires, self.is) in
+    let new_head_in : self.head + 64 < phys_cap known.borrow-insert_chunk-2.new = omega (phys', new_len, phys_eq, there, cap_eq, cap_lt) in
+    let rep_new : known.borrow-replace.new ≡ known.borrow-insert_chunk-2.new = grind (known.replace-old_table.ensures) in
+    record { round = rw rep_new (sh', omega (fits, cap_lt), inl new_head_in) }
+
+pub chunks-impl-ChunkedRing-T-grow_chunk-returns {𝓁} : chunks-impl-ChunkedRing-T-grow_chunk-returns-goal {𝓁}
+chunks-impl-ChunkedRing-T-grow_chunk-returns generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let (all, phys_eq, cap_eq) = shape_mult64 self.chunks self.capacity sh (grind (known.requires, self.is)) (grind (known.requires, self.is)) in
+    let k = length self.chunks in
+    let c = known.c.result in
+    let r = known.r.result in
+    let c_lt : c < k = grind (there, phys_eq, cap_eq, known.requires, self.is) in
+    let (split, got, l64) = all64_at self.chunks c all c_lt in
+    let new_chunks = known.borrow-replace.new in
+    let ins = known.insert_chunk.ensures.value in
+    let rep_old : known.replace-old_table.result ≡ known.borrow-insert_chunk.new = grind (known.replace-old_table.ensures) in
+    let rep_new : known.borrow-replace.new ≡ known.borrow-insert_chunk-2.new = grind (known.replace-old_table.ensures) in
+    let swap_facts : (split' nc' : List generics.T.Value) × (known.borrow-deref_mut.new ≡ set self.chunks c split') × (known.after-match-get_mut.new_chunk ≡ nc')
+        × (length split' ≡ 64) × (length nc' ≡ 64)
+        × ((j : ℕ) → j < r → get_elem? nc' j ≡ get_elem? split j)
+        × ((j : ℕ) → r ≤ j → get_elem? split' j ≡ get_elem? split j) =
+        elim known.after-match-get_mut.branch [
+          | inl way ↦
+              let (s0, s_eq) : (way.in-Some.field-0.old ≡ split) × (known.borrow-deref_mut.new ≡ set self.chunks c way.in-Some.field-0.new) = grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-Some.is, got) in
+              (way.in-Some.field-0.new, known.after-match-get_mut.new_chunk, s_eq, refl,
+               way.swap_prefix.ensures.value.0 ∙ ap length s0 ∙ l64,
+               ap length way.new_chunk-is ∙ way.swap_prefix.ensures.value.1 ∙ known.requires.0,
+               λ j jlt. ap (λ l. get_elem? l j) way.new_chunk-is ∙ way.swap_prefix.ensures.value.3 j jlt ∙ ap (λ l. get_elem? l j) s0,
+               λ j jge. way.swap_prefix.ensures.value.4 j jge ∙ ap (λ l. get_elem? l j) s0)
+          | inr way ↦ absurd (grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-None.is, got)) ] in
+    let (split', nc', mid_eq, nc_eq, l_sp, l_nc, nc_lt, sp_ge) = swap_facts in
+    let mid_all : AllSixtyFour known.borrow-deref_mut.new = rw mid_eq (all64_set self.chunks c split' all l_sp) in
+    let mid_len : length known.borrow-deref_mut.new ≡ k = ap length mid_eq ∙ length-set self.chunks c split' in
+    let new_all : AllSixtyFour new_chunks =
+        all64_from_elem new_chunks (λ i ilt.
+            let ilt_k1 : i < k + 1 = omega (ilt, ap length rep_new, ins.1, mid_len) in
+            dec_lt i c
+                (λ lt. let (ch, g, l) = all64_at known.borrow-deref_mut.new i mid_all omega in (ch, ap (λ xs. get_elem? xs i) rep_new ∙ ins.2 i lt ∙ g, l))
+                (λ ge. dec_eq i c
+                    (λ eq. (nc', ap (λ xs. get_elem? xs i) rep_new ∙ rw eq (ins.3 ∙ ap Some nc_eq), l_nc))
+                    (λ ne. let (ch, g, l) = all64_at known.borrow-deref_mut.new (i - 1) mid_all omega in
+                           (ch, ap (λ xs. get_elem? xs i) rep_new ∙ ap (get_elem? known.borrow-insert_chunk-2.new) (omega (ge, ne)) ∙ ins.4 (i - 1) omega (omega (ilt_k1, mid_len)) ∙ g, l)))) in
+    let new_len : length new_chunks ≡ k + 1 = ap length rep_new ∙ ins.1 ∙ ap (λ n. n + 1) mid_len in
+    let (sh', phys_len) = shape_from_all64 new_chunks known.args.new_capacity new_all (omega (new_len)) (grind (known.requires, self.is))
+        (grind (new_len, cap_eq, known.requires, self.is)) (grind (new_len, cap_eq, known.requires, self.is)) (grind (known.requires)) in
+    let phys' : phys_cap new_chunks ≡ (k + 1) * 64 = phys_len ∙ ap (λ n. n * 64) new_len in
+    let cap_lt : self.capacity < known.args.new_capacity = grind (known.requires, self.is) in
+    let new_head_in : self.head + 64 < phys_cap new_chunks = omega (phys', phys_eq, there, cap_eq, cap_lt) in
+    let pw : (i : ℕ) → i < self.len → slot_at new_chunks (place (phys_cap new_chunks) (self.head + 64) i) ≡ slot_at self.chunks (place (phys_cap self.chunks) self.head i) =
+        λ i ilt.
+        let p_old = place (phys_cap self.chunks) self.head i in
+        let p_new = place (phys_cap new_chunks) (self.head + 64) i in
+        let q_old = p_old / 64 in
+        let rem_old = p_old % 64 in
+        let q_new = p_new / 64 in
+        let rem_new = p_new % 64 in
+        let rem_eq : rem_new ≡ rem_old = grind_qf in
+        dec_lt q_old c
+            (λ qlt.
+                let qn : q_new ≡ q_old = grind_qf in
+                let ch_eq : get_elem? new_chunks q_new ≡ get_elem? self.chunks q_old =
+                    ap (λ l. get_elem? l q_new) rep_new ∙ rw qn (ins.2 q_old qlt ∙ ap (λ l. get_elem? l q_old) mid_eq ∙ get_set_ne self.chunks c q_old split' (λ e. absurd omega)) in
+                rw (ch_eq, rem_eq) refl)
+            (λ qge. dec_eq q_old c
+                (λ qeq. dec_lt rem_old r
+                    (λ rlt.
+                        let qn : q_new ≡ c = grind_qf in
+                        let ch_eq : get_elem? new_chunks q_new ≡ Some nc' =
+                            ap (λ l. get_elem? l q_new) rep_new ∙ rw qn (ins.3 ∙ ap Some nc_eq) in
+                        let ch_old : get_elem? self.chunks q_old ≡ Some split = rw qeq got in
+                        rw (ch_eq, ch_old, rem_eq) (nc_lt rem_old rlt))
+                    (λ rge.
+                        let qn : q_new ≡ c + 1 = grind_qf in
+                        let ch_eq : get_elem? new_chunks q_new ≡ Some split' =
+                            ap (λ l. get_elem? l q_new) rep_new ∙ rw qn (ins.4 c omega (omega (ap length mid_eq, length-set self.chunks c _, c_lt)) ∙ ap (λ l. get_elem? l c) mid_eq ∙ get_set_same self.chunks c split' c_lt) in
+                        let ch_old : get_elem? self.chunks q_old ≡ Some split = rw qeq got in
+                        rw (ch_eq, ch_old, rem_eq) (sp_ge rem_old rge)))
+                (λ qne.
+                    let qn : q_new ≡ q_old + 1 = grind_qf in
+                    let q_lt_k : q_old < k = grind_qf in
+                    let ch_eq : get_elem? new_chunks q_new ≡ get_elem? self.chunks q_old =
+                        ap (λ l. get_elem? l q_new) rep_new ∙ rw qn (ins.4 q_old qge (omega (ap length mid_eq, length-set self.chunks c _, q_lt_k)) ∙ ap (λ l. get_elem? l q_old) mid_eq ∙ get_set_ne self.chunks c q_old split' (λ e. qne (sym e))) in
+                    rw (ch_eq, rem_eq) refl)) in
+    let win_same : window new_chunks (self.head + 64) self.len ≡ window self.chunks self.head self.len =
+        window_eq new_chunks self.chunks known.args.new_capacity self.capacity (self.head + 64) self.head self.len sh' sh
+            (inl new_head_in) there (omega (fits, cap_lt, phys', cap_eq)) (omega (fits, cap_eq, phys_eq)) pw in
+    let wl = window_len self.chunks self.capacity self.head self.len sh there (omega (fits, cap_eq, phys_eq)) in
+    let tk = take_short known.args.new_capacity (window self.chunks self.head self.len) (omega (wl, fits, cap_lt)) in
+    let old_tbl_len : length known.replace-old_table.result ≡ chunk_count self.capacity =
+        ap length rep_old ∙ ins.0 ∙ mid_len ∙ shape_chunk_count self.chunks self.capacity sh in
+    grind (auto, self.is, win_same, tk, old_tbl_len)
+
+pub chunks-impl-ChunkedRing-T-shrink_chunk-swap_prefix-requires {𝓁} : chunks-impl-ChunkedRing-T-shrink_chunk-swap_prefix-requires-goal {𝓁}
+chunks-impl-ChunkedRing-T-shrink_chunk-swap_prefix-requires generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let (all, phys_eq, ge2) = shape_ge2 self.chunks self.capacity sh (grind (known.requires, self.is)) in
+    let k = known.len-k.result in
+    let k_eq : length self.chunks ≡ k + 1 = shape_chunk_count self.chunks self.capacity sh ∙ sym (grind (known.requires, self.is, known.len-k.ensures.value)) in
+    let c_prev = known.if-c_next-eq0.c_prev in
+    let c_next = known.c_next.result in
+    let cp_lt : c_prev < length self.chunks = grind (known.if-c_next-eq0.branch, there, phys_eq, k_eq, ge2) in
+    let cn_lt : c_next < length self.chunks = grind (there, phys_eq, k_eq, ge2) in
+    let ne : c_prev ≢ c_next = grind (known.if-c_next-eq0.branch, there, phys_eq, k_eq, ge2) in
+    let (d_ch, got_d, l_d) = all64_at self.chunks c_prev all cp_lt in
+    let (t_ch, got_t, l_t) = all64_at self.chunks c_next all cn_lt in
+    let d_is : (known.match-get_mut.dropped ≡ d_ch) × (known.borrow-deref_mut.new ≡ set self.chunks c_prev []) =
+        elim known.match-get_mut.branch [
+          | inl way ↦ grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-Some.is, got_d, way.replace-dropped.ensures, way.new.ensures.value, way.dropped-is)
+          | inr way ↦ absurd (grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-None.is, got_d)) ] in
+    let got_t' : get_elem? known.borrow-deref_mut.new c_next ≡ Some t_ch = rw d_is.1 (get_set_ne self.chunks c_prev c_next [] ne ∙ got_t) in
+    let t_is : known.in-Some-get_mut.field-0.old ≡ t_ch = grind (known.deref_mut-2.ensures, known.get_mut-2.ensures.value, known.in-Some-get_mut.is, got_t') in
+    (omega (ap length d_is.0, l_d, known.r.is), omega (ap length t_is, l_t, known.r.is))
+
+pub chunks-impl-ChunkedRing-T-shrink_chunk-invariant_of-self {𝓁} : chunks-impl-ChunkedRing-T-shrink_chunk-invariant_of-self-goal {𝓁}
+chunks-impl-ChunkedRing-T-shrink_chunk-invariant_of-self generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let (all, phys_eq, ge2) = shape_ge2 self.chunks self.capacity sh (grind (known.requires, self.is)) in
+    let k = known.len-k.result in
+    let k_eq : length self.chunks ≡ k + 1 = shape_chunk_count self.chunks self.capacity sh ∙ sym (grind (known.requires, self.is, known.len-k.ensures.value)) in
+    let c_prev = known.if-c_next-eq0.c_prev in
+    let c_next = known.c_next.result in
+    let cp_lt : c_prev < length self.chunks = grind (known.if-c_next-eq0.branch, there, phys_eq, k_eq, ge2) in
+    let cn_lt : c_next < length self.chunks = grind (there, phys_eq, k_eq, ge2) in
+    let ne : c_prev ≢ c_next = grind (known.if-c_next-eq0.branch, there, phys_eq, k_eq, ge2) in
+    let (d_ch, got_d, l_d) = all64_at self.chunks c_prev all cp_lt in
+    let (t_ch, got_t, l_t) = all64_at self.chunks c_next all cn_lt in
+    let d_is : (known.match-get_mut.dropped ≡ d_ch) × (known.borrow-deref_mut.new ≡ set self.chunks c_prev []) =
+        elim known.match-get_mut.branch [
+          | inl way ↦ grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-Some.is, got_d, way.replace-dropped.ensures, way.new.ensures.value, way.dropped-is)
+          | inr way ↦ absurd (grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-None.is, got_d)) ] in
+    let got_t' : get_elem? known.borrow-deref_mut.new c_next ≡ Some t_ch = rw d_is.1 (get_set_ne self.chunks c_prev c_next [] ne ∙ got_t) in
+    let mid2 : (t' : List generics.T.Value) × (known.borrow-deref_mut-2.new ≡ set known.borrow-deref_mut.new c_next t') × (length t' ≡ 64) =
+        elim known.after-match-get_mut.branch [
+          | inl way ↦
+              let (t0, eq_m) : (way.in-Some-get_mut.field-0.old ≡ t_ch) × (known.borrow-deref_mut-2.new ≡ set known.borrow-deref_mut.new c_next way.in-Some-get_mut.field-0.new) = grind (known.deref_mut-2.ensures, known.get_mut-2.ensures.value, way.in-Some-get_mut.is, got_t') in
+              (way.in-Some-get_mut.field-0.new, eq_m, way.swap_prefix.ensures.value.1 ∙ ap length t0 ∙ l_t)
+          | inr way ↦ absurd (grind (known.deref_mut-2.ensures, known.get_mut-2.ensures.value, way.in-None-get_mut.is, got_t')) ] in
+    let (t', eq_m2, lt') = mid2 in
+    let rem = known.remove_chunk.ensures.value in
+    let new_all : AllSixtyFour known.borrow-remove_chunk-2.new =
+        all64_from_elem known.borrow-remove_chunk-2.new (λ i ilt.
+            let ilt_k : i < k = omega (ilt, rem.0, known.len-k.ensures.value) in
+            dec_lt i c_prev
+                (λ lt.
+                    let g_rem : get_elem? known.borrow-remove_chunk-2.new i ≡ get_elem? known.borrow-deref_mut-2.new i = rem.1 i lt in
+                    dec_eq i c_next
+                        (λ eq. (t', g_rem ∙ ap (λ l. get_elem? l i) eq_m2 ∙ rw eq (get_set_same known.borrow-deref_mut.new c_next t' (rw d_is.1 (omega (length-set self.chunks c_prev [], cn_lt)))), lt'))
+                        (λ ne_n. let (ch, g, l) = all64_at self.chunks i all omega in
+                                 (ch, g_rem ∙ ap (λ l. get_elem? l i) eq_m2 ∙ get_set_ne known.borrow-deref_mut.new c_next i t' (λ e. ne_n (sym e)) ∙ ap (λ l. get_elem? l i) d_is.1 ∙ get_set_ne self.chunks c_prev i [] (λ e. absurd omega) ∙ g, l)))
+                (λ ge.
+                    let g_rem : get_elem? known.borrow-remove_chunk-2.new i ≡ get_elem? known.borrow-deref_mut-2.new (i + 1) = rem.2 i ge (omega (ilt_k, known.len-k.ensures.value)) in
+                    dec_eq (i + 1) c_next
+                        (λ eq. (t', g_rem ∙ ap (λ l. get_elem? l (i + 1)) eq_m2 ∙ rw eq (get_set_same known.borrow-deref_mut.new c_next t' (rw d_is.1 (omega (length-set self.chunks c_prev [], cn_lt)))), lt'))
+                        (λ ne_n. let (ch, g, l) = all64_at self.chunks (i + 1) all (omega (ilt_k, k_eq)) in
+                                 (ch, g_rem ∙ ap (λ l. get_elem? l (i + 1)) eq_m2 ∙ get_set_ne known.borrow-deref_mut.new c_next (i + 1) t' (λ e. ne_n (sym e)) ∙ ap (λ l. get_elem? l (i + 1)) d_is.1 ∙ get_set_ne self.chunks c_prev (i + 1) [] (λ e. absurd omega) ∙ g, l)))) in
+    let old_cc : chunk_count known.args.old_capacity ≡ k = grind (known.requires, known.len-k.ensures.value) in
+    let new_len : length known.borrow-remove_chunk-2.new ≡ k = rem.0 ∙ sym known.len-k.ensures.value in
+    let (lo_old, hi_old) = chunk_count_bounds known.args.old_capacity k (omega (known.requires)) old_cc in
+    let old_lt_cap : known.args.old_capacity < self.capacity = grind (known.requires, self.is) in
+    let len_le_old : length known.args.self.old.items ≤ known.args.old_capacity = grind (known.requires, self.is) in
+    let bound_old : known.args.old_capacity ≤ MAX_CHUNKED_CAP = omega (old_lt_cap, shape_bound self.chunks self.capacity sh) in
+    let (sh', phys') = shape_from_all64 known.borrow-remove_chunk-2.new known.args.old_capacity new_all (omega (known.requires, old_cc, new_len)) (grind (known.requires)) (omega (lo_old, new_len)) (omega (hi_old, new_len)) bound_old in
+    let wl = window_len self.chunks self.capacity self.head self.len sh there (omega (fits, shape_cap_le_phys self.chunks self.capacity sh)) in
+    let new_head_in : known.if-c_next-gt0.self-head < phys_cap known.borrow-remove_chunk-2.new =
+        grind (known.if-c_next-gt0.branch, phys', new_len, phys_eq, there, k_eq, ge2) in
+    record { round = (sh', omega (wl, ap (λ r. length r.items) self.is, len_le_old), inl new_head_in) }
+
+pub chunks-impl-ChunkedRing-T-shrink_chunk-returns {𝓁} : chunks-impl-ChunkedRing-T-shrink_chunk-returns-goal {𝓁}
+chunks-impl-ChunkedRing-T-shrink_chunk-returns generics known =
+    let self = known.fields_of-self in
+    let (sh, fits, there) = known.invariant_of-self.round in
+    let (all, phys_eq, ge2) = shape_ge2 self.chunks self.capacity sh (grind (known.requires, self.is)) in
+    let k = known.len-k.result in
+    let k_eq : length self.chunks ≡ k + 1 = shape_chunk_count self.chunks self.capacity sh ∙ sym (grind (known.requires, self.is, known.len-k.ensures.value)) in
+    let c_prev = known.if-c_next-eq0.c_prev in
+    let c_next = known.c_next.result in
+    let r = known.r.result in
+    let cp_lt : c_prev < length self.chunks = grind (known.if-c_next-eq0.branch, there, phys_eq, k_eq, ge2) in
+    let cn_lt : c_next < length self.chunks = grind (there, phys_eq, k_eq, ge2) in
+    let ne : c_prev ≢ c_next = grind (known.if-c_next-eq0.branch, there, phys_eq, k_eq, ge2) in
+    let (d_ch, got_d, l_d) = all64_at self.chunks c_prev all cp_lt in
+    let (t_ch, got_t, l_t) = all64_at self.chunks c_next all cn_lt in
+    let d_is : (known.match-get_mut.dropped ≡ d_ch) × (known.borrow-deref_mut.new ≡ set self.chunks c_prev []) =
+        elim known.match-get_mut.branch [
+          | inl way ↦ grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-Some.is, got_d, way.replace-dropped.ensures, way.new.ensures.value, way.dropped-is)
+          | inr way ↦ absurd (grind (known.deref_mut.ensures, known.get_mut.ensures.value, way.in-None.is, got_d)) ] in
+    let got_t' : get_elem? known.borrow-deref_mut.new c_next ≡ Some t_ch = rw d_is.1 (get_set_ne self.chunks c_prev c_next [] ne ∙ got_t) in
+    let mid2 : (t' : List generics.T.Value) × (known.borrow-deref_mut-2.new ≡ set known.borrow-deref_mut.new c_next t') × (length t' ≡ 64)
+        × ((j : ℕ) → j < r → get_elem? t' j ≡ get_elem? d_ch j)
+        × ((j : ℕ) → r ≤ j → get_elem? t' j ≡ get_elem? t_ch j) =
+        elim known.after-match-get_mut.branch [
+          | inl way ↦
+              let (t0, eq_m) : (way.in-Some-get_mut.field-0.old ≡ t_ch) × (known.borrow-deref_mut-2.new ≡ set known.borrow-deref_mut.new c_next way.in-Some-get_mut.field-0.new) = grind (known.deref_mut-2.ensures, known.get_mut-2.ensures.value, way.in-Some-get_mut.is, got_t') in
+              (way.in-Some-get_mut.field-0.new, eq_m, way.swap_prefix.ensures.value.1 ∙ ap length t0 ∙ l_t,
+               λ j jlt. way.swap_prefix.ensures.value.3 j jlt ∙ ap (λ l. get_elem? l j) d_is.0,
+               λ j jge. way.swap_prefix.ensures.value.5 j jge ∙ ap (λ l. get_elem? l j) t0)
+          | inr way ↦ absurd (grind (known.deref_mut-2.ensures, known.get_mut-2.ensures.value, way.in-None-get_mut.is, got_t')) ] in
+    let (t', eq_m2, lt', t_lt, t_ge) = mid2 in
+    let new_chunks = known.borrow-remove_chunk-2.new in
+    let new_head = known.if-c_next-gt0.self-head in
+    let rem = known.remove_chunk.ensures.value in
+    let new_len : length new_chunks ≡ k = rem.0 ∙ sym known.len-k.ensures.value in
+    let old_cc : chunk_count known.args.old_capacity ≡ k = grind (known.requires, known.len-k.ensures.value) in
+    let new_all : AllSixtyFour new_chunks =
+        all64_from_elem new_chunks (λ i ilt.
+            let ilt_k : i < k = omega (ilt, new_len) in
+            dec_lt i c_prev
+                (λ lt.
+                    let g_rem : get_elem? new_chunks i ≡ get_elem? known.borrow-deref_mut-2.new i = rem.1 i lt in
+                    dec_eq i c_next
+                        (λ eq. (t', g_rem ∙ ap (λ l. get_elem? l i) eq_m2 ∙ rw eq (get_set_same known.borrow-deref_mut.new c_next t' (rw d_is.1 (omega (length-set self.chunks c_prev [], cn_lt)))), lt'))
+                        (λ ne_n. let (ch, g, l) = all64_at self.chunks i all omega in
+                                 (ch, g_rem ∙ ap (λ l. get_elem? l i) eq_m2 ∙ get_set_ne known.borrow-deref_mut.new c_next i t' (λ e. ne_n (sym e)) ∙ ap (λ l. get_elem? l i) d_is.1 ∙ get_set_ne self.chunks c_prev i [] (λ e. absurd omega) ∙ g, l)))
+                (λ ge.
+                    let g_rem : get_elem? new_chunks i ≡ get_elem? known.borrow-deref_mut-2.new (i + 1) = rem.2 i ge (omega (ilt_k, known.len-k.ensures.value)) in
+                    dec_eq (i + 1) c_next
+                        (λ eq. (t', g_rem ∙ ap (λ l. get_elem? l (i + 1)) eq_m2 ∙ rw eq (get_set_same known.borrow-deref_mut.new c_next t' (rw d_is.1 (omega (length-set self.chunks c_prev [], cn_lt)))), lt'))
+                        (λ ne_n. let (ch, g, l) = all64_at self.chunks (i + 1) all (omega (ilt_k, k_eq)) in
+                                 (ch, g_rem ∙ ap (λ l. get_elem? l (i + 1)) eq_m2 ∙ get_set_ne known.borrow-deref_mut.new c_next (i + 1) t' (λ e. ne_n (sym e)) ∙ ap (λ l. get_elem? l (i + 1)) d_is.1 ∙ get_set_ne self.chunks c_prev (i + 1) [] (λ e. absurd omega) ∙ g, l)))) in
+    let (lo_old, hi_old) = chunk_count_bounds known.args.old_capacity k (omega (known.requires)) old_cc in
+    let old_lt_cap : known.args.old_capacity < self.capacity = grind (known.requires, self.is) in
+    let len_le_old : length known.args.self.old.items ≤ known.args.old_capacity = grind (known.requires, self.is) in
+    let bound_old : known.args.old_capacity ≤ MAX_CHUNKED_CAP = omega (old_lt_cap, shape_bound self.chunks self.capacity sh) in
+    let (sh', phys_len) = shape_from_all64 new_chunks known.args.old_capacity new_all (omega (known.requires, old_cc, new_len)) (grind (known.requires)) (omega (lo_old, new_len)) (omega (hi_old, new_len)) bound_old in
+    let phys' : phys_cap new_chunks ≡ k * 64 = phys_len ∙ ap (λ n. n * 64) new_len in
+    let new_head_in : new_head < phys_cap new_chunks = grind (known.if-c_next-gt0.branch, phys', new_len, phys_eq, there, k_eq, ge2) in
+    let wl = window_len self.chunks self.capacity self.head self.len sh there (omega (fits, shape_cap_le_phys self.chunks self.capacity sh)) in
+    let len_le_k64 : self.len ≤ k * 64 = omega (wl, ap (λ r. length r.items) self.is, len_le_old, hi_old) in
+    let get_t_new : get_elem? new_chunks (if_gt0 c_next) ≡ Some t' =
+        dec_eq c_next 0
+            (λ z.
+                let cp_is : c_prev ≡ k = grind (known.if-c_next-eq0.branch, z) in
+                let gt0_z : if_gt0 c_next ≡ 0 = ap if_gt0 z in
+                let at0 : get_elem? new_chunks 0 ≡ Some t' =
+                    rem.1 0 (omega (cp_is, ge2, k_eq)) ∙ ap (λ l. get_elem? l 0) eq_m2 ∙ ap (λ n. get_elem? (set known.borrow-deref_mut.new c_next t') n) (sym z) ∙ get_set_same known.borrow-deref_mut.new c_next t' (rw d_is.1 (omega (length-set self.chunks c_prev [], cn_lt))) in
+                subst (λ x. get_elem? new_chunks x ≡ Some t') (sym gt0_z) at0)
+            (λ nz.
+                let cp_is : c_prev ≡ c_next - 1 = grind (known.if-c_next-eq0.branch, nz) in
+                let gt0_is : if_gt0 c_next ≡ c_next - 1 = dec_pred c_next nz in
+                let atp : get_elem? new_chunks (c_next - 1) ≡ Some t' =
+                    rem.2 (c_next - 1) (omega (cp_is)) (omega (k_eq, known.len-k.ensures.value, cn_lt, nz)) ∙ ap (λ n. get_elem? known.borrow-deref_mut-2.new n) (omega (nz)) ∙ ap (λ l. get_elem? l c_next) eq_m2 ∙ get_set_same known.borrow-deref_mut.new c_next t' (rw d_is.1 (omega (length-set self.chunks c_prev [], cn_lt))) in
+                subst (λ x. get_elem? new_chunks x ≡ Some t') (sym gt0_is) atp) in
+    let pw : (i : ℕ) → i < self.len → slot_at new_chunks (place (phys_cap new_chunks) new_head i) ≡ slot_at self.chunks (place (phys_cap self.chunks) self.head i) =
+        λ i ilt.
+        let p_old = place (phys_cap self.chunks) self.head i in
+        let p_new = place (phys_cap new_chunks) new_head i in
+        let q_old = p_old / 64 in
+        let rem_old = p_old % 64 in
+        let q_new = p_new / 64 in
+        let rem_new = p_new % 64 in
+        let rem_eq : rem_new ≡ rem_old = grind (known.if-c_next-gt0.branch, phys_eq, phys', k_eq, len_le_k64, ilt) in
+        dec_eq q_old c_prev
+            (λ qeq.
+                let rlt : rem_old < r = grind (known.if-c_next-eq0.branch, known.if-c_next-gt0.branch, phys_eq, phys', k_eq, len_le_k64, ilt, qeq) in
+                let qn : q_new ≡ if_gt0 c_next = grind (known.if-c_next-eq0.branch, known.if-c_next-gt0.branch, phys_eq, phys', k_eq, len_le_k64, ilt, qeq) in
+                let ch_new : get_elem? new_chunks q_new ≡ Some t' = rw qn get_t_new in
+                let ch_old : get_elem? self.chunks q_old ≡ Some d_ch = rw qeq got_d in
+                rw (ch_new, ch_old, rem_eq) (t_lt rem_old rlt))
+            (λ qne_p. dec_eq q_old c_next
+                (λ qeq.
+                    let rge : r ≤ rem_old = grind (known.if-c_next-eq0.branch, known.if-c_next-gt0.branch, phys_eq, phys', k_eq, len_le_k64, ilt, qeq) in
+                    let qn : q_new ≡ if_gt0 c_next = grind (known.if-c_next-eq0.branch, known.if-c_next-gt0.branch, phys_eq, phys', k_eq, len_le_k64, ilt, qeq) in
+                    let ch_new : get_elem? new_chunks q_new ≡ Some t' = rw qn get_t_new in
+                    let ch_old : get_elem? self.chunks q_old ≡ Some t_ch = rw qeq got_t in
+                    rw (ch_new, ch_old, rem_eq) (t_ge rem_old rge))
+                (λ qne_n. dec_lt q_old c_prev
+                    (λ qlt.
+                        let qn : q_new ≡ q_old = grind (known.if-c_next-eq0.branch, known.if-c_next-gt0.branch, phys_eq, phys', k_eq, len_le_k64, ilt, qlt) in
+                        let ch_new : get_elem? new_chunks q_new ≡ get_elem? self.chunks q_old =
+                            rw qn (rem.1 q_old qlt ∙ ap (λ l. get_elem? l q_old) eq_m2 ∙ get_set_ne known.borrow-deref_mut.new c_next q_old t' (λ e. qne_n (sym e)) ∙ ap (λ l. get_elem? l q_old) d_is.1 ∙ get_set_ne self.chunks c_prev q_old [] (λ e. qne_p (sym e))) in
+                        rw (ch_new, rem_eq) refl)
+                    (λ qge.
+                        let qn : q_new ≡ q_old - 1 = grind (known.if-c_next-eq0.branch, known.if-c_next-gt0.branch, phys_eq, phys', k_eq, len_le_k64, ilt, qge, qne_p) in
+                        let q_lt : q_old - 1 < length known.args.old_table = grind (phys_eq, k_eq, qge, qne_p, known.len-k.ensures.value, ilt) in
+                        let ch_new : get_elem? new_chunks q_new ≡ get_elem? self.chunks q_old =
+                            rw qn (rem.2 (q_old - 1) omega q_lt ∙ ap (λ n. get_elem? known.borrow-deref_mut-2.new n) (omega (qge, qne_p)) ∙ ap (λ l. get_elem? l q_old) eq_m2 ∙ get_set_ne known.borrow-deref_mut.new c_next q_old t' (λ e. qne_n (sym e)) ∙ ap (λ l. get_elem? l q_old) d_is.1 ∙ get_set_ne self.chunks c_prev q_old [] (λ e. qne_p (sym e))) in
+                        rw (ch_new, rem_eq) refl))) in
+    let win_same : window new_chunks new_head self.len ≡ window self.chunks self.head self.len =
+        window_eq new_chunks self.chunks known.args.old_capacity self.capacity new_head self.head self.len sh' sh
+            (inl new_head_in) there (omega (len_le_k64, phys')) (omega (fits, shape_cap_le_phys self.chunks self.capacity sh)) pw in
+    let tk = take_short known.args.old_capacity (window self.chunks self.head self.len) (omega (wl, ap (λ r. length r.items) self.is, len_le_old)) in
+    grind (auto, self.is, win_same, tk)
+  where
+    dec_pred : (n : ℕ) → n ≢ 0 → if_gt0 n ≡ n - 1
+    dec_pred zero bad = absurd (bad refl)
+    dec_pred (suc m) _ = omega

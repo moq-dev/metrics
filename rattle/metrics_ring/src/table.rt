@@ -30,7 +30,7 @@ pub struct Tombstones;
 
 /// A series that went after a cumulative stream was counted. If the stream comes back, its lifetime isn't new.
 #[derive(Copy, Clone, Drop)]
-struct Tombstone {
+pub(crate) struct Tombstone {
     last_ms: u64,
 }
 
@@ -63,7 +63,7 @@ pub struct HotRing {
     pub(crate) symbols: SymbolPool,
     pub(crate) deltas: Deltas,
     emitters: Slab<Emitters, Emitter>,
-    tombstones: Slab<Tombstones, Tombstone>,
+    pub(crate) tombstones: Slab<Tombstones, Tombstone>,
     /// The latest time in a tombstone that had to go. A stream that started before may be one that was counted.
     forgotten_ms: Option<u64>,
     /// Grows with each batch, so that a series says whether the current one changed it.
@@ -86,7 +86,7 @@ pub struct HotRing {
 /// A contract sees every table, and that what is flushed is sealed, and what is sealed was stored.
 impl Model for HotRing {
     ghost Value = {
-        specs.parts.State (types.tables-Tables specs.parts.RingParts specs.slab.Of) core_types.hash-SeededState types.limits-Stats types.table-Evicted (specs.parts.PoolParts types.symbol-Entry)
+        specs.parts.State (types.tables-Tables specs.parts.RingParts specs.points.PointsModel specs.slab.Of) core_types.hash-SeededState types.limits-Stats types.table-Evicted (specs.parts.PoolParts types.symbol-Entry)
             (types.delta-Deltas specs.parts.RingParts) (specs.parts.SlabParts (types.slab-Entry types.emitter-Emitter))
             (specs.parts.SlabParts (types.slab-Entry types.table-Tombstone))
     };
@@ -390,6 +390,15 @@ impl HotRing {
         self.emitters.touch(slot);
     }
 
+    fn reserve_emitter(&mut self, emitter_id: u64) -> Result<(), BackpressureReason>
+        ensures { self.new ≡ self.old }
+    {
+        if self.emitter(emitter_id).is_some() { return Ok(()); }
+        if self.emitters.is_full() { return Err(BackpressureReason::EmitterTableFull); }
+        if !self.emitters.reserve(1) { return Err(BackpressureReason::AllocationFailed); }
+        Ok(())
+    }
+
     fn apply_batch(&mut self, source: &Source, batch: &Batch) -> Result<CommitSummary, BackpressureReason>
         requires { specs.PermittedBatch source.now.grant source.now.role batch.now.groups batch.now.events }
         ensures learned {
@@ -402,6 +411,7 @@ impl HotRing {
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         // The slot is taken first, so that a batch that counts is always remembered.
+        self.reserve_emitter(source.emitter_id)?;
         let Some((sender, is_new)) = self.welcome(source.emitter_id, batch.run_id(), batch.batch_id()) else { return Err(BackpressureReason::EmitterTableFull); };
         self.batch = self.batch.saturating_add(1);
         let mut log = Journal::new();
@@ -494,7 +504,7 @@ impl HotRing {
             Op::Pushed(id, delta) => self.tables.revert(id, Op::Pushed(id, delta)),
             Op::Popped(id, point, histogram) => self.tables.revert(id, Op::Popped(id, point, histogram)),
             Op::Joined(id, index, value, buckets, delta) => self.tables.revert(id, Op::Joined(id, index, value, buckets, delta)),
-            Op::Grown(id, points, histograms, bytes) => self.tables.revert(id, Op::Grown(id, points, histograms, bytes)),
+            Op::Grown(id, growth, bytes) => self.tables.revert(id, Op::Grown(id, growth, bytes)),
         }
     }
 
@@ -700,7 +710,7 @@ impl HotRing {
         let key = self.series_key(id);
         let origin = self.tables.series_of(id).and_then(|series| self.origin(series.node));
         let Some(series) = self.remove(id) else { return; };
-        if !series.state.is_used && series.state.last.is_none() && series.last_histogram.is_none() { return; }
+        if !series.state.is_used && series.state.last.is_none() && series.last_histogram().is_none() { return; }
         if let (Some(key), Some(origin), true) = (key, origin, series.state.is_used) {
             let cursor = series.points.get(series.points.len().saturating_sub(1)).map_or(0, |point| point.cursor);
             self.deltas.publish(IngestDelta::SeriesEvicted { series: key, origin, cursor });
@@ -797,7 +807,7 @@ impl HotRing {
         let snapshot = if let Some(buckets) = buckets {
             // Rebase replaces the previous snapshot. It refunds those buckets before
             // charging the new ones, and rollback restores them in the opposite order.
-            let credit = found.and_then(|id| self.tables.series_of(id)).map_or(0, |series| adapter::heap_of(&series.last_histogram));
+            let credit = found.and_then(|id| self.tables.series_of(id)).map_or(0, |series| adapter::heap_of_ref(series.last_histogram()));
             if self.tables.budget.left().saturating_add(credit) < adapter::heap_bytes(buckets) {
                 self.forget_seed(last_ms);
                 return Err(RingError::Limit);
@@ -809,7 +819,7 @@ impl HotRing {
         match seated {
             Ok(id) => {
                 let series = self.tables.series_of(id).ok_or(RingError::InvalidKind)?;
-                let old = match &series.last_histogram {
+                let old = match series.last_histogram() {
                     Some(old) => Some(adapter::copy(old).map_err(|_| RingError::AllocationFailed)?),
                     None => None,
                 };
@@ -925,7 +935,10 @@ impl Window {
             None => match ring.emitter(source.emitter_id).and_then(|at| ring.emitters.get(at)) {
                 Some(sender) => *sender,
                 None if ring.emitters.is_full() => return IngestOutcome::Backpressure(BackpressureReason::EmitterTableFull),
-                None => Emitter::new(source.emitter_id, ring.now_ms, batch.run_id(), batch.batch_id()),
+                None => {
+                    if !ring.emitters.reserve(1) { return IngestOutcome::Backpressure(BackpressureReason::AllocationFailed); }
+                    Emitter::new(source.emitter_id, ring.now_ms, batch.run_id(), batch.batch_id())
+                }
             },
         };
         match sender.knows(batch.run_id(), batch.batch_id()) {

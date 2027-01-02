@@ -1,0 +1,387 @@
+//! A chunked circular buffer without per-slot `Option` wrappers or power-of-two doubling past 64 slots.
+
+ghost { from native.List use get_elem? };
+
+use std::marker::Model;
+
+/// Fixed chunk size once a series grows past the small inline phase.
+pub const CHUNK_LEN: usize = 64;
+/// Upper bound on chunked ring capacity (64M points/series), ensuring chunk byte math never overflows 32-bit `usize`.
+pub const MAX_CHUNKED_CAP: usize = 67_108_864;
+
+/// How many chunks back a ring of this logical capacity.
+pub fn chunk_count(capacity: usize) -> usize
+    ensures { result ≡ specs.chunks.chunk_count capacity }
+{
+    if capacity == 0 { 0 } else { (capacity - 1) / CHUNK_LEN + 1 }
+}
+
+/// How many physical slots are allocated for a ring of this logical capacity.
+pub fn phys_of(capacity: usize) -> usize {
+    if capacity <= CHUNK_LEN { capacity } else { chunk_count(capacity).saturating_mul(CHUNK_LEN) }
+}
+
+/// Next capacity step: doubles up to 64, then adds one 64-slot chunk at a time, capped at `limit`.
+pub fn next_capacity(current: usize, limit: usize) -> usize
+    ensures { (result ≤ limit) × (current < 64 → result ≤ 64) × (64 ≤ current → result ≤ current + 64) }
+{
+    let next = if current < CHUNK_LEN {
+        current.saturating_mul(2).min(CHUNK_LEN)
+    } else {
+        current.saturating_add(CHUNK_LEN)
+    };
+    next.min(limit)
+}
+
+#[derive(Drop)]
+pub struct ChunkedRing<T> {
+    chunks: Vec<Vec<T>>,
+    head: usize,
+    len: usize,
+    capacity: usize,
+    ghost round: { specs.chunks.Round chunks head len capacity },
+}
+
+impl<T> Model for ChunkedRing<T> {
+    ghost Value = { specs.parts.RingParts T };
+    ghost ChunkedRing = { λ chunks head len capacity. record { capacity = capacity; items = specs.chunks.window chunks head len } };
+    ghost facts = { λ ring. length ring.items ≤ ring.capacity };
+}
+
+fn place(cap: usize, head: usize, index: usize) -> usize
+    requires { (head ≤ cap) × (index ≤ cap) }
+    ensures { result ≡ specs.ring.place cap head index }
+{
+    let end = cap - head;
+    if index < end { head + index } else { index - end }
+}
+
+fn swap_prefix<T>(a: &mut Vec<T>, b: &mut Vec<T>, count: usize)
+    requires { (count ≤ length a.old) × (count ≤ length b.old) }
+    ensures {
+        (length a.new ≡ length a.old) × (length b.new ≡ length b.old)
+        × ((i : ℕ) → i < count → get_elem? a.new i ≡ get_elem? b.old i)
+        × ((i : ℕ) → i < count → get_elem? b.new i ≡ get_elem? a.old i)
+        × ((i : ℕ) → count ≤ i → get_elem? a.new i ≡ get_elem? a.old i)
+        × ((i : ℕ) → count ≤ i → get_elem? b.new i ≡ get_elem? b.old i)
+    }
+{
+    for i in 0..count {
+        if let (Some(x), Some(y)) = (a.get_mut(i), b.get_mut(i)) {
+            std::mem::swap(x, y);
+        }
+    }
+}
+
+fn insert_chunk<T>(src: &mut Vec<Vec<T>>, dst: &mut Vec<Vec<T>>, at: usize, mut extra: Vec<T>) where T: Drop
+    requires { (at ≤ length src.old) × (length dst.old ≡ length src.old + 1) }
+    ensures {
+        (length src.new ≡ length src.old)
+        × (length dst.new ≡ length src.old + 1)
+        × ((i : ℕ) → i < at → get_elem? dst.new i ≡ get_elem? src.old i)
+        × (get_elem? dst.new at ≡ Some extra)
+        × ((i : ℕ) → at ≤ i → i < length src.old → get_elem? dst.new (i + 1) ≡ get_elem? src.old i)
+    }
+{
+    let total = src.len();
+    for i in 0..at {
+        if let (Some(x), Some(y)) = (src.get_mut(i), dst.get_mut(i)) {
+            std::mem::swap(x, y);
+        }
+    }
+    if let Some(slot) = dst.get_mut(at) {
+        std::mem::swap(slot, &mut extra);
+    }
+    for i in at..total {
+        if let (Some(x), Some(y)) = (src.get_mut(i), dst.get_mut(i + 1)) {
+            std::mem::swap(x, y);
+        }
+    }
+}
+
+fn remove_chunk<T>(src: &mut Vec<Vec<T>>, dst: &mut Vec<Vec<T>>, at: usize) where T: Drop
+    requires { (at ≤ length dst.old) × (length src.old ≡ length dst.old + 1) }
+    ensures {
+        (length dst.new ≡ length dst.old)
+        × ((i : ℕ) → i < at → get_elem? dst.new i ≡ get_elem? src.old i)
+        × ((i : ℕ) → at ≤ i → i < length dst.old → get_elem? dst.new i ≡ get_elem? src.old (i + 1))
+    }
+{
+    let total = dst.len();
+    for i in 0..at {
+        if let (Some(x), Some(y)) = (src.get_mut(i), dst.get_mut(i)) {
+            std::mem::swap(x, y);
+        }
+    }
+    for i in at..total {
+        if let (Some(x), Some(y)) = (src.get_mut(i + 1), dst.get_mut(i)) {
+            std::mem::swap(x, y);
+        }
+    }
+}
+
+fn phys_cap_of<T>(chunks: &Vec<Vec<T>>, capacity: usize) -> usize
+    requires { specs.chunks.Shape chunks.now capacity }
+    ensures { result ≡ specs.chunks.phys_cap chunks.now }
+{
+    if capacity <= CHUNK_LEN { capacity } else { chunks.len() * CHUNK_LEN }
+}
+
+impl<T> ChunkedRing<T> {
+    pub fn new() -> ChunkedRing<T>
+        ensures { (result.capacity ≡ 0) × (result.items ≡ []) }
+    { ChunkedRing { chunks: Vec::new(), head: 0, len: 0, capacity: 0 } }
+
+    /// Exact heap bytes allocated for a ring of this logical capacity.
+    pub fn bytes(capacity: usize) -> u64 {
+        if capacity == 0 { return 0; }
+        let headers = (chunk_count(capacity) as u64).saturating_mul(std::mem::size_of::<Vec<T>>() as u64);
+        let slots = (phys_of(capacity) as u64).saturating_mul(std::mem::size_of::<T>() as u64);
+        headers.saturating_add(slots)
+    }
+
+    /// Pre-allocates a chunk-header vector filled with empty vectors so `grow_chunk` and `shrink_chunk` never allocate.
+    pub fn table_buffer(count: usize) -> Option<Vec<Vec<T>>> where T: Drop
+        ensures { (table : _) → result ≡ Some table → length table ≡ count }
+    {
+        let mut table = Vec::new();
+        table.try_reserve_exact(count).ok()?;
+        for _ in 0..count { if table.try_push(Vec::new()).is_err() { return None; } }
+        Some(table)
+    }
+
+    /// Allocates a single chunk buffer for `Copy` slot types.
+    pub fn copy_buffer(capacity: usize, fill: T) -> Option<Vec<T>> where T: Copy + Drop
+        ensures { (slots : _) → result ≡ Some slots → length slots ≡ capacity }
+    {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(capacity).ok()?;
+        for _ in 0..capacity { if slots.try_push(fill).is_err() { return None; } }
+        Some(slots)
+    }
+
+    /// Wraps a small (`0 < len <= 64`) buffer in a 1-chunk ring.
+    pub fn from_small(slots: Vec<T>) -> Option<ChunkedRing<T>> where T: Drop
+        requires { (0 < length slots) × (length slots ≤ 64) }
+        ensures { (ring : _) → result ≡ Some ring → (ring.capacity ≡ length slots) × (ring.items ≡ []) }
+    {
+        let capacity = slots.len();
+        let mut chunks = Vec::new();
+        chunks.try_reserve_exact(1).ok()?;
+        if chunks.try_push(slots).is_err() { return None; }
+        Some(ChunkedRing { chunks, head: 0, len: 0, capacity })
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.items }
+    { self.len }
+
+    pub fn capacity(&self) -> usize
+        ensures { result ≡ self.now.capacity }
+    { self.capacity }
+
+    pub fn chunk_len(&self) -> usize
+        ensures { result ≡ specs.chunks.chunk_count self.now.capacity }
+    { self.chunks.len() }
+
+    pub fn is_full(&self) -> bool
+        ensures { result ≡ specs.ring.is_full self.now }
+    { self.len >= self.capacity }
+
+    pub fn get(&self, index: usize) -> Option<&T>
+        ensures { elim result [ Some value ↦ get_elem? self.now.items index ≡ Some value.now | None ↦ get_elem? self.now.items index ≡ None ] }
+    {
+        if index >= self.len { return None; }
+        let at = place(phys_cap_of(&self.chunks, self.capacity), self.head, index);
+        self.chunks.get(at / CHUNK_LEN)?.get(at % CHUNK_LEN)
+    }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T>
+        ensures {
+            elim result [
+              | Some value ↦ (get_elem? self.old.items index ≡ Some value.old) × (self.new ≡ specs.ring.written index value.new self.old)
+              | None ↦ (get_elem? self.old.items index ≡ None) × (self.new ≡ self.old)
+            ]
+        }
+    {
+        if index >= self.len { return None; }
+        let at = place(phys_cap_of(&self.chunks, self.capacity), self.head, index);
+        self.chunks.get_mut(at / CHUNK_LEN)?.get_mut(at % CHUNK_LEN)
+    }
+
+    pub fn push(&mut self, value: T) -> bool where T: Drop
+        ensures { self.new ≡ specs.ring.pushed value self.old }
+    {
+        if self.is_full() { return false; }
+        let at = place(phys_cap_of(&self.chunks, self.capacity), self.head, self.len);
+        if let Some(chunk) = self.chunks.get_mut(at / CHUNK_LEN) {
+            if let Some(slot) = chunk.get_mut(at % CHUNK_LEN) {
+                *slot = value;
+            }
+        }
+        self.len += 1;
+        true
+    }
+
+    pub fn pop(&mut self, blank: T) -> Option<T> where T: Drop
+        ensures { (result ≡ specs.ring.oldest self.old.items) × (self.new ≡ specs.ring.popped self.old) }
+    {
+        if self.len == 0 { return None; }
+        let at = self.head;
+        let phys = phys_cap_of(&self.chunks, self.capacity);
+        let value = match self.chunks.get_mut(at / CHUNK_LEN) {
+            Some(chunk) => match chunk.get_mut(at % CHUNK_LEN) {
+                Some(slot) => Some(std::mem::replace(slot, blank)),
+                None => None,
+            },
+            None => None,
+        };
+        let next = self.head + 1;
+        self.head = if next < phys { next } else { 0 };
+        self.len -= 1;
+        value
+    }
+
+    pub fn push_first(&mut self, value: T) -> bool where T: Drop
+        ensures { self.new ≡ specs.ring.pushed_first value self.old }
+    {
+        if self.is_full() { return false; }
+        let phys = phys_cap_of(&self.chunks, self.capacity);
+        let at = if self.head == 0 { phys - 1 } else { self.head - 1 };
+        if let Some(chunk) = self.chunks.get_mut(at / CHUNK_LEN) {
+            if let Some(slot) = chunk.get_mut(at % CHUNK_LEN) {
+                *slot = value;
+            }
+        }
+        self.head = at;
+        self.len += 1;
+        true
+    }
+
+    pub fn pop_last(&mut self, blank: T) -> Option<T> where T: Drop
+        ensures { (result ≡ specs.ring.newest self.old.items) × (self.new ≡ specs.ring.popped_last self.old) }
+    {
+        if self.len == 0 { return None; }
+        self.len -= 1;
+        let at = place(phys_cap_of(&self.chunks, self.capacity), self.head, self.len);
+        match self.chunks.get_mut(at / CHUNK_LEN) {
+            Some(chunk) => match chunk.get_mut(at % CHUNK_LEN) {
+                Some(slot) => Some(std::mem::replace(slot, blank)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Replaces the single small chunk (`0 < old <= 64`, `0 < new <= 64`) and returns the old one.
+    pub fn rehouse_small(&mut self, mut slots: Vec<T>, blank: T) -> Vec<T> where T: Copy + Drop
+        requires { (0 < length slots) × (length slots ≤ 64) × (0 < self.old.capacity) × (self.old.capacity ≤ 64) }
+        ensures { (self.new ≡ specs.ring.rehoused (length slots) self.old) × (length result ≡ self.old.capacity) }
+    {
+        let next_cap = slots.len();
+        let keep = self.len.min(next_cap);
+        for i in 0..keep {
+            if let Some(value) = self.pop(blank) {
+                if let Some(slot) = slots.get_mut(i) {
+                    *slot = value;
+                }
+            }
+        }
+        let old = match self.chunks.get_mut(0) {
+            Some(chunk) => std::mem::replace(chunk, slots),
+            None => slots,
+        };
+        self.head = 0;
+        self.len = keep;
+        self.capacity = next_cap;
+        old
+    }
+
+    /// Appends one 64-slot chunk when `self.capacity` is a positive multiple of 64.
+    pub fn grow_chunk(&mut self, new_capacity: usize, mut new_chunk: Vec<T>, mut new_table: Vec<Vec<T>>) -> Vec<Vec<T>> where T: Drop
+        requires {
+            (length new_chunk ≡ 64)
+            × (64 ≤ self.old.capacity)
+            × (self.old.capacity % 64 ≡ 0)
+            × (self.old.capacity < new_capacity)
+            × (new_capacity ≤ self.old.capacity + 64)
+            × (new_capacity ≤ specs.chunks.MAX_CHUNKED_CAP)
+            × (length new_table ≡ specs.chunks.chunk_count self.old.capacity + 1)
+        }
+        ensures { (self.new ≡ specs.ring.rehoused new_capacity self.old) × (length result ≡ specs.chunks.chunk_count self.old.capacity) }
+    {
+        let c = self.head / CHUNK_LEN;
+        let r = self.head % CHUNK_LEN;
+        if let Some(split) = self.chunks.get_mut(c) {
+            swap_prefix(split, &mut new_chunk, r);
+        }
+        insert_chunk(&mut self.chunks, &mut new_table, c, new_chunk);
+        let old_table = std::mem::replace(&mut self.chunks, new_table);
+        self.head = self.head + CHUNK_LEN;
+        self.capacity = new_capacity;
+        old_table
+    }
+
+    /// Undoes `grow_chunk`, removing one 64-slot chunk without allocating.
+    pub fn shrink_chunk(&mut self, old_capacity: usize, mut old_table: Vec<Vec<T>>) where T: Drop
+        requires {
+            (64 ≤ old_capacity)
+            × (old_capacity < self.old.capacity)
+            × (length self.old.items ≤ old_capacity)
+            × (specs.chunks.chunk_count old_capacity + 1 ≡ specs.chunks.chunk_count self.old.capacity)
+            × (length old_table ≡ specs.chunks.chunk_count old_capacity)
+        }
+        ensures { self.new ≡ specs.ring.rehoused old_capacity self.old }
+    {
+        let k = old_table.len();
+        let c_next = self.head / CHUNK_LEN;
+        let r = self.head % CHUNK_LEN;
+        let c_prev = if c_next == 0 { k } else { c_next - 1 };
+        let mut dropped = match self.chunks.get_mut(c_prev) {
+            Some(chunk) => std::mem::replace(chunk, Vec::new()),
+            None => Vec::new(),
+        };
+        if let Some(target) = self.chunks.get_mut(c_next) {
+            swap_prefix(&mut dropped, target, r);
+        }
+        remove_chunk(&mut self.chunks, &mut old_table, c_prev);
+        self.chunks = old_table;
+        if c_next > 0 { self.head = self.head - CHUNK_LEN; }
+        self.capacity = old_capacity;
+    }
+}
+
+/// Non-`Copy` constructors and small rehousing for `ChunkedRing<Option<T>>` (used by histogram side storage).
+impl<T> ChunkedRing<Option<T>> {
+    pub fn none_buffer(capacity: usize) -> Option<Vec<Option<T>>> where T: Drop
+        ensures { (slots : _) → result ≡ Some slots → length slots ≡ capacity }
+    {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(capacity).ok()?;
+        for _ in 0..capacity { if slots.try_push(None).is_err() { return None; } }
+        Some(slots)
+    }
+
+    pub fn rehouse_small_opt(&mut self, mut slots: Vec<Option<T>>) -> Vec<Option<T>> where T: Drop
+        requires { (0 < length slots) × (length slots ≤ 64) × (0 < self.old.capacity) × (self.old.capacity ≤ 64) }
+        ensures { (self.new ≡ specs.ring.rehoused (length slots) self.old) × (length result ≡ self.old.capacity) }
+    {
+        let next_cap = slots.len();
+        let keep = self.len.min(next_cap);
+        for i in 0..keep {
+            if let Some(value) = self.pop(None) {
+                if let Some(slot) = slots.get_mut(i) {
+                    *slot = value;
+                }
+            }
+        }
+        let old = match self.chunks.get_mut(0) {
+            Some(chunk) => std::mem::replace(chunk, slots),
+            None => slots,
+        };
+        self.head = 0;
+        self.len = keep;
+        self.capacity = next_cap;
+        old
+    }
+}

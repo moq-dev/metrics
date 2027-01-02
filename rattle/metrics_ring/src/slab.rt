@@ -154,10 +154,31 @@ fn empty<T>(entries: &mut Vec<Entry<T>>, index: u32) -> Option<(T, u64, u32)>
     Some((value, entry.tag, entry.chain))
 }
 
-/// The hash head of a tag.
+/// The smallest power of two at least `capacity`, capped at `1 << 31`.
+pub(crate) fn bucket_count(capacity: u32) -> usize
+    ensures { (shift : ℕ) × (result ≡ 2 ^ shift) × (result ≤ 2147483648) }
+{
+    let mut size: usize = 1;
+    for _ in 0u32..31 {
+        if size >= capacity as usize { break; }
+        size = size.saturating_mul(2);
+    }
+    size
+}
+
+fn grow_entries<T>(entries: &mut Vec<Entry<T>>, capacity: u32) -> bool
+    ensures { entries.new ≡ entries.old }
+{
+    if entries.len() < entries.capacity() { return true; }
+    let target = entries.capacity().saturating_mul(2).max(16).min(capacity as usize);
+    entries.try_reserve_exact(target.saturating_sub(entries.len())).is_ok()
+}
+
+/// The hash head of a tag, by power-of-two mask.
 fn head(heads: &Vec<u32>, tag: u64) -> usize
-    ensures { 0 < length heads.now → result ≡ tag % length heads.now }
-{ tag.checked_rem(heads.len() as u64).unwrap_or(0) as usize }
+    requires { (shift : ℕ) × (length heads.now ≡ 2 ^ shift) }
+    ensures { result ≡ tag % length heads.now }
+{ (tag & (heads.len().saturating_sub(1) as u64)) as usize }
 
 /// Links the slot in as the newest.
 fn link<T>(entries: &mut Vec<Entry<T>>, oldest: &mut u32, newest: &mut u32, index: u32)
@@ -195,18 +216,19 @@ impl<K, T> Slab<K, T> {
         ensures { (slab : _) → result ≡ Some slab → (slab.entries ≡ []) × (slab.capacity ≡ capacity) × (slab.len ≡ 0) }
     {
         if capacity == 0 || capacity == NONE { return None; }
+        let buckets = bucket_count(capacity);
         let mut heads = Vec::new();
-        heads.try_reserve_exact(capacity as usize).ok()?;
-        for _ in 0..capacity { heads.try_push(NONE).ok()?; }
-        let mut entries = Vec::new();
-        entries.try_reserve_exact(capacity as usize).ok()?;
+        heads.try_reserve_exact(buckets).ok()?;
+        for _ in 0..buckets { heads.try_push(NONE).ok()?; }
+        let entries = Vec::new();
         Some(Slab { heads, entries, capacity, len: 0, free: NONE, oldest: NONE, newest: NONE, of: PhantomData })
     }
 
-    /// What `new` allocates.
+    /// What a full slab allocates, including power-of-two hash heads.
     pub fn bytes(capacity: u32) -> u64 {
         let entry = std::mem::size_of::<Entry<T>>() as u64;
-        (capacity as u64).saturating_mul(entry.saturating_add(4))
+        let buckets = bucket_count(capacity) as u64;
+        (capacity as u64).saturating_mul(entry).saturating_add(buckets.saturating_mul(4))
     }
 
     pub fn len(&self) -> u32
@@ -215,6 +237,16 @@ impl<K, T> Slab<K, T> {
     pub fn is_full(&self) -> bool
         ensures { result ≡ leb self.now.capacity self.now.len }
     { self.len >= self.capacity }
+
+    /// Ensures room in `entries` for `more` additional new slots, capped at `capacity`.
+    pub fn reserve(&mut self, more: usize) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        let needed = self.entries.len().saturating_add(more).min(self.capacity as usize);
+        if needed <= self.entries.capacity() { return true; }
+        let target = self.entries.capacity().saturating_mul(2).max(16).max(needed).min(self.capacity as usize);
+        self.entries.try_reserve_exact(target.saturating_sub(self.entries.len())).is_ok()
+    }
 
     fn matching(&self, from: u32, tag: u64) -> Option<Slot<K>>
         ensures { elim result [ Some slot ↦ Some slot.index | None ↦ None ] ≡ specs.links.search (specs.slab.cells self.now.entries) self.now.capacity tag from }
@@ -353,6 +385,7 @@ impl<K, T> Slab<K, T> {
         } else {
             let Ok(index) = u32::try_from(self.entries.len()) else { return Err(Some(value)); };
             if index >= self.capacity { return Err(Some(value)); }
+            if !grow_entries(&mut self.entries, self.capacity) { return Err(Some(value)); }
             let entry = Entry { tag, generation: 0, chain, older: NONE, newer: NONE, next: NONE, previous: NONE, value: Some(value) };
             if let Err(entry) = self.entries.try_push(entry) { return Err(entry.value); }
             index

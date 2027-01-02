@@ -7,8 +7,8 @@ use crate::identity::{fold_widest, has_folded, next_fold, Identity, LabelValue, 
 use crate::journal::{Journal, Op};
 use crate::limits::DETAIL_TEXT_BYTES;
 use crate::prefix::{segment_end, text_bytes, PrefixSlot};
-use crate::ring::Ring;
-use crate::series::{first_capacity, ring_bytes, ExactSeries, OverflowSeries, Point, Series, SeriesId};
+use crate::points::PointRing;
+use crate::series::{first_capacity, ring_bytes, ExactSeries, HistSide, OverflowSeries, Series, SeriesId};
 use crate::seed::SeededState;
 use crate::slab::Slot;
 use crate::symbol::{Sym, SymbolPool};
@@ -284,6 +284,7 @@ impl HotRing {
         let bytes = self.first_bytes(identity);
         if self.tables.exact.is_full() || self.tables.budget.left() < bytes { self.reclaim(false, bytes); }
         if self.tables.exact.is_full() { return Err(Refusal::Cardinality); }
+        if !self.reserve_series(false, identity.kind.is_cumulative()) { return Err(Refusal::Allocation); }
         match self.make(log, node, tag, identity, false) {
             // There is a slot for the series, so it is the texts that have none.
             Err(Refusal::Cardinality) => if self.find_room(identity)? { self.make(log, node, tag, identity, false) } else { Err(Refusal::Cardinality) },
@@ -358,7 +359,7 @@ impl HotRing {
     fn first_bytes(&self, identity: &Identity<'_>) -> u64 {
         let capacity = first_capacity(&self.tables.limits, identity.class != SeriesClass::Exact);
         let labels = (identity.labels.len() as u64).saturating_mul(std::mem::size_of::<StoredLabel>() as u64);
-        labels.saturating_add(ring_bytes(capacity, identity.kind.is_histogram()))
+        labels.saturating_add(ring_bytes(capacity, identity.kind.is_histogram(), 0, 0))
     }
 
     fn is_at(&self, node: PrefixSlot, scope: &str) -> bool
@@ -379,8 +380,9 @@ impl HotRing {
         let is_overflow = identity.class != SeriesClass::Exact;
         let capacity = first_capacity(&self.tables.limits, is_overflow);
         let has_histograms = identity.kind.is_histogram();
-        let points = Ring::<Point>::housed(capacity).ok_or(Refusal::Allocation)?;
-        let histograms = Ring::<Option<ExpHistogram>>::housed(if has_histograms { capacity } else { 0 }).ok_or(Refusal::Allocation)?;
+        // Whatever starts or times its first point has, a catch-all has room for it.
+        let points = PointRing::housed(identity.kind, capacity, is_floor as usize).ok_or(Refusal::Allocation)?;
+        let histograms = HistSide::for_kind(has_histograms, capacity)?;
         let mut labels = Vec::new();
         labels.try_reserve_exact(identity.labels.len()).map_err(|_| Refusal::Allocation)?;
         let bytes = if is_floor { 0 } else { self.first_bytes(identity) };
@@ -389,7 +391,7 @@ impl HotRing {
         let mut series = Series::new(node, identity.class, name.ok_or(Refusal::Cardinality)?, labels, identity.kind, self.now_ms, points, histograms);
         series.is_floor = is_floor;
         series.batch = self.batch;
-        series.ring_bytes = if is_floor { 0 } else { ring_bytes(capacity, has_histograms) };
+        series.ring_bytes = if is_floor { 0 } else { ring_bytes(capacity, has_histograms, 0, 0) };
         series.identity_bytes = bytes.saturating_sub(series.ring_bytes);
         if !intern_labels(&mut self.symbols, &self.seeds, identity, &mut series.labels) { release_series(&mut self.symbols, &series); return Err(Refusal::Cardinality); }
         let id = match self.tables.link(tag, series) {
@@ -492,6 +494,7 @@ impl HotRing {
         }
         let count = self.tables.prefixes.get(tenant).map_or(0, |prefix| prefix.floors);
         if count >= self.tables.limits.of.max_overflow_names { return Err(Refusal::Cardinality); }
+        if !self.reserve_series(true, false) { return Err(Refusal::Allocation); }
         match self.make(log, tenant, tag, &identity, true)? { SeriesId::Overflow(at) => Ok(at), SeriesId::Exact(_) => Err(Refusal::Cardinality) }
     }
 
@@ -512,6 +515,7 @@ impl HotRing {
         if count as u64 >= eighths(self.tables.limits.of.max_prefix_detail, share) { return Ok(None); }
         if self.tables.detail as u64 >= eighths(self.tables.limits.of.max_detail_series, share) { return Ok(None); }
         if identity.text_len() > DETAIL_TEXT_BYTES { return Ok(None); }
+        if !self.reserve_series(true, false) { return Err(Refusal::Allocation); }
         match self.make(log, node, tag, &identity, false) {
             Ok(id) => Ok(Some(id)),
             // For memory the whole batch waits.
@@ -538,6 +542,17 @@ impl HotRing {
             if is_over && is_enough && (frees_prefix || !needs_prefix) { self.evict(SeriesId::Exact(index)); return; }
             at = self.tables.exact.newer(index);
         }
+    }
+
+    fn reserve_series(&mut self, is_overflow: bool, is_cumulative: bool) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        if !self.tables.reserve_series(is_overflow) { return false; }
+        if !is_overflow && is_cumulative {
+            let target = (self.tables.exact.len() as usize).saturating_add(1);
+            if !self.tombstones.reserve(target) { return false; }
+        }
+        true
     }
 
     /// Frees a series and its place in the prefix. The caller decides what to remember of it.

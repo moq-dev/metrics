@@ -1,0 +1,882 @@
+-- Proofs for typed compact `PointRing` storage.
+from RattleGenerated.Prelude use ThisTarget
+mod Points ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.metrics_core.specs.Lemmas.Signed use unzigzag-zigzag, zigzag-small
+from RattleLanguage.Target use address_space
+from Rattle.metrics_ring.crate.needs use
+    points-decode_finite_bits-returns-goal,
+    points-rule_at-loop-low-init-goal,
+    points-rule_at-loop-low-preserved-goal,
+    points-rule_at-returns-goal,
+    points-find_extra_idx-loop-low-init-goal,
+    points-find_extra_idx-loop-low-preserved-goal,
+    points-find_extra_idx-returns-goal,
+    points-impl-PointRing-last_rule-returns-goal,
+    points-impl-PointRing-needs_start-returns-goal,
+    points-impl-PointRing-needs_extra-returns-goal,
+    points-impl-PointRing-get-returns-then-index-len-goal,
+    points-impl-PointRing-get-find_extra_idx-requires-goal,
+    points-impl-PointRing-get-returns-in-Some-goal,
+    points-impl-PointRing-get-rule_at-rule-requires-goal,
+    points-impl-PointRing-get-returns-in_err-slot-goal,
+    points-impl-PointRing-get-returns-in_err-head-goal,
+    points-impl-PointRing-get-returns-goal,
+    points-impl-PointRing-rehouse_starts-invariant_of-self-goal,
+    points-impl-PointRing-rehouse_starts-returns-goal,
+    points-impl-PointRing-rehouse_extras-invariant_of-self-goal,
+    points-impl-PointRing-rehouse_extras-returns-goal
+from Rattle.metrics_ring.specs.Chunks use MAX_CHUNKED_CAP
+from Rattle.metrics_ring.specs.Parts use RingParts
+from Rattle.metrics_ring.specs.Points use
+    decode_all, decode_finite, decode_from, decode_kind, decode_nnf, decode_slot_at, decode_value,
+    encode_header, encode_slot20, extra_count, extras_list, find_extra, fits_compact,
+    header_cursor, header_kind, header_ts, is_delta_kind, is_end_kind, is_end_value,
+    kind_code, last_rule, last_rule_of, MAX_CURSOR, MAX_TS, resolve_start, rle_count,
+    rule_at_offset, rule_eq, rule_of, slots_cap, slots_len, SlotsMatch, small_len, starts_runs,
+    U64_MOD, Valid, ValidPoint, ValidPoints, ValidValue, value_matches_kind, word_of_value, wrap_sub
+from Rattle.metrics_ring.specs.Series use histogrammed
+from Rattle.metrics_ring.crate.proofs.Circle use take_short
+from RattleGenerated.Prelude use Bool, cond, false, inl, inr, length, List, None, Option, Some, true, [], refl, ⊤, ◌++◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from std.Bool use not, ◌&&◌
+from std.Logic use ◌≢◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_elem?-eq-none, length-append, length-map, set, take
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use
+    points-Extra, points-Header, points-PointSlots, points-Slot20, points-StartRule, points-StartRun,
+    series-Point, series-PointKind, series-PointValue, series-StreamKind
+from Rattle.metrics_wire.types use model-CounterValue, model-GaugeValue
+
+-- ---- Basic helpers
+
+pub rule_eq_refl : (r : points-StartRule) → rule_eq r r ≡ true
+rule_eq_refl types.points-StartRule.None = refl
+rule_eq_refl (types.points-StartRule.Fixed a) = grind
+rule_eq_refl (types.points-StartRule.Window a) = grind
+
+pub rule_eq_true : (a b : points-StartRule) → rule_eq a b ≡ true → a ≡ b
+rule_eq_true types.points-StartRule.None types.points-StartRule.None _ = refl
+rule_eq_true (types.points-StartRule.Fixed a) (types.points-StartRule.Fixed b) is = grind is
+rule_eq_true (types.points-StartRule.Window a) (types.points-StartRule.Window b) is = grind is
+rule_eq_true types.points-StartRule.None (types.points-StartRule.Fixed _) bad = absurd (grind only bad)
+rule_eq_true types.points-StartRule.None (types.points-StartRule.Window _) bad = absurd (grind only bad)
+rule_eq_true (types.points-StartRule.Fixed _) types.points-StartRule.None bad = absurd (grind only bad)
+rule_eq_true (types.points-StartRule.Fixed _) (types.points-StartRule.Window _) bad = absurd (grind only bad)
+rule_eq_true (types.points-StartRule.Window _) types.points-StartRule.None bad = absurd (grind only bad)
+rule_eq_true (types.points-StartRule.Window _) (types.points-StartRule.Fixed _) bad = absurd (grind only bad)
+
+rule_eq_sym : (a b : points-StartRule) → rule_eq a b ≡ rule_eq b a
+rule_eq_sym types.points-StartRule.None types.points-StartRule.None = refl
+rule_eq_sym (types.points-StartRule.Fixed a) (types.points-StartRule.Fixed b) = grind
+rule_eq_sym (types.points-StartRule.Window a) (types.points-StartRule.Window b) = grind
+rule_eq_sym types.points-StartRule.None (types.points-StartRule.Fixed _) = refl
+rule_eq_sym types.points-StartRule.None (types.points-StartRule.Window _) = refl
+rule_eq_sym (types.points-StartRule.Fixed _) types.points-StartRule.None = refl
+rule_eq_sym (types.points-StartRule.Fixed _) (types.points-StartRule.Window _) = refl
+rule_eq_sym (types.points-StartRule.Window _) types.points-StartRule.None = refl
+rule_eq_sym (types.points-StartRule.Window _) (types.points-StartRule.Fixed _) = refl
+
+pub get_some : {A : Type 0} (xs : List A) (i : ℕ) → i < length xs → (v : A) × (get_elem? xs i ≡ Some v)
+get_some [] _ bad = absurd omega
+get_some (x ∷ _) zero _ = (x, refl)
+get_some (_ ∷ r) (suc i) l = get_some r i omega
+
+pub got_len : {A : Type 0} (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x → i < length l
+got_len [] _ _ bad = absurd (grind only bad)
+got_len (_ ∷ _) zero _ _ = omega
+got_len (_ ∷ r) (suc i) x is = omega (got_len r i x is)
+
+pow2_half : (k n : ℕ) → k < 2 ^ (suc n) → k / 2 < 2 ^ n
+pow2_half k n lt = omega lt
+
+pub starts_runs_len : (kind : series-StreamKind) (s1 s2 : ℕ) (prev : points-StartRule) (items : List series-Point)
+    → length (starts_runs kind s1 prev items) ≡ length (starts_runs kind s2 prev items)
+starts_runs_len _ _ _ _ [] = refl
+starts_runs_len kind s1 s2 prev (p ∷ rest) =
+    let r = rule_of kind p.timestamp_ms p.start_ms in
+    let rec = starts_runs_len kind ((s1 + 1) % U64_MOD) ((s2 + 1) % U64_MOD) r rest in
+    elim (rule_eq r prev) as (λ b. length (cond b (starts_runs kind ((s1 + 1) % U64_MOD) r rest) (record { seq = s1; rule = r } ∷ starts_runs kind ((s1 + 1) % U64_MOD) r rest))
+        ≡ length (cond b (starts_runs kind ((s2 + 1) % U64_MOD) r rest) (record { seq = s2; rule = r } ∷ starts_runs kind ((s2 + 1) % U64_MOD) r rest)))
+      [ true ↦ rec | false ↦ ap suc rec ]
+
+pub extras_list_len : (kind : series-StreamKind) (s1 s2 : ℕ) (items : List series-Point)
+    → length (extras_list kind s1 items) ≡ length (extras_list kind s2 items)
+extras_list_len _ _ _ [] = refl
+extras_list_len kind s1 s2 (p ∷ rest) =
+    let rec = extras_list_len kind ((s1 + 1) % U64_MOD) ((s2 + 1) % U64_MOD) rest in
+    elim (fits_compact kind p) as (λ b. length (cond b (extras_list kind ((s1 + 1) % U64_MOD) rest) (record { seq = s1; point = p } ∷ extras_list kind ((s1 + 1) % U64_MOD) rest))
+        ≡ length (cond b (extras_list kind ((s2 + 1) % U64_MOD) rest) (record { seq = s2; point = p } ∷ extras_list kind ((s2 + 1) % U64_MOD) rest)))
+      [ true ↦ rec | false ↦ ap suc rec ]
+
+pub slots_match_len : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (items : List series-Point)
+    → SlotsMatch kind slots items → length items ≡ slots_len slots
+slots_match_len kind (types.points-PointSlots.Numeric r) items (_, eq) = sym (length-map items encode_slot20) ∙ sym (ap length eq)
+slots_match_len kind (types.points-PointSlots.Histogram r) items (_, eq) = sym (length-map items encode_header) ∙ sym (ap length eq)
+
+pub points_valid_facts : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ)
+    (starts : RingParts points-StartRun) (extras : RingParts points-Extra)
+    → Valid kind slots base starts extras
+    → let items = decode_all kind slots base starts.items extras.items in
+      (length items ≤ slots_cap slots)
+      × (slots_cap slots ≤ MAX_CHUNKED_CAP)
+      × (rle_count kind items ≤ starts.capacity)
+      × (extra_count kind items ≤ extras.capacity)
+points_valid_facts kind slots base starts extras (sl, cap_le, st_le, ex_le, _, sm, st_eq, ex_eq) =
+    let items = decode_all kind slots base starts.items extras.items in
+    let ilen = slots_match_len kind slots items sm in
+    let rlen : rle_count kind items ≡ length starts.items = starts_runs_len kind 0 base types.points-StartRule.None items ∙ sym (ap length st_eq) in
+    let elen : extra_count kind items ≡ length extras.items = extras_list_len kind 0 base items ∙ sym (ap length ex_eq) in
+    (omega (ilen, sl), cap_le, omega (rlen, st_le), omega (elen, ex_le))
+
+-- ---- Decode finite bits
+
+pub points-decode_finite_bits-returns {𝓁} : points-decode_finite_bits-returns-goal {𝓁}
+points-decode_finite_bits-returns known =
+    elim known.match-from_bits.branch [
+      | inl way ↦
+          let ok = known.from_bits.ensures.value way.in-Some.field-0 way.in-Some.is in
+          grind (way.value-is, ok.0, ok.1)
+      | inr way ↦
+          let w = known.args.w in
+          let bad : (w / 4503599627370496) % 2048 ≡ 2047 =
+              elim (eqb ((w / 4503599627370496) % 2048) 2047) as (λ b. eqb ((w / 4503599627370496) % 2048) 2047 ≡ b → (w / 4503599627370496) % 2048 ≡ 2047) [
+                | true ↦ λ is. grind is
+                | false ↦ λ ne. absurd (grind (known.from_bits.ensures.accepts (record { bits = w }) refl (λ eq. grind (ne, eq)), way.in-None.is)) ] refl in
+          grind (way.value-is, way.zero.ensures.value, bad) ]
+
+-- ---- Modular offset arithmetic
+
+pub wrap_sub_add : (base off : ℕ) → off < U64_MOD → wrap_sub ((base + off) % U64_MOD) base ≡ off
+wrap_sub_add base off lt = omega only lt
+
+-- ---- Bounds and monotonicity of `starts_runs` and `extras_list`
+
+pub starts_runs_bounds : (kind : series-StreamKind) (base off : ℕ) (prev : points-StartRule) (items : List series-Point)
+    → off + length items ≤ U64_MOD
+    → (length (starts_runs kind ((base + off) % U64_MOD) prev items) ≤ length items)
+      × ((i : ℕ) (r : points-StartRun) → get_elem? (starts_runs kind ((base + off) % U64_MOD) prev items) i ≡ Some r
+          → (off ≤ wrap_sub r.seq base) × (wrap_sub r.seq base < off + length items))
+      × ((i j : ℕ) (a b : points-StartRun) → i < j
+          → get_elem? (starts_runs kind ((base + off) % U64_MOD) prev items) i ≡ Some a
+          → get_elem? (starts_runs kind ((base + off) % U64_MOD) prev items) j ≡ Some b
+          → wrap_sub a.seq base < wrap_sub b.seq base)
+starts_runs_bounds _ _ _ _ [] _ =
+    (omega, λ _ _ bad. absurd (grind only bad), λ _ _ _ _ _ bad _. absurd (grind only bad))
+starts_runs_bounds kind base off prev (p ∷ rest) fits =
+    let r = rule_of kind p.timestamp_ms p.start_ms in
+    let step : ((base + off) % U64_MOD + 1) % U64_MOD ≡ (base + suc off) % U64_MOD = omega in
+    let rec = subst (λ s. (length (starts_runs kind s r rest) ≤ length rest)
+        × ((i : ℕ) (run : points-StartRun) → get_elem? (starts_runs kind s r rest) i ≡ Some run → (suc off ≤ wrap_sub run.seq base) × (wrap_sub run.seq base < suc off + length rest))
+        × ((i j : ℕ) (a b : points-StartRun) → i < j → get_elem? (starts_runs kind s r rest) i ≡ Some a → get_elem? (starts_runs kind s r rest) j ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base))
+        (sym step) (starts_runs_bounds kind base (suc off) r rest omega) in
+    let cur = wrap_sub_add base off omega in
+    let hd : points-StartRun = record { seq = (base + off) % U64_MOD; rule = r } in
+    let tl = starts_runs kind (((base + off) % U64_MOD + 1) % U64_MOD) r rest in
+    let go_bnd : (i : ℕ) (run : points-StartRun) → get_elem? (hd ∷ tl) i ≡ Some run → (off ≤ wrap_sub run.seq base) × (wrap_sub run.seq base < off + suc (length rest)) =
+        λ i. elim i as (λ k. (run : points-StartRun) → get_elem? (hd ∷ tl) k ≡ Some run → (off ≤ wrap_sub run.seq base) × (wrap_sub run.seq base < off + suc (length rest))) [
+          | zero ↦ λ run at. let eq : run ≡ hd = grind only at in rw (ap (λ x. wrap_sub x.seq base) eq ∙ cur) (omega, omega)
+          | suc j ↦ λ run at. let b = rec.1 j run at in (omega b.0, omega b.1) ] in
+    let go_ord : (i j : ℕ) (a b : points-StartRun) → i < j → get_elem? (hd ∷ tl) i ≡ Some a → get_elem? (hd ∷ tl) j ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base =
+        λ i j. elim i as (λ ii. (a b : points-StartRun) → ii < j → get_elem? (hd ∷ tl) ii ≡ Some a → get_elem? (hd ∷ tl) j ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base) [
+          | zero ↦ elim j as (λ jj. (a b : points-StartRun) → 0 < jj → get_elem? (hd ∷ tl) 0 ≡ Some a → get_elem? (hd ∷ tl) jj ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base) [
+              | zero ↦ λ _ _ lt _ _. absurd omega
+              | suc k ↦ λ a b _ at1 at2.
+                  let eqa : a ≡ hd = grind only at1 in
+                  let bnd = rec.1 k b at2 in
+                  rw (ap (λ x. wrap_sub x.seq base) eqa ∙ cur) (omega bnd.0) ]
+          | suc ii ↦ elim j as (λ jj. (a b : points-StartRun) → suc ii < jj → get_elem? (hd ∷ tl) (suc ii) ≡ Some a → get_elem? (hd ∷ tl) jj ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base) [
+              | zero ↦ λ _ _ lt _ _. absurd omega
+              | suc jj ↦ λ a b lt at1 at2. rec.2 ii jj a b omega at1 at2 ] ] in
+    elim (rule_eq r prev) as (λ b.
+        let out = cond b tl (hd ∷ tl) in
+        (length out ≤ suc (length rest))
+        × ((i : ℕ) (run : points-StartRun) → get_elem? out i ≡ Some run → (off ≤ wrap_sub run.seq base) × (wrap_sub run.seq base < off + suc (length rest)))
+        × ((i j : ℕ) (a b : points-StartRun) → i < j → get_elem? out i ≡ Some a → get_elem? out j ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base))
+      [ true ↦ (omega rec.0, λ i run at. let b = rec.1 i run at in (omega b.0, omega b.1), rec.2)
+      | false ↦ (omega rec.0, go_bnd, go_ord) ]
+
+pub extras_list_bounds : (kind : series-StreamKind) (base off : ℕ) (items : List series-Point)
+    → off + length items ≤ U64_MOD
+    → (length (extras_list kind ((base + off) % U64_MOD) items) ≤ length items)
+      × ((i : ℕ) (e : points-Extra) → get_elem? (extras_list kind ((base + off) % U64_MOD) items) i ≡ Some e
+          → (off ≤ wrap_sub e.seq base) × (wrap_sub e.seq base < off + length items))
+      × ((i j : ℕ) (a b : points-Extra) → i < j
+          → get_elem? (extras_list kind ((base + off) % U64_MOD) items) i ≡ Some a
+          → get_elem? (extras_list kind ((base + off) % U64_MOD) items) j ≡ Some b
+          → wrap_sub a.seq base < wrap_sub b.seq base)
+extras_list_bounds _ _ _ [] _ =
+    (omega, λ _ _ bad. absurd (grind only bad), λ _ _ _ _ _ bad _. absurd (grind only bad))
+extras_list_bounds kind base off (p ∷ rest) fits =
+    let step : ((base + off) % U64_MOD + 1) % U64_MOD ≡ (base + suc off) % U64_MOD = omega in
+    let rec = subst (λ s. (length (extras_list kind s rest) ≤ length rest)
+        × ((i : ℕ) (e : points-Extra) → get_elem? (extras_list kind s rest) i ≡ Some e → (suc off ≤ wrap_sub e.seq base) × (wrap_sub e.seq base < suc off + length rest))
+        × ((i j : ℕ) (a b : points-Extra) → i < j → get_elem? (extras_list kind s rest) i ≡ Some a → get_elem? (extras_list kind s rest) j ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base))
+        (sym step) (extras_list_bounds kind base (suc off) rest omega) in
+    let cur = wrap_sub_add base off omega in
+    let hd : points-Extra = record { seq = (base + off) % U64_MOD; point = p } in
+    let tl = extras_list kind (((base + off) % U64_MOD + 1) % U64_MOD) rest in
+    let go_bnd : (i : ℕ) (e : points-Extra) → get_elem? (hd ∷ tl) i ≡ Some e → (off ≤ wrap_sub e.seq base) × (wrap_sub e.seq base < off + suc (length rest)) =
+        λ i. elim i as (λ k. (e : points-Extra) → get_elem? (hd ∷ tl) k ≡ Some e → (off ≤ wrap_sub e.seq base) × (wrap_sub e.seq base < off + suc (length rest))) [
+          | zero ↦ λ e at. let eq : e ≡ hd = grind only at in rw (ap (λ x. wrap_sub x.seq base) eq ∙ cur) (omega, omega)
+          | suc j ↦ λ e at. let b = rec.1 j e at in (omega b.0, omega b.1) ] in
+    let go_ord : (i j : ℕ) (a b : points-Extra) → i < j → get_elem? (hd ∷ tl) i ≡ Some a → get_elem? (hd ∷ tl) j ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base =
+        λ i j. elim i as (λ ii. (a b : points-Extra) → ii < j → get_elem? (hd ∷ tl) ii ≡ Some a → get_elem? (hd ∷ tl) j ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base) [
+          | zero ↦ elim j as (λ jj. (a b : points-Extra) → 0 < jj → get_elem? (hd ∷ tl) 0 ≡ Some a → get_elem? (hd ∷ tl) jj ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base) [
+              | zero ↦ λ _ _ lt _ _. absurd omega
+              | suc k ↦ λ a b _ at1 at2.
+                  let eqa : a ≡ hd = grind only at1 in
+                  let bnd = rec.1 k b at2 in
+                  rw (ap (λ x. wrap_sub x.seq base) eqa ∙ cur) (omega bnd.0) ]
+          | suc ii ↦ elim j as (λ jj. (a b : points-Extra) → suc ii < jj → get_elem? (hd ∷ tl) (suc ii) ≡ Some a → get_elem? (hd ∷ tl) jj ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base) [
+              | zero ↦ λ _ _ lt _ _. absurd omega
+              | suc jj ↦ λ a b lt at1 at2. rec.2 ii jj a b omega at1 at2 ] ] in
+    elim (fits_compact kind p) as (λ b.
+        let out = cond b tl (hd ∷ tl) in
+        (length out ≤ suc (length rest))
+        × ((i : ℕ) (e : points-Extra) → get_elem? out i ≡ Some e → (off ≤ wrap_sub e.seq base) × (wrap_sub e.seq base < off + suc (length rest)))
+        × ((i j : ℕ) (a b : points-Extra) → i < j → get_elem? out i ≡ Some a → get_elem? out j ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base))
+      [ true ↦ (omega rec.0, λ i e at. let b = rec.1 i e at in (omega b.0, omega b.1), rec.2)
+      | false ↦ (omega rec.0, go_bnd, go_ord) ]
+
+-- ---- Binary search proofs (`rule_at` and `find_extra_idx`)
+
+pub points-rule_at-loop-low-init {𝓁} : points-rule_at-loop-low-init-goal {𝓁}
+points-rule_at-loop-low-init known =
+    ( omega
+    , omega known.len-n.ensures.value
+    , omega (known.len-n.ensures.value, known.requires.0)
+    , λ _ _ lt _. absurd omega
+    , λ i r ge at. absurd (omega (known.len-n.ensures.value, ge, got_len known.args.starts.now.items i r at)) )
+
+pub points-rule_at-loop-low-preserved {𝓁} : points-rule_at-loop-low-preserved-goal {𝓁}
+points-rule_at-loop-low-preserved known =
+    let xs = known.args.starts.now.items in
+    let base = known.args.base in
+    let off = known.args.off in
+    let inv = known.loop-low.invariant in
+    let mid = known.mid.result in
+    let mid_lt : mid < length xs = omega (known.mid.is, known.if-low-high.is, inv.1) in
+    let (r, at_mid) = get_some xs mid mid_lt in
+    let ws_mid : known.match-get-2.run_off ≡ wrap_sub r.seq base = elim known.match-get-2.branch [
+      | inl way ↦
+          let same : way.in-Some-get.field-0.now ≡ r = grind (known.get-2.ensures.value, way.in-Some-get.is, at_mid) in
+          way.run_off-is ∙ omega (way.wrapping_sub-run_off.ensures.value, known.ranges.base, way.ranges-r.r-seq, ap (λ x. x.seq) same)
+      | inr way ↦ absurd (grind (known.get-2.ensures.value, way.in-None-get.is, at_mid)) ] in
+    let rem_eq : 27 - known.loop-low.for-counter ≡ suc (27 - ((known.loop-low.for-counter + 1) % address_space known.target)) =
+        grind (known.loop-low-test.is, known.target-width) in
+    let half : (known.loop-low.high - known.loop-low.low) / 2 < 2 ^ (27 - ((known.loop-low.for-counter + 1) % address_space known.target)) =
+        pow2_half (known.loop-low.high - known.loop-low.low) (27 - ((known.loop-low.for-counter + 1) % address_space known.target)) (subst (λ e. known.loop-low.high - known.loop-low.low < 2 ^ e) rem_eq inv.2) in
+    elim known.if-run_off-off.branch [
+      | inl way ↦
+          ( omega (way.low-is, way.low.is, way.high-is, known.mid.is, known.if-low-high.is)
+          , omega (way.high-is, inv.1)
+          , omega (way.low-is, way.low.is, way.high-is, known.mid.is, known.if-low-high.is, half)
+          , λ i x lt at.
+              let cmp : (i < mid) ⊎ (i ≡ mid) = omega (way.low-is, way.low.is, lt) in
+              elim cmp [
+                | inl ltm ↦ omega (known.requires.1 i mid x r ltm at at_mid, way.if-run_off-off.is, ws_mid)
+                | inr eqm ↦
+                    let same : x ≡ r = grind (subst (λ k. get_elem? xs k ≡ Some x) eqm at, at_mid) in
+                    omega (ap (λ z. wrap_sub z.seq base) same, way.if-run_off-off.is, ws_mid) ]
+          , λ i x ge at. inv.4 i x (omega (way.high-is, ge)) at )
+      | inr way ↦
+          ( omega (way.low-is, way.high-is, known.mid.is, known.if-low-high.is)
+          , omega (way.high-is, mid_lt)
+          , omega (way.low-is, way.high-is, known.mid.is, known.if-low-high.is, half)
+          , λ i x lt at. inv.3 i x (omega (way.low-is, lt)) at
+          , λ i x ge at.
+              let cmp : (i ≡ mid) ⊎ (mid < i) = omega (way.high-is, ge) in
+              elim cmp [
+                | inl eqm ↦
+                    let same : x ≡ r = grind (subst (λ k. get_elem? xs k ≡ Some x) eqm at, at_mid) in
+                    omega (ap (λ z. wrap_sub z.seq base) same, way.if-run_off-off.is, ws_mid)
+                | inr gtm ↦ omega (known.requires.1 mid i r x gtm at_mid at, way.if-run_off-off.is, ws_mid) ] ) ]
+
+pub points-find_extra_idx-loop-low-init {𝓁} : points-find_extra_idx-loop-low-init-goal {𝓁}
+points-find_extra_idx-loop-low-init known =
+    ( omega
+    , omega known.len-n.ensures.value
+    , omega (known.len-n.ensures.value, known.requires.0)
+    , λ _ _ lt _. absurd omega
+    , λ i e ge at. absurd (omega (known.len-n.ensures.value, ge, got_len known.args.extras.now.items i e at)) )
+
+pub points-find_extra_idx-loop-low-preserved {𝓁} : points-find_extra_idx-loop-low-preserved-goal {𝓁}
+points-find_extra_idx-loop-low-preserved known =
+    let xs = known.args.extras.now.items in
+    let base = known.args.base in
+    let off = known.args.off in
+    let inv = known.loop-low.invariant in
+    let mid = known.mid.result in
+    let mid_lt : mid < length xs = omega (known.mid.is, known.if-low-high.is, inv.1) in
+    let (e, at_mid) = get_some xs mid mid_lt in
+    let ws_mid : known.match-get.cur_off ≡ wrap_sub e.seq base = elim known.match-get.branch [
+      | inl way ↦
+          let same : way.in-Some.field-0.now ≡ e = grind (known.get.ensures.value, way.in-Some.is, at_mid) in
+          way.cur_off-is ∙ omega (way.wrapping_sub-cur_off.ensures.value, known.ranges.base, way.ranges-e.e-seq, ap (λ x. x.seq) same)
+      | inr way ↦ absurd (grind (known.get.ensures.value, way.in-None.is, at_mid)) ] in
+    let rem_eq : 27 - known.loop-low.for-counter ≡ suc (27 - ((known.loop-low.for-counter + 1) % address_space known.target)) =
+        grind (known.loop-low-test.is, known.target-width) in
+    let half : (known.loop-low.high - known.loop-low.low) / 2 < 2 ^ (27 - ((known.loop-low.for-counter + 1) % address_space known.target)) =
+        pow2_half (known.loop-low.high - known.loop-low.low) (27 - ((known.loop-low.for-counter + 1) % address_space known.target)) (subst (λ k. known.loop-low.high - known.loop-low.low < 2 ^ k) rem_eq inv.2) in
+    elim known.if-cur_off-off.branch [
+      | inl way ↦
+          ( omega (way.low-is, way.low.is, way.high-is, known.mid.is, known.if-low-high.is)
+          , omega (way.high-is, inv.1)
+          , omega (way.low-is, way.low.is, way.high-is, known.mid.is, known.if-low-high.is, half)
+          , λ i x lt at.
+              let cmp : (i < mid) ⊎ (i ≡ mid) = omega (way.low-is, way.low.is, lt) in
+              elim cmp [
+                | inl ltm ↦ omega (known.requires.1 i mid x e ltm at at_mid, way.if-cur_off-off.is, ws_mid)
+                | inr eqm ↦
+                    let same : x ≡ e = grind (subst (λ k. get_elem? xs k ≡ Some x) eqm at, at_mid) in
+                    omega (ap (λ z. wrap_sub z.seq base) same, way.if-cur_off-off.is, ws_mid) ]
+          , λ i x ge at. inv.4 i x (omega (way.high-is, ge)) at )
+      | inr way ↦
+          ( omega (way.low-is, way.high-is, known.mid.is, known.if-low-high.is)
+          , omega (way.high-is, mid_lt)
+          , omega (way.low-is, way.high-is, known.mid.is, known.if-low-high.is, half)
+          , λ i x lt at. inv.3 i x (omega (way.low-is, lt)) at
+          , λ i x ge at.
+              let cmp : (i ≡ mid) ⊎ (mid < i) = omega (way.high-is, ge) in
+              elim cmp [
+                | inl eqm ↦
+                    let same : x ≡ e = grind (subst (λ k. get_elem? xs k ≡ Some x) eqm at, at_mid) in
+                    omega (ap (λ z. wrap_sub z.seq base) same, way.if-cur_off-off.is, ws_mid)
+                | inr gtm ↦ omega (known.requires.1 mid i e x gtm at_mid at, way.if-cur_off-off.is, ws_mid) ] ) ]
+
+pub rule_at_offset_all_gt : (runs : List points-StartRun) (base off : ℕ) (cur : points-StartRule)
+    → ((i : ℕ) (r : points-StartRun) → get_elem? runs i ≡ Some r → off < wrap_sub r.seq base)
+    → rule_at_offset runs base off cur ≡ cur
+rule_at_offset_all_gt [] _ _ _ _ = refl
+rule_at_offset_all_gt (r ∷ rest) base off cur gt =
+    let lt : off < wrap_sub r.seq base = gt 0 r refl in
+    grind only lt
+
+rule_at_offset_at : (runs : List points-StartRun) (base off k : ℕ) (cur : points-StartRule)
+    → k ≤ length runs
+    → ((i : ℕ) (r : points-StartRun) → i < k → get_elem? runs i ≡ Some r → wrap_sub r.seq base ≤ off)
+    → ((i : ℕ) (r : points-StartRun) → k ≤ i → get_elem? runs i ≡ Some r → off < wrap_sub r.seq base)
+    → rule_at_offset runs base off cur ≡ elim k [ zero ↦ cur | suc p ↦ elim (get_elem? runs p) [ Some r ↦ r.rule | None ↦ cur ] ]
+rule_at_offset_at runs base off zero cur _ _ hi = rule_at_offset_all_gt runs base off cur (λ i r at. hi i r omega at)
+rule_at_offset_at [] _ _ (suc _) _ le _ _ = absurd omega
+rule_at_offset_at (r ∷ rest) base off (suc zero) cur _ lo hi =
+    let rle : wrap_sub r.seq base ≤ off = lo 0 r omega refl in
+    let tail_eq = rule_at_offset_all_gt rest base off r.rule (λ i x at. hi (suc i) x omega at) in
+    grind (rle, tail_eq)
+rule_at_offset_at (r ∷ rest) base off (suc (suc p)) cur le lo hi =
+    let rle : wrap_sub r.seq base ≤ off = lo 0 r omega refl in
+    let (rp, at_p) = get_some rest p omega in
+    let rec = rule_at_offset_at rest base off (suc p) r.rule omega (λ i x lt at. lo (suc i) x omega at) (λ i x ge at. hi (suc i) x omega at) in
+    grind (rle, rec, at_p)
+
+pub points-rule_at-returns {𝓁} : points-rule_at-returns-goal {𝓁}
+points-rule_at-returns known =
+    let runs = known.args.starts.now.items in
+    let base = known.args.base in
+    let off = known.args.off in
+    let inv = known.loop-low.invariant in
+    let eq_lh : known.loop-low.low ≡ known.loop-low.high = elim known.after-loop-low.branch [
+      | inl way ↦ omega (inv.0, way.if-low-high.is)
+      | inr way ↦
+          let at27 : known.loop-low.for-counter ≡ 27 = omega (known.loop-low.is-between, way.loop-low-test.is) in
+          let lt1 : known.loop-low.high - known.loop-low.low < 1 = subst (λ c. known.loop-low.high - known.loop-low.low < 2 ^ (27 - c)) at27 inv.2 in
+          omega (inv.0, lt1) ] in
+    let lo = inv.3 in
+    let hi : (i : ℕ) (r : points-StartRun) → known.loop-low.low ≤ i → get_elem? runs i ≡ Some r → off < wrap_sub r.seq base =
+        subst (λ h. (i : ℕ) (r : points-StartRun) → h ≤ i → get_elem? runs i ≡ Some r → off < wrap_sub r.seq base) (sym eq_lh) inv.4 in
+    let main = rule_at_offset_at runs base off known.loop-low.low types.points-StartRule.None (omega (inv.0, inv.1)) lo hi in
+    elim known.if-low-eq0.branch [
+      | inl way ↦
+          let is0 = way.if-low-eq0.is in
+          way.value-is ∙ sym (subst (λ k. rule_at_offset runs base off types.points-StartRule.None ≡ elim k [ zero ↦ types.points-StartRule.None | suc p ↦ elim (get_elem? runs p) [ Some r ↦ r.rule | None ↦ types.points-StartRule.None ] ]) is0 main)
+      | inr way ↦
+          let nz = way.if-low-eq0.is in
+          let k_is : known.loop-low.low ≡ suc (known.loop-low.low - 1) = omega nz in
+          let main2 : rule_at_offset runs base off types.points-StartRule.None ≡ elim (get_elem? runs (known.loop-low.low - 1)) [ Some r ↦ r.rule | None ↦ types.points-StartRule.None ] =
+              subst (λ k. rule_at_offset runs base off types.points-StartRule.None ≡ elim k [ zero ↦ types.points-StartRule.None | suc p ↦ elim (get_elem? runs p) [ Some r ↦ r.rule | None ↦ types.points-StartRule.None ] ]) k_is main in
+          elim way.match-get-else-low-eq0.branch [
+            | inl arm ↦
+                let at : get_elem? runs (known.loop-low.low - 1) ≡ Some arm.in-Some-get-2.field-0.now = grind (way.get-else-low-eq0.ensures.value, arm.in-Some-get-2.is) in
+                way.value-is ∙ arm.value-is ∙ sym (main2 ∙ rw at refl)
+            | inr arm ↦
+                let at : get_elem? runs (known.loop-low.low - 1) ≡ None = grind (way.get-else-low-eq0.ensures.value, arm.in-None-get-2.is) in
+                way.value-is ∙ arm.value-is ∙ sym (main2 ∙ rw at refl) ] ]
+
+pub points-find_extra_idx-returns {𝓁} : points-find_extra_idx-returns-goal {𝓁}
+points-find_extra_idx-returns known =
+    let xs = known.args.extras.now.items in
+    let base = known.args.base in
+    let off = known.args.off in
+    let inv = known.loop-low.invariant in
+    let eq_lh : known.loop-low.low ≡ known.loop-low.high = elim known.after-loop-low.branch [
+      | inl way ↦ omega (inv.0, way.if-low-high.is)
+      | inr way ↦
+          let at27 : known.loop-low.for-counter ≡ 27 = omega (known.loop-low.is-between, way.loop-low-test.is) in
+          let lt1 : known.loop-low.high - known.loop-low.low < 1 = subst (λ c. known.loop-low.high - known.loop-low.low < 2 ^ (27 - c)) at27 inv.2 in
+          omega (inv.0, lt1) ] in
+    let lo = inv.3 in
+    let hi : (i : ℕ) (e : points-Extra) → known.loop-low.low ≤ i → get_elem? xs i ≡ Some e → off ≤ wrap_sub e.seq base =
+        subst (λ h. (i : ℕ) (e : points-Extra) → h ≤ i → get_elem? xs i ≡ Some e → off ≤ wrap_sub e.seq base) (sym eq_lh) inv.4 in
+    λ i e at eq.
+      elim known.if-low-n.branch [
+        | inl way ↦
+            elim way.after-match-get.branch [
+              | inl arm ↦
+                  let at_lo : get_elem? xs known.loop-low.low ≡ Some arm.in-Some-get.field-0.now = grind (way.get-then-low-n.ensures.value, arm.in-Some-get.is) in
+                  let ws_lo : arm.wrapping_sub.result ≡ wrap_sub arm.in-Some-get.field-0.now.seq base = omega (arm.wrapping_sub.ensures.value, known.ranges.base, arm.ranges-e.e-seq) in
+                  let ne_lo : wrap_sub arm.in-Some-get.field-0.now.seq base ≢ off = λ s. arm.if-wrapping_sub-off.is (ws_lo ∙ s) in
+                  let cmp : (i < known.loop-low.low) ⊎ ((i ≡ known.loop-low.low) ⊎ (known.loop-low.low < i)) = omega in
+                  elim cmp [
+                    | inl lt ↦ omega (lo i e lt at, eq)
+                    | inr (inl same) ↦
+                        let eqe : e ≡ arm.in-Some-get.field-0.now = grind (subst (λ k. get_elem? xs k ≡ Some e) same at, at_lo) in
+                        ne_lo (sym (ap (λ x. wrap_sub x.seq base) eqe) ∙ eq)
+                    | inr (inr gt) ↦
+                        let ord = known.requires.1 known.loop-low.low i arm.in-Some-get.field-0.now e gt at_lo at in
+                        let ge = hi known.loop-low.low arm.in-Some-get.field-0.now omega at_lo in
+                        omega (ord, ge, eq) ]
+              | inr arm ↦
+                  let at_lo : get_elem? xs known.loop-low.low ≡ None = grind (way.get-then-low-n.ensures.value, arm.in-None-get.is) in
+                  absurd (grind (get_some xs known.loop-low.low (omega (way.if-low-n.is, known.len-n.ensures.value)), at_lo)) ]
+        | inr way ↦
+            let lt : i < known.loop-low.low = omega (way.if-low-n.is, known.len-n.ensures.value, got_len xs i e at) in
+            omega (lo i e lt at, eq) ]
+
+-- ---- `last_rule`, `needs_start`, `needs_extra`
+
+abbrev pub last_rule_runs : List points-StartRun → points-StartRule → points-StartRule
+last_rule_runs [] d = d
+last_rule_runs (h ∷ []) _ = h.rule
+last_rule_runs (_ ∷ y ∷ ys) d = last_rule_runs (y ∷ ys) d
+
+pub last_rule_runs_get : (rs : List points-StartRun) (d : points-StartRule)
+    → (rs ≡ [] → last_rule_runs rs d ≡ d)
+      × (0 < length rs → elim (get_elem? rs (length rs - 1)) [ Some r ↦ r.rule | None ↦ d ] ≡ last_rule_runs rs d)
+last_rule_runs_get [] _ = (λ _. refl, λ bad. absurd omega)
+last_rule_runs_get (h ∷ []) _ = (λ bad. absurd (grind only bad), λ _. refl)
+last_rule_runs_get (h ∷ y ∷ ys) d =
+    let shift : suc (suc (length ys)) - 1 ≡ suc (suc (length ys) - 1) = omega in
+    (λ bad. absurd (grind only bad), λ _. rw shift ((last_rule_runs_get (y ∷ ys) d).1 omega))
+
+-- Of a list with runs, the default is never read.
+last_rule_runs_any : (y : points-StartRun) (ys : List points-StartRun) (one two : points-StartRule)
+    → last_rule_runs (y ∷ ys) one ≡ last_rule_runs (y ∷ ys) two
+last_rule_runs_any _ [] _ _ = refl
+last_rule_runs_any _ (z ∷ zs) one two = last_rule_runs_any z zs one two
+
+pub last_of_starts_runs : (kind : series-StreamKind) (seq : ℕ) (prev : points-StartRule) (items : List series-Point)
+    → last_rule_runs (starts_runs kind seq prev items) prev ≡ last_rule_of kind prev items
+last_of_starts_runs _ _ _ [] = refl
+last_of_starts_runs kind seq prev (p ∷ rest) =
+    let r = rule_of kind p.timestamp_ms p.start_ms in
+    let next = (seq + 1) % U64_MOD in
+    let tail = starts_runs kind next r rest in
+    let rec = last_of_starts_runs kind next r rest in
+    elim (rule_eq r prev) as (λ b. rule_eq r prev ≡ b → last_rule_runs (cond b tail (record { seq = seq; rule = r } ∷ tail)) prev ≡ last_rule_of kind r rest)
+      [ true ↦ λ eq. rw (sym (rule_eq_true r prev eq)) rec
+      | false ↦ λ _. go_cons (record { seq = seq; rule = r }) tail rec ] refl
+  where
+    go_cons : (h : points-StartRun) (t : List points-StartRun)
+        → last_rule_runs t h.rule ≡ last_rule_of kind h.rule rest
+        → last_rule_runs (h ∷ t) prev ≡ last_rule_of kind h.rule rest
+    go_cons h [] eq = eq
+    go_cons h (y ∷ ys) eq = last_rule_runs_any y ys prev h.rule ∙ eq
+
+pub points-impl-PointRing-last_rule-returns {𝓁} : points-impl-PointRing-last_rule-returns-goal {𝓁}
+points-impl-PointRing-last_rule-returns known =
+    let f = known.fields_of-self in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let st_eq = known.invariant_of-self.valid.6 in
+    let main : last_rule_runs f.starts.items types.points-StartRule.None ≡ last_rule f.kind items =
+        ap (λ rs. last_rule_runs rs types.points-StartRule.None) st_eq ∙ last_of_starts_runs f.kind f.base types.points-StartRule.None items in
+    let lr = last_rule_runs_get f.starts.items types.points-StartRule.None in
+    rw f.is (elim known.if-n-eq0.branch [
+      | inl way ↦
+          let nil : f.starts.items ≡ [] = empty_len f.starts.items (sym known.len-n.ensures.value ∙ way.if-n-eq0.is) in
+          way.value-is ∙ sym (lr.0 nil) ∙ main
+      | inr way ↦
+          let pos : 0 < length f.starts.items = omega (known.len-n.ensures.value, way.if-n-eq0.is) in
+          let geq = subst (λ n. elim (get_elem? f.starts.items (n - 1)) [ Some r ↦ r.rule | None ↦ types.points-StartRule.None ] ≡ last_rule_runs f.starts.items types.points-StartRule.None) (sym known.len-n.ensures.value) (lr.1 pos) in
+          elim way.match-get.branch [
+            | inl arm ↦
+                let at : get_elem? f.starts.items (known.len-n.result - 1) ≡ Some arm.in-Some.field-0.now = grind (way.get.ensures.value, arm.in-Some.is) in
+                way.value-is ∙ arm.value-is ∙ sym (rw at refl) ∙ geq ∙ main
+            | inr arm ↦
+                let at : get_elem? f.starts.items (known.len-n.result - 1) ≡ None = grind (way.get.ensures.value, arm.in-None.is) in
+                way.value-is ∙ arm.value-is ∙ sym (rw at refl) ∙ geq ∙ main ] ])
+  where
+    empty_len : {A : Type 0} (xs : List A) → length xs ≡ 0 → xs ≡ []
+    empty_len [] _ = refl
+    empty_len (_ ∷ _) bad = absurd omega
+
+pub starts_runs_snoc : (kind : series-StreamKind) (seq : ℕ) (prev : points-StartRule) (items : List series-Point) (p : series-Point)
+    → seq < U64_MOD
+    → let r = rule_of kind p.timestamp_ms p.start_ms in
+      let last = last_rule_of kind prev items in
+      let end_seq = (seq + length items) % U64_MOD in
+      starts_runs kind seq prev (items ++ [ p ])
+        ≡ cond (rule_eq r last) (starts_runs kind seq prev items) (starts_runs kind seq prev items ++ [ record { seq = end_seq; rule = r } ])
+starts_runs_snoc kind seq prev [] p slt =
+    let eq : (seq + 0) % U64_MOD ≡ seq = omega slt in
+    elim (rule_eq (rule_of kind p.timestamp_ms p.start_ms) prev) as (λ b.
+        cond {A = List points-StartRun} b [] [ record { seq = seq; rule = rule_of kind p.timestamp_ms p.start_ms } ]
+        ≡ cond {A = List points-StartRun} b [] [ record { seq = (seq + 0) % U64_MOD; rule = rule_of kind p.timestamp_ms p.start_ms } ])
+      [ true ↦ refl | false ↦ ap (λ s. [ record { seq = s; rule = rule_of kind p.timestamp_ms p.start_ms } ]) (sym eq) ]
+starts_runs_snoc kind seq prev (q ∷ rest) p slt =
+    let rq = rule_of kind q.timestamp_ms q.start_ms in
+    let next = (seq + 1) % U64_MOD in
+    let step : (next + length rest) % U64_MOD ≡ (seq + suc (length rest)) % U64_MOD = omega in
+    let rec = subst (λ s. starts_runs kind next rq (rest ++ [ p ])
+        ≡ cond (rule_eq (rule_of kind p.timestamp_ms p.start_ms) (last_rule_of kind rq rest)) (starts_runs kind next rq rest) (starts_runs kind next rq rest ++ [ record { seq = s; rule = rule_of kind p.timestamp_ms p.start_ms } ]))
+        step (starts_runs_snoc kind next rq rest p omega) in
+    elim (rule_eq rq prev) as (λ b.
+        cond b (starts_runs kind next rq (rest ++ [ p ])) (record { seq = seq; rule = rq } ∷ starts_runs kind next rq (rest ++ [ p ]))
+        ≡ cond (rule_eq (rule_of kind p.timestamp_ms p.start_ms) (last_rule_of kind rq rest))
+            (cond b (starts_runs kind next rq rest) (record { seq = seq; rule = rq } ∷ starts_runs kind next rq rest))
+            (cond b (starts_runs kind next rq rest) (record { seq = seq; rule = rq } ∷ starts_runs kind next rq rest) ++ [ record { seq = (seq + suc (length rest)) % U64_MOD; rule = rule_of kind p.timestamp_ms p.start_ms } ]))
+      [ true ↦ rec
+      | false ↦ elim (rule_eq (rule_of kind p.timestamp_ms p.start_ms) (last_rule_of kind rq rest)) as (λ c.
+            starts_runs kind next rq (rest ++ [ p ]) ≡ cond c (starts_runs kind next rq rest) (starts_runs kind next rq rest ++ [ record { seq = (seq + suc (length rest)) % U64_MOD; rule = rule_of kind p.timestamp_ms p.start_ms } ])
+            → record { seq = seq; rule = rq } ∷ starts_runs kind next rq (rest ++ [ p ])
+              ≡ cond c (record { seq = seq; rule = rq } ∷ starts_runs kind next rq rest) ((record { seq = seq; rule = rq } ∷ starts_runs kind next rq rest) ++ [ record { seq = (seq + suc (length rest)) % U64_MOD; rule = rule_of kind p.timestamp_ms p.start_ms } ]))
+          [ true ↦ λ e. ap (λ x. record { seq = seq; rule = rq } ∷ x) e
+          | false ↦ λ e. ap (λ x. record { seq = seq; rule = rq } ∷ x) e ] rec ]
+
+pub extras_list_snoc : (kind : series-StreamKind) (seq : ℕ) (items : List series-Point) (p : series-Point)
+    → seq < U64_MOD
+    → let end_seq = (seq + length items) % U64_MOD in
+      extras_list kind seq (items ++ [ p ])
+        ≡ cond (fits_compact kind p) (extras_list kind seq items) (extras_list kind seq items ++ [ record { seq = end_seq; point = p } ])
+extras_list_snoc kind seq [] p slt =
+    let eq : (seq + 0) % U64_MOD ≡ seq = omega slt in
+    elim (fits_compact kind p) as (λ b.
+        cond {A = List points-Extra} b [] [ record { seq = seq; point = p } ]
+        ≡ cond {A = List points-Extra} b [] [ record { seq = (seq + 0) % U64_MOD; point = p } ])
+      [ true ↦ refl | false ↦ ap (λ s. [ record { seq = s; point = p } ]) (sym eq) ]
+extras_list_snoc kind seq (q ∷ rest) p slt =
+    let next = (seq + 1) % U64_MOD in
+    let step : (next + length rest) % U64_MOD ≡ (seq + suc (length rest)) % U64_MOD = omega in
+    let rec = subst (λ s. extras_list kind next (rest ++ [ p ])
+        ≡ cond (fits_compact kind p) (extras_list kind next rest) (extras_list kind next rest ++ [ record { seq = s; point = p } ]))
+        step (extras_list_snoc kind next rest p omega) in
+    elim (fits_compact kind q) as (λ b.
+        cond b (extras_list kind next (rest ++ [ p ])) (record { seq = seq; point = q } ∷ extras_list kind next (rest ++ [ p ]))
+        ≡ cond (fits_compact kind p)
+            (cond b (extras_list kind next rest) (record { seq = seq; point = q } ∷ extras_list kind next rest))
+            (cond b (extras_list kind next rest) (record { seq = seq; point = q } ∷ extras_list kind next rest) ++ [ record { seq = (seq + suc (length rest)) % U64_MOD; point = p } ]))
+      [ true ↦ rec
+      | false ↦ elim (fits_compact kind p) as (λ c.
+            extras_list kind next (rest ++ [ p ]) ≡ cond c (extras_list kind next rest) (extras_list kind next rest ++ [ record { seq = (seq + suc (length rest)) % U64_MOD; point = p } ])
+            → record { seq = seq; point = q } ∷ extras_list kind next (rest ++ [ p ])
+              ≡ cond c (record { seq = seq; point = q } ∷ extras_list kind next rest) ((record { seq = seq; point = q } ∷ extras_list kind next rest) ++ [ record { seq = (seq + suc (length rest)) % U64_MOD; point = p } ]))
+          [ true ↦ λ e. ap (λ x. record { seq = seq; point = q } ∷ x) e
+          | false ↦ λ e. ap (λ x. record { seq = seq; point = q } ∷ x) e ] rec ]
+
+pub rle_count_snoc : (kind : series-StreamKind) (items : List series-Point) (p : series-Point)
+    → rle_count kind (items ++ [ p ])
+      ≡ cond (rule_eq (rule_of kind p.timestamp_ms p.start_ms) (last_rule kind items)) (rle_count kind items) (rle_count kind items + 1)
+rle_count_snoc kind items p =
+    let snoc = starts_runs_snoc kind 0 types.points-StartRule.None items p omega in
+    ap length snoc ∙ elim (rule_eq (rule_of kind p.timestamp_ms p.start_ms) (last_rule kind items)) as (λ b.
+        length (cond b (starts_runs kind 0 types.points-StartRule.None items) (starts_runs kind 0 types.points-StartRule.None items ++ [ record { seq = (0 + length items) % U64_MOD; rule = rule_of kind p.timestamp_ms p.start_ms } ]))
+        ≡ cond b (rle_count kind items) (rle_count kind items + 1))
+      [ true ↦ refl
+      | false ↦ length-append (starts_runs kind 0 types.points-StartRule.None items) _ ]
+
+pub extra_count_snoc : (kind : series-StreamKind) (items : List series-Point) (p : series-Point)
+    → extra_count kind (items ++ [ p ])
+      ≡ cond (fits_compact kind p) (extra_count kind items) (extra_count kind items + 1)
+extra_count_snoc kind items p =
+    let snoc = extras_list_snoc kind 0 items p omega in
+    ap length snoc ∙ elim (fits_compact kind p) as (λ b.
+        length (cond b (extras_list kind 0 items) (extras_list kind 0 items ++ [ record { seq = (0 + length items) % U64_MOD; point = p } ]))
+        ≡ cond b (extra_count kind items) (extra_count kind items + 1))
+      [ true ↦ refl
+      | false ↦ length-append (extras_list kind 0 items) _ ]
+
+pub points-impl-PointRing-needs_start-returns {𝓁} : points-impl-PointRing-needs_start-returns-goal {𝓁}
+points-impl-PointRing-needs_start-returns known =
+    let f = known.fields_of-self in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let st_eq = known.invariant_of-self.valid.6 in
+    let st_le = known.invariant_of-self.valid.2 in
+    let rlen : rle_count f.kind items ≡ length f.starts.items = starts_runs_len f.kind 0 f.base types.points-StartRule.None items ∙ sym (ap length st_eq) in
+    let snoc = rle_count_snoc f.kind items known.args.point in
+    rw f.is (grind (known.rule_of-r.ensures.value, known.last_rule.ensures.value, known.same.ensures.value, known.after-if-not-same.branch, rlen, snoc, st_le))
+
+pub points-impl-PointRing-needs_extra-returns {𝓁} : points-impl-PointRing-needs_extra-returns-goal {𝓁}
+points-impl-PointRing-needs_extra-returns known =
+    let f = known.fields_of-self in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let ex_eq = known.invariant_of-self.valid.7 in
+    let ex_le = known.invariant_of-self.valid.3 in
+    let elen : extra_count f.kind items ≡ length f.extras.items = extras_list_len f.kind 0 f.base items ∙ sym (ap length ex_eq) in
+    let snoc = extra_count_snoc f.kind items known.args.point in
+    rw f.is (grind (known.fits_compact.ensures.value, known.after-if-not-fits_compact.branch, elen, snoc, ex_le))
+
+-- ---- `get` and `decode_from` element lookup
+
+decode_slot_some : (k : series-StreamKind) (sl : points-PointSlots RingParts) (i : ℕ) (rl : points-StartRule) → i < slots_len sl
+    → (p : series-Point) × (decode_slot_at k sl i rl ≡ Some p)
+decode_slot_some k (types.points-PointSlots.Numeric r) i rl l =
+    let (s, at) = get_some r.items i l in
+    let ts = header_ts s.head in
+    let pkind = header_kind s.head in
+    let p : series-Point = record { timestamp_ms = ts; cursor = header_cursor s.head; start_ms = resolve_start rl ts; kind = pkind; value = decode_value k pkind (s.val_hi * 4294967296 + s.val_lo) } in
+    (p, rw at refl)
+decode_slot_some k (types.points-PointSlots.Histogram r) i rl l =
+    let (h, at) = get_some r.items i l in
+    let ts = header_ts h in
+    let pkind = header_kind h in
+    let p : series-Point = record { timestamp_ms = ts; cursor = header_cursor h; start_ms = resolve_start rl ts; kind = pkind; value = decode_value k pkind 0 } in
+    (p, rw at refl)
+
+pub decode_from_elem : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ)
+    (starts : List points-StartRun) (extras : List points-Extra) (start n j : ℕ)
+    → start + n ≤ slots_len slots
+    → j < n
+    → get_elem? (decode_from kind slots base starts extras start n) j
+      ≡ elim (find_extra extras ((base + (start + j)) % U64_MOD)) [
+          | Some p ↦ Some p
+          | None ↦ decode_slot_at kind slots (start + j) (rule_at_offset starts base (start + j) types.points-StartRule.None) ]
+decode_from_elem _ _ _ _ _ _ zero _ _ lt = absurd omega
+decode_from_elem kind slots base starts extras start (suc n) zero fits _ =
+    let item_some : (p : series-Point) × (elim (find_extra extras ((base + start) % U64_MOD)) [
+        | Some p ↦ Some p
+        | None ↦ decode_slot_at kind slots start (rule_at_offset starts base start types.points-StartRule.None) ] ≡ Some p) =
+        elim (find_extra extras ((base + start) % U64_MOD)) as (λ ex. (p : series-Point) × (elim ex [ Some p ↦ Some p | None ↦ decode_slot_at kind slots start (rule_at_offset starts base start types.points-StartRule.None) ] ≡ Some p))
+          [ Some p ↦ (p, refl) | None ↦ decode_slot_some kind slots start _ omega ] in
+    let add0 : start + 0 ≡ start = omega in
+    rw (add0, item_some.1) refl
+decode_from_elem kind slots base starts extras start (suc n) (suc j) fits lt =
+    let item_some : (p : series-Point) × (elim (find_extra extras ((base + start) % U64_MOD)) [
+        | Some p ↦ Some p
+        | None ↦ decode_slot_at kind slots start (rule_at_offset starts base start types.points-StartRule.None) ] ≡ Some p) =
+        elim (find_extra extras ((base + start) % U64_MOD)) as (λ ex. (p : series-Point) × (elim ex [ Some p ↦ Some p | None ↦ decode_slot_at kind slots start (rule_at_offset starts base start types.points-StartRule.None) ] ≡ Some p))
+          [ Some p ↦ (p, refl) | None ↦ decode_slot_some kind slots start _ omega ] in
+    let rec = decode_from_elem kind slots base starts extras (suc start) n j omega omega in
+    let shift : suc start + j ≡ start + suc j = omega in
+    rw item_some.1 (rec ∙ rw shift refl)
+
+find_extra_some_of_idx : (extras : List points-Extra) (base off i : ℕ) (e : points-Extra)
+    → off < U64_MOD
+    → ((a b : ℕ) (x y : points-Extra) → a < b → get_elem? extras a ≡ Some x → get_elem? extras b ≡ Some y → wrap_sub x.seq base < wrap_sub y.seq base)
+    → ((k : ℕ) (x : points-Extra) → get_elem? extras k ≡ Some x → x.seq < U64_MOD)
+    → get_elem? extras i ≡ Some e
+    → wrap_sub e.seq base ≡ off
+    → find_extra extras ((base + off) % U64_MOD) ≡ Some e.point
+find_extra_some_of_idx [] _ _ _ _ _ _ _ bad _ = absurd (grind only bad)
+find_extra_some_of_idx (x ∷ rest) base off zero e lt ord bnd at ws =
+    let eq : x ≡ e = grind only at in
+    let xlt : x.seq < U64_MOD = bnd 0 x refl in
+    let seq_eq : x.seq ≡ (base + off) % U64_MOD = omega (xlt, lt, ap (λ z. wrap_sub z.seq base) eq ∙ ws) in
+    grind (seq_eq, eq)
+find_extra_some_of_idx (x ∷ rest) base off (suc i) e lt ord bnd at ws =
+    let xlt : x.seq < U64_MOD = bnd 0 x refl in
+    let x_lt_e : wrap_sub x.seq base < wrap_sub e.seq base = ord 0 (suc i) x e omega refl at in
+    let ne : x.seq ≢ (base + off) % U64_MOD = λ same. omega (xlt, lt, ws, x_lt_e, ap (λ s. wrap_sub s base) same) in
+    let rec = find_extra_some_of_idx rest base off i e lt (λ a b u v l at1 at2. ord (suc a) (suc b) u v omega at1 at2) (λ k u atu. bnd (suc k) u atu) at ws in
+    grind (ne, rec)
+
+pub find_extra_none_of_miss : (extras : List points-Extra) (base off : ℕ)
+    → off < U64_MOD
+    → ((k : ℕ) (x : points-Extra) → get_elem? extras k ≡ Some x → x.seq < U64_MOD)
+    → ((i : ℕ) (e : points-Extra) → get_elem? extras i ≡ Some e → wrap_sub e.seq base ≢ off)
+    → find_extra extras ((base + off) % U64_MOD) ≡ None
+find_extra_none_of_miss [] _ _ _ _ _ = refl
+find_extra_none_of_miss (x ∷ rest) base off lt bnd miss =
+    let ne : x.seq ≢ (base + off) % U64_MOD = λ same. miss 0 x refl (ap (λ s. wrap_sub s base) same ∙ wrap_sub_add base off lt) in
+    let rec = find_extra_none_of_miss rest base off lt (λ k u atu. bnd (suc k) u atu) (λ i e at. miss (suc i) e at) in
+    grind (ne, rec)
+
+pub extras_seq_lt : (kind : series-StreamKind) (seq : ℕ) (items : List series-Point)
+    → seq < U64_MOD
+    → (k : ℕ) (e : points-Extra) → get_elem? (extras_list kind seq items) k ≡ Some e → e.seq < U64_MOD
+extras_seq_lt _ _ [] _ _ _ bad = absurd (grind only bad)
+extras_seq_lt kind seq (p ∷ rest) slt k e at =
+    let rec = extras_seq_lt kind ((seq + 1) % U64_MOD) rest omega in
+    let go : (j : ℕ) → get_elem? (record { seq = seq; point = p } ∷ extras_list kind ((seq + 1) % U64_MOD) rest) j ≡ Some e → e.seq < U64_MOD =
+        λ j. elim j as (λ jj. get_elem? (record { seq = seq; point = p } ∷ extras_list kind ((seq + 1) % U64_MOD) rest) jj ≡ Some e → e.seq < U64_MOD) [
+          | zero ↦ λ at0. grind (at0, slt)
+          | suc jj ↦ λ ats. rec jj e ats ] in
+    elim (fits_compact kind p) as (λ b. get_elem? (cond b (extras_list kind ((seq + 1) % U64_MOD) rest) (record { seq = seq; point = p } ∷ extras_list kind ((seq + 1) % U64_MOD) rest)) k ≡ Some e → e.seq < U64_MOD)
+      [ true ↦ λ at'. rec k e at'
+      | false ↦ λ at'. go k at' ] at
+
+pub points-impl-PointRing-get-returns-then-index-len {𝓁} : points-impl-PointRing-get-returns-then-index-len-goal {𝓁}
+points-impl-PointRing-get-returns-then-index-len known =
+    sym (get_elem?-eq-none known.args.self.now.items (omega (known.len.ensures.value, known.if-index-len.is)))
+
+pub points-impl-PointRing-get-find_extra_idx-requires {𝓁} : points-impl-PointRing-get-find_extra_idx-requires-goal {𝓁}
+points-impl-PointRing-get-find_extra_idx-requires known =
+    let f = known.fields_of-self in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let v = known.invariant_of-self.valid in
+    let ilen = slots_match_len f.kind f.slots items v.5 in
+    let base_eq : (f.base + 0) % U64_MOD ≡ f.base = omega known.ranges-fields_of-self.self-base in
+    let bnd = subst (λ s. (length (extras_list f.kind s items) ≤ length items)
+        × ((i : ℕ) (e : points-Extra) → get_elem? (extras_list f.kind s items) i ≡ Some e → (0 ≤ wrap_sub e.seq f.base) × (wrap_sub e.seq f.base < 0 + length items))
+        × ((i j : ℕ) (a b : points-Extra) → i < j → get_elem? (extras_list f.kind s items) i ≡ Some a → get_elem? (extras_list f.kind s items) j ≡ Some b → wrap_sub a.seq f.base < wrap_sub b.seq f.base))
+        base_eq (extras_list_bounds f.kind f.base 0 items (omega (ilen, v.0, v.1))) in
+    let ex_eq = v.7 in
+    (omega (ap length ex_eq, bnd.0, ilen, v.0, v.1), subst (λ xs. (i j : ℕ) (a b : points-Extra) → i < j → get_elem? xs i ≡ Some a → get_elem? xs j ≡ Some b → wrap_sub a.seq f.base < wrap_sub b.seq f.base) (sym ex_eq) bnd.2)
+
+pub points-impl-PointRing-get-rule_at-rule-requires {𝓁} : points-impl-PointRing-get-rule_at-rule-requires-goal {𝓁}
+points-impl-PointRing-get-rule_at-rule-requires known =
+    let f = known.fields_of-self in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let v = known.invariant_of-self.valid in
+    let ilen = slots_match_len f.kind f.slots items v.5 in
+    let base_eq : (f.base + 0) % U64_MOD ≡ f.base = omega known.ranges-fields_of-self.self-base in
+    let bnd = subst (λ s. (length (starts_runs f.kind s types.points-StartRule.None items) ≤ length items)
+        × ((i : ℕ) (r : points-StartRun) → get_elem? (starts_runs f.kind s types.points-StartRule.None items) i ≡ Some r → (0 ≤ wrap_sub r.seq f.base) × (wrap_sub r.seq f.base < 0 + length items))
+        × ((i j : ℕ) (a b : points-StartRun) → i < j → get_elem? (starts_runs f.kind s types.points-StartRule.None items) i ≡ Some a → get_elem? (starts_runs f.kind s types.points-StartRule.None items) j ≡ Some b → wrap_sub a.seq f.base < wrap_sub b.seq f.base))
+        base_eq (starts_runs_bounds f.kind f.base 0 types.points-StartRule.None items (omega (ilen, v.0, v.1))) in
+    let st_eq = v.6 in
+    (omega (ap length st_eq, bnd.0, ilen, v.0, v.1), subst (λ xs. (i j : ℕ) (a b : points-StartRun) → i < j → get_elem? xs i ≡ Some a → get_elem? xs j ≡ Some b → wrap_sub a.seq f.base < wrap_sub b.seq f.base) (sym st_eq) bnd.2)
+
+pub points-impl-PointRing-get-returns-in-Some {𝓁} : points-impl-PointRing-get-returns-in-Some-goal {𝓁}
+points-impl-PointRing-get-returns-in-Some known =
+    let f = known.fields_of-self in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let v = known.invariant_of-self.valid in
+    let ilen = slots_match_len f.kind f.slots items v.5 in
+    let lt_sl : known.args.index < slots_len f.slots = omega (known.len.ensures.value, known.if-index-len.is, ilen, ap (λ r. length r.items) f.is) in
+    let elem = decode_from_elem f.kind f.slots f.base f.starts.items f.extras.items 0 (slots_len f.slots) known.args.index omega lt_sl in
+    let (e, at_e, ws_e) = rw known.in-Some.is at known.find_extra_idx.ensures.value in
+    let at_get : get_elem? f.extras.items known.in-Some.field-0 ≡ Some known.in-Some-get.field-0.now = grind (known.get.ensures.value, known.in-Some-get.is) in
+    let eq_e : e ≡ known.in-Some-get.field-0.now = grind (at_e, at_get) in
+    let base_eq : (f.base + 0) % U64_MOD ≡ f.base = omega known.ranges-fields_of-self.self-base in
+    let bnd = subst (λ s. (length (extras_list f.kind s items) ≤ length items)
+        × ((i : ℕ) (x : points-Extra) → get_elem? (extras_list f.kind s items) i ≡ Some x → (0 ≤ wrap_sub x.seq f.base) × (wrap_sub x.seq f.base < 0 + length items))
+        × ((i j : ℕ) (a b : points-Extra) → i < j → get_elem? (extras_list f.kind s items) i ≡ Some a → get_elem? (extras_list f.kind s items) j ≡ Some b → wrap_sub a.seq f.base < wrap_sub b.seq f.base))
+        base_eq (extras_list_bounds f.kind f.base 0 items (omega (ilen, v.0, v.1))) in
+    let ord = subst (λ xs. (i j : ℕ) (a b : points-Extra) → i < j → get_elem? xs i ≡ Some a → get_elem? xs j ≡ Some b → wrap_sub a.seq f.base < wrap_sub b.seq f.base) (sym v.7) bnd.2 in
+    let seq_bnd = subst (λ xs. (k : ℕ) (x : points-Extra) → get_elem? xs k ≡ Some x → x.seq < U64_MOD) (sym v.7) (extras_seq_lt f.kind f.base items known.ranges-fields_of-self.self-base) in
+    let found = find_extra_some_of_idx f.extras.items f.base known.args.index known.in-Some.field-0 known.in-Some-get.field-0.now (omega (lt_sl, v.0, v.1)) ord seq_bnd at_get (ap (λ x. wrap_sub x.seq f.base) (sym eq_e) ∙ ws_e ∙ known.off.is) in
+    let add0 : 0 + known.args.index ≡ known.args.index = omega in
+    rw f.is (sym (elem ∙ rw (add0, found) refl))
+
+pub points-impl-PointRing-get-returns-in_err-slot {𝓁} : points-impl-PointRing-get-returns-in_err-slot-goal {𝓁}
+points-impl-PointRing-get-returns-in_err-slot known =
+    let f = known.fields_of-self in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let v = known.invariant_of-self.valid in
+    let ilen = slots_match_len f.kind f.slots items v.5 in
+    let lt_sl : known.args.index < slots_len f.slots = omega (known.len.ensures.value, known.if-index-len.is, ilen, ap (λ r. length r.items) f.is) in
+    let at_none : get_elem? known.in-Numeric.field-0.items known.args.index ≡ None = grind (known.get-slot.ensures.value, known.in_err-slot.is) in
+    let lt_r : known.args.index < length known.in-Numeric.field-0.items = rw (ap slots_len known.in-Numeric.is) at lt_sl in
+    absurd (grind (get_some known.in-Numeric.field-0.items known.args.index lt_r, at_none))
+
+pub points-impl-PointRing-get-returns-in_err-head {𝓁} : points-impl-PointRing-get-returns-in_err-head-goal {𝓁}
+points-impl-PointRing-get-returns-in_err-head known =
+    let f = known.fields_of-self in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let v = known.invariant_of-self.valid in
+    let ilen = slots_match_len f.kind f.slots items v.5 in
+    let lt_sl : known.args.index < slots_len f.slots = omega (known.len.ensures.value, known.if-index-len.is, ilen, ap (λ r. length r.items) f.is) in
+    let at_none : get_elem? known.in-Histogram.field-0.items known.args.index ≡ None = grind (known.get-head.ensures.value, known.in_err-head.is) in
+    let lt_r : known.args.index < length known.in-Histogram.field-0.items = rw (ap slots_len known.in-Histogram.is) at lt_sl in
+    absurd (grind (get_some known.in-Histogram.field-0.items known.args.index lt_r, at_none))
+
+pub points-impl-PointRing-get-returns {𝓁} : points-impl-PointRing-get-returns-goal {𝓁}
+points-impl-PointRing-get-returns known =
+    let f = known.fields_of-self in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let v = known.invariant_of-self.valid in
+    let ilen = slots_match_len f.kind f.slots items v.5 in
+    let lt_sl : known.args.index < slots_len f.slots = omega (known.len.ensures.value, known.if-index-len.is, ilen, ap (λ r. length r.items) f.is) in
+    let elem = decode_from_elem f.kind f.slots f.base f.starts.items f.extras.items 0 (slots_len f.slots) known.args.index omega lt_sl in
+    let seq_bnd = subst (λ xs. (k : ℕ) (x : points-Extra) → get_elem? xs k ≡ Some x → x.seq < U64_MOD) (sym v.7) (extras_seq_lt f.kind f.base items known.ranges-fields_of-self.self-base) in
+    let no_extra : find_extra f.extras.items ((f.base + known.args.index) % U64_MOD) ≡ None =
+        elim known.if-len-gt0.branch [
+          | inl way ↦
+              elim way.after-match-find_extra_idx.branch [
+                | inl arm ↦
+                    let (e, at_e, _) = rw arm.in-Some.is at way.find_extra_idx.ensures.value in
+                    let at_none : get_elem? f.extras.items arm.in-Some.field-0 ≡ None = grind (arm.get.ensures.value, arm.in-None-get.is) in
+                    absurd (grind (at_e, at_none))
+                | inr arm ↦
+                    let miss = rw arm.in-None.is at way.find_extra_idx.ensures.value in
+                    find_extra_none_of_miss f.extras.items f.base known.args.index (omega (lt_sl, v.0, v.1)) seq_bnd (λ i e at eq. miss i e at (eq ∙ sym known.off.is)) ]
+          | inr way ↦
+              let nil : f.extras.items ≡ [] = empty_len f.extras.items (omega (known.len-2.ensures.value, way.if-len-gt0.is)) in
+              rw nil refl ] in
+    let add0 : 0 + known.args.index ≡ known.args.index = omega in
+    let rule_eq_at : known.rule_at-rule.result ≡ rule_at_offset f.starts.items f.base known.args.index types.points-StartRule.None =
+        known.rule_at-rule.ensures.value ∙ ap (λ o. rule_at_offset f.starts.items f.base o types.points-StartRule.None) known.off.is in
+    let at_items : get_elem? items known.args.index ≡ decode_slot_at f.kind f.slots known.args.index known.rule_at-rule.result =
+        elem ∙ rw (add0, no_extra, rule_eq_at) refl in
+    rw f.is (elim known.match-slots.branch [
+      | inl way ↦
+          let at_s : get_elem? way.in-Numeric.field-0.items known.args.index ≡ Some way.in_ok-slot.field-0.now = grind (way.get-slot.ensures.value, way.in_ok-slot.is) in
+          way.value-is ∙ ap Some way.decode_slot20.ensures.value ∙ sym (at_items ∙ rw (way.in-Numeric.is, at_s) refl)
+      | inr way ↦
+          let at_h : get_elem? way.in-Histogram.field-0.items known.args.index ≡ Some way.in_ok-head.field-0.now = grind (way.get-head.ensures.value, way.in_ok-head.is) in
+          way.value-is ∙ ap Some way.decode_header_point.ensures.value ∙ sym (at_items ∙ rw (way.in-Histogram.is, at_h) refl) ])
+  where
+    empty_len : {A : Type 0} (xs : List A) → length xs ≡ 0 → xs ≡ []
+    empty_len [] _ = refl
+    empty_len (_ ∷ _) bad = absurd omega
+
+-- ---- Rehousing proofs (all 5 keep items unchanged!)
+
+pub points-impl-PointRing-rehouse_starts-invariant_of-self {𝓁} : points-impl-PointRing-rehouse_starts-invariant_of-self-goal {𝓁}
+points-impl-PointRing-rehouse_starts-invariant_of-self known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let rlen : rle_count f.kind items ≡ length f.starts.items = starts_runs_len f.kind 0 f.base types.points-StartRule.None items ∙ sym (ap length v.6) in
+    let st_eq : known.borrow-rehouse.new.items ≡ f.starts.items =
+        ap (λ r. r.items) known.rehouse.ensures.value.0 ∙ take_short (length known.args.slots) f.starts.items (omega (known.requires, ap (λ r. rle_count r.kind r.items) f.is, rlen)) in
+    let cap_eq : known.borrow-rehouse.new.capacity ≡ length known.args.slots = ap (λ r. r.capacity) known.rehouse.ensures.value.0 in
+    record { valid =
+        ( v.0, v.1
+        , omega (ap length st_eq, cap_eq, known.requires, ap (λ r. rle_count r.kind r.items) f.is, rlen)
+        , v.3
+        , subst (λ xs. ValidPoints f.kind (decode_all f.kind f.slots f.base xs f.extras.items)) (sym st_eq) v.4
+        , subst (λ xs. SlotsMatch f.kind f.slots (decode_all f.kind f.slots f.base xs f.extras.items)) (sym st_eq) v.5
+        , subst (λ xs. xs ≡ starts_runs f.kind f.base types.points-StartRule.None (decode_all f.kind f.slots f.base xs f.extras.items)) (sym st_eq) v.6
+        , subst (λ xs. f.extras.items ≡ extras_list f.kind f.base (decode_all f.kind f.slots f.base xs f.extras.items)) (sym st_eq) v.7 ) }
+
+pub points-impl-PointRing-rehouse_starts-returns {𝓁} : points-impl-PointRing-rehouse_starts-returns-goal {𝓁}
+points-impl-PointRing-rehouse_starts-returns known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let rlen : rle_count f.kind items ≡ length f.starts.items = starts_runs_len f.kind 0 f.base types.points-StartRule.None items ∙ sym (ap length v.6) in
+    let st_eq : known.borrow-rehouse.new.items ≡ f.starts.items =
+        ap (λ r. r.items) known.rehouse.ensures.value.0 ∙ take_short (length known.args.slots) f.starts.items (omega (known.requires, ap (λ r. rle_count r.kind r.items) f.is, rlen)) in
+    grind (known.end-self, f.is, known.rehouse.ensures.value, st_eq)
+
+pub points-impl-PointRing-rehouse_extras-invariant_of-self {𝓁} : points-impl-PointRing-rehouse_extras-invariant_of-self-goal {𝓁}
+points-impl-PointRing-rehouse_extras-invariant_of-self known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let elen : extra_count f.kind items ≡ length f.extras.items = extras_list_len f.kind 0 f.base items ∙ sym (ap length v.7) in
+    let ex_eq : known.borrow-rehouse.new.items ≡ f.extras.items =
+        ap (λ r. r.items) known.rehouse.ensures.value.0 ∙ take_short (length known.args.slots) f.extras.items (omega (known.requires, ap (λ r. extra_count r.kind r.items) f.is, elen)) in
+    let cap_eq : known.borrow-rehouse.new.capacity ≡ length known.args.slots = ap (λ r. r.capacity) known.rehouse.ensures.value.0 in
+    record { valid =
+        ( v.0, v.1, v.2
+        , omega (ap length ex_eq, cap_eq, known.requires, ap (λ r. extra_count r.kind r.items) f.is, elen)
+        , subst (λ xs. ValidPoints f.kind (decode_all f.kind f.slots f.base f.starts.items xs)) (sym ex_eq) v.4
+        , subst (λ xs. SlotsMatch f.kind f.slots (decode_all f.kind f.slots f.base f.starts.items xs)) (sym ex_eq) v.5
+        , subst (λ xs. f.starts.items ≡ starts_runs f.kind f.base types.points-StartRule.None (decode_all f.kind f.slots f.base f.starts.items xs)) (sym ex_eq) v.6
+        , subst (λ xs. xs ≡ extras_list f.kind f.base (decode_all f.kind f.slots f.base f.starts.items xs)) (sym ex_eq) v.7 ) }
+
+pub points-impl-PointRing-rehouse_extras-returns {𝓁} : points-impl-PointRing-rehouse_extras-returns-goal {𝓁}
+points-impl-PointRing-rehouse_extras-returns known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let elen : extra_count f.kind items ≡ length f.extras.items = extras_list_len f.kind 0 f.base items ∙ sym (ap length v.7) in
+    let ex_eq : known.borrow-rehouse.new.items ≡ f.extras.items =
+        ap (λ r. r.items) known.rehouse.ensures.value.0 ∙ take_short (length known.args.slots) f.extras.items (omega (known.requires, ap (λ r. extra_count r.kind r.items) f.is, elen)) in
+    grind (known.end-self, f.is, known.rehouse.ensures.value, ex_eq)

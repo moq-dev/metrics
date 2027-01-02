@@ -5,12 +5,14 @@ ghost { from native.List use get_elem? };
 use metrics_wire::model::{CounterValue, ExpHistogram, GaugeValue, NonNegativeFinite, SamplePoint, SamplePointValue, SeriesKind};
 use metrics_sketch::SketchError;
 use crate::adapter;
+use crate::chunks::{next_capacity, ChunkedRing, CHUNK_LEN, MAX_CHUNKED_CAP};
 use crate::delta::IngestDelta;
 use crate::error::{refusal_of, Refusal};
 use crate::identity::{SeriesClass, StoredLabel};
 use crate::journal::{Journal, Op};
 use crate::key::SeriesKey;
 use crate::limits::{count, Budget, Limits, LimitsConfig, Stats, FIRST_POINTS};
+use crate::points::{ChunkTable, Extra, PointRing, SmallPoints, StartRun};
 use crate::ring::Ring;
 use crate::slab::Slot;
 use crate::symbol::Sym;
@@ -150,6 +152,93 @@ pub struct State {
     pub is_used: bool,
 }
 
+/// Side storage allocated only for histogram series so numeric series pay zero heap bytes.
+#[derive(Drop)]
+pub struct HistSide {
+    pub last: Option<ExpHistogram>,
+    /// One for each point of a histogram, and nothing for its end markers.
+    pub ring: ChunkedRing<Option<ExpHistogram>>,
+}
+
+impl HistSide {
+    pub fn for_kind(has_histograms: bool, capacity: usize) -> Result<Vec<HistSide>, Refusal>
+        requires { (0 < capacity) × (capacity ≤ 64) }
+        ensures {
+            (hist : _) → result ≡ Ok hist →
+              cond has_histograms
+                ((side : _) × (hist ≡ [ side ]) × (side.last ≡ None) × (side.ring.capacity ≡ capacity) × (side.ring.items ≡ []))
+                (hist ≡ [])
+        }
+    {
+        let mut out = Vec::new();
+        if !has_histograms { return Ok(out); }
+        let slots = ChunkedRing::<Option<ExpHistogram>>::none_buffer(capacity).ok_or(Refusal::Allocation)?;
+        let side = HistSide { last: None, ring: ChunkedRing::<Option<ExpHistogram>>::from_small(slots).ok_or(Refusal::Allocation)? };
+        out.try_reserve_exact(1).map_err(|_| Refusal::Allocation)?;
+        out.try_push(side).map_err(|_| Refusal::Allocation)?;
+        Ok(out)
+    }
+}
+
+fn pop_hist(hist: &mut Vec<HistSide>) -> Option<Option<ExpHistogram>>
+    ensures { (result ≡ specs.ring.oldest (specs.series.ring_of_vec hist.old).items) × (hist.new ≡ specs.series.map_ring specs.ring.popped hist.old) }
+{ match hist.get_mut(0) { Some(side) => side.ring.pop(None), None => None } }
+
+fn pop_last_hist(hist: &mut Vec<HistSide>) -> Option<Option<ExpHistogram>>
+    ensures { (result ≡ specs.ring.newest (specs.series.ring_of_vec hist.old).items) × (hist.new ≡ specs.series.map_ring specs.ring.popped_last hist.old) }
+{ match hist.get_mut(0) { Some(side) => side.ring.pop_last(None), None => None } }
+
+fn push_hist(hist: &mut Vec<HistSide>, buckets: Option<ExpHistogram>)
+    ensures { hist.new ≡ specs.series.map_ring (specs.ring.pushed buckets) hist.old }
+{ if let Some(side) = hist.get_mut(0) { side.ring.push(buckets); } }
+
+fn push_first_hist(hist: &mut Vec<HistSide>, buckets: Option<ExpHistogram>)
+    ensures { hist.new ≡ specs.series.map_ring (specs.ring.pushed_first buckets) hist.old }
+{ if let Some(side) = hist.get_mut(0) { side.ring.push_first(buckets); } }
+
+fn rehouse_hist(hist: &mut Vec<HistSide>, slots: Vec<Option<ExpHistogram>>) -> Vec<Option<ExpHistogram>>
+    requires { specs.series.OneChunk (length slots) hist.old }
+    ensures { (hist.new ≡ specs.series.map_ring (specs.ring.rehoused (length slots)) hist.old) × (length result ≡ (specs.series.ring_of_vec hist.old).capacity) }
+{ match hist.get_mut(0) { Some(side) => side.ring.rehouse_small_opt(slots), None => Vec::new() } }
+
+fn grow_hist(hist: &mut Vec<HistSide>, capacity: usize, chunk: Vec<Option<ExpHistogram>>, table: Vec<Vec<Option<ExpHistogram>>>) -> Vec<Vec<Option<ExpHistogram>>>
+    requires { specs.series.OneMoreChunk capacity (length chunk) (length table) hist.old }
+    ensures {
+        (hist.new ≡ specs.series.map_ring (specs.ring.rehoused capacity) hist.old)
+        × (length result ≡ specs.chunks.chunk_count (specs.series.ring_of_vec hist.old).capacity)
+    }
+{ match hist.get_mut(0) { Some(side) => side.ring.grow_chunk(capacity, chunk, table), None => Vec::new() } }
+
+fn shrink_hist(hist: &mut Vec<HistSide>, capacity: usize, table: Vec<Vec<Option<ExpHistogram>>>)
+    requires { specs.series.OneLessChunk capacity (length table) hist.old }
+    ensures { hist.new ≡ specs.series.map_ring (specs.ring.rehoused capacity) hist.old }
+{ if let Some(side) = hist.get_mut(0) { side.ring.shrink_chunk(capacity, table); } }
+
+fn replace_last_hist(hist: &mut Vec<HistSide>, next: Option<ExpHistogram>) -> Option<ExpHistogram>
+    ensures { (result ≡ specs.series.last_of_vec hist.old) × (hist.new ≡ specs.series.with_last next hist.old) }
+{ match hist.get_mut(0) { Some(side) => std::mem::replace(&mut side.last, next), None => None } }
+
+/// Buffers for larger rings, which are allocated before anything changes.
+#[derive(Drop)]
+enum Room {
+    Small(SmallPoints, Vec<Option<ExpHistogram>>),
+    /// The new capacity, one more chunk, and tables with a place for it.
+    Chunk(usize, SmallPoints, ChunkTable, Vec<Option<ExpHistogram>>, Vec<Vec<Option<ExpHistogram>>>),
+    Starts(Vec<Option<StartRun>>),
+    Extras(Vec<Option<Extra>>),
+}
+
+/// What the rings of a series had before they grew. Undoing puts it back, and never allocates.
+#[derive(Drop)]
+pub enum Growth {
+    /// The only chunks, which larger ones replaced.
+    Small(SmallPoints, Vec<Option<ExpHistogram>>),
+    /// The capacity before one more chunk, and the tables of the chunks.
+    Chunk(usize, ChunkTable, Vec<Vec<Option<ExpHistogram>>>),
+    Starts(Vec<Option<StartRun>>),
+    Extras(Vec<Option<Extra>>),
+}
+
 #[derive(Drop)]
 pub struct Series {
     pub node: PrefixSlot,
@@ -160,28 +249,38 @@ pub struct Series {
     pub labels: Vec<StoredLabel>,
     pub kind: StreamKind,
     pub state: State,
-    pub last_histogram: Option<ExpHistogram>,
+    pub hist: Vec<HistSide>,
     /// The batch that made or changed it last. While that is applied, nothing evicts the series.
     pub batch: u64,
     pub seen_ms: u64,
-    pub points: Ring<Point>,
-    /// One for each point of a histogram, and nothing for its end markers.
-    pub histograms: Ring<Option<ExpHistogram>>,
+    pub points: PointRing,
     pub identity_bytes: u64,
     pub ring_bytes: u64,
     pub heap_bytes: u64,
-    ghost paired: { specs.series.Paired kind points histograms },
+    ghost paired: { specs.series.Paired kind points hist },
 }
 
 /// Each tenant reserves this for its catch-alls, so an overflow series starts with a single point.
 /// No limit is zero, so the `max` changes nothing.
 pub fn first_capacity(limits: &Limits, is_overflow: bool) -> usize
-    ensures { 0 < result }
+    ensures { (0 < result) × (result ≤ 64) }
 { if is_overflow { 1 } else { FIRST_POINTS.min(limits.of.max_points_per_series as usize).max(1) } }
 
-pub fn ring_bytes(capacity: usize, has_histograms: bool) -> u64 {
-    let histograms = if has_histograms { Ring::<Option<ExpHistogram>>::bytes(capacity) } else { 0 };
-    Ring::<Point>::bytes(capacity).saturating_add(histograms)
+/// What the slots of a ring with this capacity take, and the buckets beside them.
+fn slot_bytes(capacity: usize, has_histograms: bool) -> u64 {
+    let histograms = if has_histograms { ChunkedRing::<Option<ExpHistogram>>::bytes(capacity) } else { 0 };
+    PointRing::slot_bytes(capacity, has_histograms).saturating_add(histograms)
+}
+
+fn table_bytes(chunks: usize, has_histograms: bool) -> u64 {
+    (chunks as u64).saturating_mul(std::mem::size_of::<Vec<Point>>() as u64).saturating_mul(if has_histograms { 2 } else { 1 })
+}
+
+/// The heap of the rings of a series with room for this many points, runs of starts and points that aren't compact.
+pub fn ring_bytes(capacity: usize, has_histograms: bool, starts: usize, extras: usize) -> u64 {
+    let side = if has_histograms { std::mem::size_of::<HistSide>() as u64 } else { 0 };
+    slot_bytes(capacity, has_histograms).saturating_add(side)
+        .saturating_add(PointRing::starts_bytes(starts)).saturating_add(PointRing::extras_bytes(extras))
 }
 
 fn sum(one: NonNegativeFinite, two: NonNegativeFinite) -> Option<NonNegativeFinite> { NonNegativeFinite::new(one.get() + two.get()) }
@@ -238,9 +337,9 @@ impl Store<'_> {
 const STEP_SCAN: usize = 8;
 
 impl Series {
-    pub fn new(node: PrefixSlot, class: SeriesClass, name: Sym, labels: Vec<StoredLabel>, kind: StreamKind, now_ms: u64, points: Ring<Point>, histograms: Ring<Option<ExpHistogram>>) -> Series
-        requires { specs.series.Paired kind points histograms }
-        ensures { (specs.series.whole result.state.total ≡ 0) × (result.histograms ≡ histograms) }
+    pub fn new(node: PrefixSlot, class: SeriesClass, name: Sym, labels: Vec<StoredLabel>, kind: StreamKind, now_ms: u64, points: PointRing, hist: Vec<HistSide>) -> Series
+        requires { specs.series.Paired kind points hist }
+        ensures { (specs.series.whole result.state.total ≡ 0) × (result.hist ≡ hist) }
         ensures identity { (result.node ≡ node) × (result.class ≡ class) × (result.name ≡ name) × (result.labels ≡ labels) × (result.kind ≡ kind) }
     {
         let total = match kind {
@@ -250,9 +349,21 @@ impl Series {
         Series {
             node, class, is_floor: false, name, labels, kind,
             state: State { total, start_ms: None, last: None, last_ms: None, ended_ms: None, evicted_ms: None, is_used: false },
-            last_histogram: None, batch: 0, seen_ms: now_ms, points, histograms, identity_bytes: 0, ring_bytes: 0, heap_bytes: 0,
+            hist, batch: 0, seen_ms: now_ms, points, identity_bytes: 0, ring_bytes: 0, heap_bytes: 0,
         }
     }
+
+    pub fn last_histogram(&self) -> Option<&ExpHistogram>
+        ensures { elim result [ Some value ↦ specs.series.last_of self.now ≡ Some value.now | None ↦ specs.series.last_of self.now ≡ None ] }
+    { match self.hist.get(0) { Some(side) => side.last.as_ref(), None => None } }
+
+    pub fn histogram(&self, index: usize) -> Option<&ExpHistogram>
+        ensures { elim result [ Some value ↦ get_elem? (specs.series.ring_of self.now).items index ≡ Some (Some value.now) | None ↦ ⊤ ] }
+    { match self.hist.get(0) { Some(side) => side.ring.get(index)?.as_ref(), None => None } }
+
+    pub fn histograms_capacity(&self) -> usize
+        ensures { result ≡ (specs.series.ring_of self.now).capacity }
+    { match self.hist.get(0) { Some(side) => side.ring.capacity(), None => 0 } }
 
     /// All that the budget was charged for this series.
     pub fn charged(&self) -> u64
@@ -312,7 +423,7 @@ impl Series {
         if store.limits.keep_unflushed && self.points.get(0).map_or(false, |point| point.cursor > store.flushed) { return Err(Refusal::Unflushed); }
         store.log.reserve(1)?;
         let Some(point) = self.points.pop() else { return Ok(()); };
-        let histogram = self.histograms.pop();
+        let histogram = pop_hist(&mut self.hist);
         let bytes = match &histogram { Some(histogram) => adapter::heap_of(histogram), None => 0 };
         self.free(store.budget, bytes);
         self.note(store, Op::Popped(store.id, point, histogram))?;
@@ -323,26 +434,125 @@ impl Series {
         Ok(())
     }
 
-    /// Doubles the rings within the limit, if the bytes for it are free.
+    /// What rings of this size take beyond what the series was charged for them.
+    fn growth_bytes(&self, capacity: usize, starts: usize, extras: usize) -> u64 {
+        ring_bytes(capacity, self.kind.is_histogram(), starts, extras).saturating_sub(self.ring_bytes)
+    }
+
+    fn more_small(&self, capacity: usize) -> Result<Room, Refusal>
+        requires { (self.now.points.capacity < capacity) × (capacity ≤ 64) }
+        ensures { (room : _) → result ≡ Ok room → specs.series.Larger room self.now × (specs.series.roomy room self.now ≡ capacity) }
+    {
+        let points = PointRing::small_buffer(self.kind, capacity).ok_or(Refusal::Allocation)?;
+        let places = if self.kind.is_histogram() { capacity } else { 0 };
+        let histograms = ChunkedRing::<Option<ExpHistogram>>::none_buffer(places).ok_or(Refusal::Allocation)?;
+        Ok(Room::Small(points, histograms))
+    }
+
+    fn more_chunk(&self, capacity: usize) -> Result<Room, Refusal>
+        requires {
+            (64 ≤ self.now.points.capacity) × (self.now.points.capacity % 64 ≡ 0) × (self.now.points.capacity < capacity)
+            × (capacity ≤ self.now.points.capacity + 64) × (capacity ≤ specs.chunks.MAX_CHUNKED_CAP)
+        }
+        ensures { (room : _) → result ≡ Ok room → specs.series.Larger room self.now × (specs.series.roomy room self.now ≡ capacity) }
+    {
+        let count = self.points.chunk_len() + 1;
+        let chunk = PointRing::chunk_buffer(self.kind).ok_or(Refusal::Allocation)?;
+        let table = PointRing::table_buffer(self.kind, count).ok_or(Refusal::Allocation)?;
+        let (places, rows) = if self.kind.is_histogram() { (CHUNK_LEN, count) } else { (0, 0) };
+        let places = ChunkedRing::<Option<ExpHistogram>>::none_buffer(places).ok_or(Refusal::Allocation)?;
+        let rows = ChunkedRing::<Option<ExpHistogram>>::table_buffer(rows).ok_or(Refusal::Allocation)?;
+        Ok(Room::Chunk(capacity, chunk, table, places, rows))
+    }
+
+    /// Takes larger buffers, and gives what they replace.
+    fn enlarge(&mut self, room: Room) -> Growth
+        requires { specs.series.Larger room self.old }
+        ensures { self.new ≡ specs.series.enlarged room self.old }
+        ensures back { specs.series.SameStock self.old (specs.series.ungrown result self.new) }
+    {
+        match room {
+            Room::Small(points, histograms) => Growth::Small(self.points.rehouse_small(points), rehouse_hist(&mut self.hist, histograms)),
+            Room::Chunk(capacity, chunk, table, places, rows) => {
+                let from = self.points.capacity();
+                Growth::Chunk(from, self.points.grow_chunk(capacity, chunk, table), grow_hist(&mut self.hist, capacity, places, rows))
+            }
+            Room::Starts(starts) => Growth::Starts(self.points.rehouse_starts(starts)),
+            Room::Extras(extras) => Growth::Extras(self.points.rehouse_extras(extras)),
+        }
+    }
+
+    /// Takes larger buffers for these bytes. What they replace stays in the journal until the batch is committed.
+    fn take_room(&mut self, store: &mut Store<'_>, room: Room, bytes: u64) -> Result<(), Refusal>
+        requires { specs.series.Paid self.old store.old.budget.old }
+        requires larger { specs.series.Larger room self.old × (specs.series.roomy room self.old ≤ max store.old.limits.max_points_per_series self.old.points.capacity) }
+        ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures sheds { specs.series.Sheds self.old self.new }
+        ensures room { (self.new.points.items ≡ self.old.points.items) × (self.old.points.capacity ≤ self.new.points.capacity) }
+    {
+        store.log.reserve(1)?;
+        if !store.budget.charge(bytes) { return Ok(()); }
+        let growth = self.enlarge(room);
+        let before = self.ring_bytes;
+        self.ring_bytes = before.saturating_add(bytes);
+        self.note(store, Op::Grown(store.id, growth, before))
+    }
+
+    /// Doubles the rings up to one chunk, and then adds chunks, within the limit and if the bytes for it are free. The
+    /// points of a small ring are in two places until the batch is committed, and those of the chunks never move.
     fn grow(&mut self, store: &mut Store<'_>) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
         ensures sheds { specs.series.Sheds self.old self.new }
         ensures room { (self.new.points.items ≡ self.old.points.items) × (self.old.points.capacity ≤ self.new.points.capacity) }
     {
-        let capacity = self.points.capacity().saturating_mul(2).min(store.limits.max_points_per_series as usize);
-        let bytes = ring_bytes(capacity, self.kind.is_histogram());
-        if capacity <= self.points.capacity() || !store.budget.is_ample(bytes) { return Ok(()); }
-        store.log.reserve(1)?;
-        let points = Ring::<Point>::buffer(capacity).ok_or(Refusal::Allocation)?;
-        let histograms = Ring::<Option<ExpHistogram>>::buffer(if self.kind.is_histogram() { capacity } else { 0 }).ok_or(Refusal::Allocation)?;
-        if !store.budget.charge(bytes) { return Ok(()); }
-        let points = self.points.rehouse(points);
-        let histograms = self.histograms.rehouse(histograms);
-        store.budget.refund(self.ring_bytes);
-        let before = self.ring_bytes;
-        self.ring_bytes = bytes;
-        self.note(store, Op::Grown(store.id, points, histograms, before))
+        let from = self.points.capacity();
+        let capacity = next_capacity(from, (store.limits.max_points_per_series as usize).min(MAX_CHUNKED_CAP));
+        if capacity <= from || (from >= CHUNK_LEN && from % CHUNK_LEN != 0) { return Ok(()); }
+        let bytes = self.growth_bytes(capacity, self.points.starts_capacity(), self.points.extras_capacity());
+        let replaced = if from < CHUNK_LEN { slot_bytes(from, self.kind.is_histogram()) } else { table_bytes(self.points.chunk_len(), self.kind.is_histogram()) };
+        if !store.budget.is_ample(bytes.saturating_add(replaced)) { return Ok(()); }
+        let room = if from < CHUNK_LEN { self.more_small(capacity)? } else { self.more_chunk(capacity)? };
+        self.take_room(store, room, bytes)
+    }
+
+    /// The same for the runs of starts, or for the points that aren't compact. The first of them may use what the
+    /// headroom keeps, as a sample would be refused without it, but nothing that its buckets need.
+    fn grow_side(&mut self, store: &mut Store<'_>, is_start: bool, heap: u64) -> Result<(), Refusal>
+        requires { specs.series.Paid self.old store.old.budget.old }
+        ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures sheds { specs.series.Sheds self.old self.new }
+        ensures room { (self.new.points.items ≡ self.old.points.items) × (self.old.points.capacity ≤ self.new.points.capacity) }
+    {
+        let limit = store.limits.max_points_per_series as usize;
+        let (starts, extras) = (self.points.starts_capacity(), self.points.extras_capacity());
+        let (from, to) = if is_start { (starts, self.points.next_starts_cap(limit)) } else { (extras, self.points.next_extras_cap(limit)) };
+        if to <= from { return Ok(()); }
+        let bytes = if is_start { self.growth_bytes(self.points.capacity(), to, extras) } else { self.growth_bytes(self.points.capacity(), starts, to) };
+        let replaced = if is_start { PointRing::starts_bytes(from) } else { PointRing::extras_bytes(from) };
+        let needed = bytes.saturating_add(replaced).saturating_add(heap);
+        if !(if from == 0 { store.budget.left() >= needed } else { store.budget.is_ample(needed) }) { return Ok(()); }
+        let room = if is_start { Room::Starts(Ring::<StartRun>::buffer(to).ok_or(Refusal::Allocation)?) }
+            else { Room::Extras(Ring::<Extra>::buffer(to).ok_or(Refusal::Allocation)?) };
+        self.take_room(store, room, bytes)
+    }
+
+    /// Makes room beside the slots for what they can't say of a point: its start, or all of it. If the budget has none,
+    /// the oldest points go.
+    fn fit(&mut self, store: &mut Store<'_>, point: Point, heap: u64) -> Result<(), Refusal>
+        requires { specs.series.Paid self.old store.old.budget.old }
+        ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures sheds { specs.series.Sheds self.old self.new }
+        ensures room { result ≡ Ok tt → specs.points.can_push point self.new.points ≡ true }
+    {
+        if self.points.can_push(point) { return Ok(()); }
+        if self.points.needs_start(point) { self.grow_side(store, true, heap)?; }
+        if self.points.needs_extra(point) { self.grow_side(store, false, heap)?; }
+        for _ in 0..self.points.len() {
+            if self.points.can_push(point) { break; }
+            self.pop(store)?;
+        }
+        if self.points.can_push(point) { Ok(()) } else { Err(store.full(PointRing::starts_bytes(1).saturating_add(PointRing::extras_bytes(1)))) }
     }
 
     /// Evicts this series' own oldest points until the bytes fit. Beyond the headroom it gives up no more than it takes.
@@ -351,7 +561,7 @@ impl Series {
         ensures { specs.series.Moves self.old self.new store.old store.new }
         ensures sheds { specs.series.Sheds self.old self.new }
     {
-        let snapshot = adapter::heap_of(&self.last_histogram);
+        let snapshot = adapter::heap_of_ref(self.last_histogram());
         if bytes > store.budget.left().saturating_add(self.heap_bytes.saturating_sub(snapshot)) { return Err(store.full(bytes)); }
         let before = store.budget.left();
         for _ in 0..self.points.len() {
@@ -363,8 +573,8 @@ impl Series {
         if store.budget.left() >= bytes { Ok(()) } else { Err(store.full(bytes)) }
     }
 
-    /// Makes room for one more point with these bytes of buckets. If the ring or the budget is full, the oldest points of
-    /// this series go, and no other's.
+    /// Makes a free slot for one more point with these bytes of buckets. If the ring or the budget is full, the oldest
+    /// points of this series go, and no other's.
     fn make_way(&mut self, store: &mut Store<'_>, bytes: u64) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
@@ -383,6 +593,17 @@ impl Series {
         Ok(())
     }
 
+    /// Makes room for all of this point.
+    fn admit(&mut self, store: &mut Store<'_>, point: Point, heap: u64) -> Result<(), Refusal>
+        requires { specs.series.Paid self.old store.old.budget.old }
+        ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures sheds { specs.series.Sheds self.old self.new }
+        ensures room { result ≡ Ok tt → specs.points.can_push point self.new.points ≡ true }
+    {
+        self.make_way(store, heap)?;
+        self.fit(store, point, heap)
+    }
+
     /// Stores a point, for which old ones may have to go.
     fn append(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, kind: PointKind, value: PointValue, buckets: Option<ExpHistogram>) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
@@ -391,12 +612,13 @@ impl Series {
         ensures ended { buckets ≡ None → specs.series.Sheds self.old self.new }
     {
         let heap = adapter::heap_of(&buckets);
-        self.make_way(store, heap)?;
+        let point = Point { timestamp_ms, cursor: store.cursor, start_ms, kind, value };
+        self.admit(store, point, heap)?;
         store.log.reserve(1)?;
         if !store.budget.charge(heap) { return Err(store.full(heap)); }
         self.heap_bytes = self.heap_bytes.saturating_add(heap);
-        if self.kind.is_histogram() { self.histograms.push(buckets); }
-        self.points.push(Point { timestamp_ms, cursor: store.cursor, start_ms, kind, value });
+        push_hist(&mut self.hist, buckets);
+        self.points.push(point);
         let delta = IngestDelta::Point { series: store.key, cursor: store.cursor, timestamp_ms, start_ms, kind, value };
         self.note(store, Op::Pushed(store.id, delta))
     }
@@ -410,7 +632,7 @@ impl Series {
         let step = timestamp_ms.checked_div(store.limits.overflow_step_ms);
         for back in 1..STEP_SCAN {
             let Some(index) = self.points.len().checked_sub(back) else { return Ok(false); };
-            let Some(point) = self.points.get(index).copied() else { return Ok(false); };
+            let Some(point) = self.points.get(index) else { return Ok(false); };
             if point.cursor <= store.sealed { return Ok(false); }
             if point.timestamp_ms.checked_div(store.limits.overflow_step_ms) != step { continue; }
             // Preserve the target time even if another frame displaces this
@@ -435,7 +657,7 @@ impl Series {
         requires { specs.series.Paid self.old store.old.budget.old }
         requires at { specs.series.Values index before self.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
-        ensures same { result ≡ Ok true → self.new.histograms ≡ self.old.histograms }
+        ensures same { result ≡ Ok true → specs.series.ring_of self.new ≡ specs.series.ring_of self.old }
         ensures done { result ≡ Ok false → ⊥ }
     {
         store.log.reserve(1)?;
@@ -449,9 +671,9 @@ impl Series {
         requires at { specs.series.Values index types.series-PointValue.Histogram self.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
         ensures merged { result ≡ Ok true → specs.series.Merges buckets.now self.old self.new }
-        ensures same { result ≡ Ok false → self.new.histograms ≡ self.old.histograms }
+        ensures same { result ≡ Ok false → specs.series.ring_of self.new ≡ specs.series.ring_of self.old }
     {
-        let Some(Some(old)) = self.histograms.get(index) else { return Ok(false); };
+        let Some(old) = self.histogram(index) else { return Ok(false); };
         let mut both = adapter::copy(old).map_err(|error| refusal_of(error))?;
         match both.merge(buckets) {
             Ok(()) => (),
@@ -470,18 +692,21 @@ impl Series {
     }
 
     fn set_value(&mut self, index: usize, value: PointValue)
-        ensures { self.new ≡ record self.old { points = specs.series.revalued index value self.old.points } }
-    { if let Some(point) = self.points.get_mut(index) { point.value = value; } }
+        ensures { self.new ≡ record self.old { points = specs.points.revalued index value self.old.points } }
+    { self.points.set_value(index, value); }
 
     fn set_buckets(&mut self, index: usize, buckets: Option<ExpHistogram>) -> Option<ExpHistogram>
         ensures {
-            elim (get_elem? self.old.histograms.items index) [
-              | Some before ↦ (result ≡ before) × (self.new ≡ record self.old { histograms = specs.ring.written index buckets self.old.histograms })
+            elim (get_elem? (specs.series.ring_of self.old).items index) [
+              | Some before ↦ (result ≡ before) × (self.new ≡ record self.old { hist = specs.series.map_ring (specs.ring.written index buckets) self.old.hist })
               | None ↦ (result ≡ None) × (self.new ≡ self.old)
             ]
         }
     {
-        match self.histograms.get_mut(index) { Some(place) => std::mem::replace(place, buckets), None => None }
+        match self.hist.get_mut(0) {
+            Some(side) => match side.ring.get_mut(index) { Some(place) => std::mem::replace(place, buckets), None => None },
+            None => None,
+        }
     }
 
     fn seen(&mut self, timestamp_ms: u64)
@@ -607,8 +832,8 @@ impl Series {
     pub fn observe(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, is_new: bool, sample: SamplePointValue<'_>) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Alters self.old self.new store.old store.new }
-        ensures unknown { self.old.state.last ≡ None → self.old.last_histogram ≡ None → is_new ≡ false → self.new.state.total ≡ self.old.state.total }
-        ensures fresh { self.old.state.last ≡ None → self.old.last_histogram ≡ None → is_new ≡ true → result ≡ Ok tt → specs.series.whole self.new.state.total ≡ specs.series.whole self.old.state.total + specs.series.amount sample }
+        ensures unknown { self.old.state.last ≡ None → specs.series.last_of self.old ≡ None → is_new ≡ false → self.new.state.total ≡ self.old.state.total }
+        ensures fresh { self.old.state.last ≡ None → specs.series.last_of self.old ≡ None → is_new ≡ true → result ≡ Ok tt → specs.series.whole self.new.state.total ≡ specs.series.whole self.old.state.total + specs.series.amount sample }
         ensures least { specs.series.whole self.old.state.total ≤ specs.series.whole self.new.state.total }
         ensures most { specs.series.whole self.new.state.total ≤ specs.series.whole self.old.state.total + specs.series.amount sample }
         ensures refused { (refusal : _) → result ≡ Err refusal → specs.series.SameNumbers self.old.state self.new.state }
@@ -710,11 +935,12 @@ impl Series {
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
     {
+        if self.hist.is_empty() { return Ok(()); }
         store.log.reserve(1)?;
         let heap = adapter::heap_bytes(&snapshot);
         if !store.budget.charge(heap) { return Err(store.full(heap)); }
         self.heap_bytes = self.heap_bytes.saturating_add(heap);
-        let before = std::mem::replace(&mut self.last_histogram, Some(snapshot));
+        let before = replace_last_hist(&mut self.hist, Some(snapshot));
         self.free(store.budget, adapter::heap_of(&before));
         self.note(store, Op::Snapshot(store.id, before))
     }
@@ -722,13 +948,13 @@ impl Series {
     fn observe_histogram(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, is_new: bool, value: &ExpHistogram) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Alters self.old self.new store.old store.new }
-        ensures unknown { self.old.last_histogram ≡ None → is_new ≡ false → self.new.state.total ≡ self.old.state.total }
-        ensures fresh { self.old.last_histogram ≡ None → is_new ≡ true → result ≡ Ok tt → specs.series.whole self.new.state.total ≡ specs.series.whole self.old.state.total + value.now.count_total }
+        ensures unknown { specs.series.last_of self.old ≡ None → is_new ≡ false → self.new.state.total ≡ self.old.state.total }
+        ensures fresh { specs.series.last_of self.old ≡ None → is_new ≡ true → result ≡ Ok tt → specs.series.whole self.new.state.total ≡ specs.series.whole self.old.state.total + value.now.count_total }
         ensures least { specs.series.whole self.old.state.total ≤ specs.series.whole self.new.state.total }
         ensures most { specs.series.whole self.new.state.total ≤ specs.series.whole self.old.state.total + value.now.count_total }
         ensures refused { (refusal : _) → result ≡ Err refusal → specs.series.SameNumbers self.old.state self.new.state }
     {
-        let (kind, increase) = match &self.last_histogram {
+        let (kind, increase) = match self.last_histogram() {
             None => if is_new {
                 (PointKind::Start, adapter::copy(value).map_err(|error| refusal_of(error))?)
             } else {
@@ -761,7 +987,7 @@ impl Series {
             Op::Pushed(_, _) => self.undo_push(budget),
             Op::Popped(_, point, histogram) => self.undo_pop(budget, point, histogram),
             Op::Joined(_, index, value, buckets, _) => self.undo_join(budget, index, value, buckets),
-            Op::Grown(_, points, histograms, bytes) => self.undo_growth(budget, points, histograms, bytes),
+            Op::Grown(_, growth, bytes) => self.undo_growth(budget, growth, bytes),
             _ => (),
         }
     }
@@ -772,10 +998,11 @@ impl Series {
         ensures state { self.new.state ≡ self.old.state }
         ensures back { (id : _) → specs.series.SameStock (specs.series.undone (types.journal-Op.Snapshot id before) self.old) self.new }
     {
-        let bytes = adapter::heap_of(&self.last_histogram);
+        if self.hist.is_empty() { return; }
+        let bytes = adapter::heap_of_ref(self.last_histogram());
         self.free(budget, bytes);
         self.regain(budget, adapter::heap_of(&before));
-        self.last_histogram = before;
+        replace_last_hist(&mut self.hist, before);
     }
 
     fn undo_push(&mut self, budget: &mut Budget)
@@ -785,7 +1012,7 @@ impl Series {
         ensures back { (id : _) → (delta : _) → specs.series.SameStock (specs.series.undone (types.journal-Op.Pushed id delta) self.old) self.new }
     {
         self.points.pop_last();
-        let histogram = self.histograms.pop_last();
+        let histogram = pop_last_hist(&mut self.hist);
         let bytes = match &histogram { Some(histogram) => adapter::heap_of(histogram), None => 0 };
         self.free(budget, bytes);
     }
@@ -796,10 +1023,11 @@ impl Series {
         ensures state { self.new.state ≡ self.old.state }
         ensures back { (id : _) → specs.series.SameStock (specs.series.undone (types.journal-Op.Popped id point histogram) self.old) self.new }
     {
+        // The buckets only go where the point does.
+        if !self.points.push_first(point) { return; }
         let bytes = match &histogram { Some(histogram) => adapter::heap_of(histogram), None => 0 };
+        push_first_hist(&mut self.hist, histogram.unwrap_or(None));
         self.regain(budget, bytes);
-        self.points.push_first(point);
-        if self.kind.is_histogram() { self.histograms.push_first(histogram.unwrap_or(None)); }
     }
 
     fn undo_join(&mut self, budget: &mut Budget, index: usize, value: PointValue, buckets: Option<ExpHistogram>)
@@ -816,18 +1044,43 @@ impl Series {
         self.regain(budget, bytes);
     }
 
-    /// The rings from before are never larger, or they are of no series here and go.
-    fn undo_growth(&mut self, budget: &mut Budget, points: Vec<Option<Point>>, histograms: Vec<Option<Option<ExpHistogram>>>, bytes: u64)
+    /// What the rings had before is never larger, or it is of no series here and goes.
+    fn undo_growth(&mut self, budget: &mut Budget, growth: Growth, bytes: u64)
         requires { specs.series.Paid self.old budget.old }
         ensures { specs.series.Reverts self.old self.new budget.old budget.new }
         ensures state { self.new.state ≡ self.old.state }
-        ensures back { (id : _) → specs.series.SameStock (specs.series.undone (types.journal-Op.Grown id points histograms bytes) self.old) self.new }
+        ensures back { (id : _) → specs.series.SameStock (specs.series.undone (types.journal-Op.Grown id growth bytes) self.old) self.new }
     {
-        let places = if self.kind.is_histogram() { points.len() } else { 0 };
-        if points.is_empty() || points.len() > self.points.capacity() || histograms.len() != places { return; }
-        self.points.rehouse(points);
-        self.histograms.rehouse(histograms);
+        if !self.ungrow(growth) { return; }
         budget.refund(self.ring_bytes);
         self.ring_bytes = budget.restore(bytes);
+    }
+
+    fn ungrow(&mut self, growth: Growth) -> bool
+        ensures { self.new ≡ specs.series.ungrown growth self.old }
+        ensures same { result ≡ false → self.new ≡ self.old }
+    {
+        let has_histograms = self.kind.is_histogram();
+        match growth {
+            Growth::Small(points, histograms) => {
+                if !self.points.takes_small(&points) || histograms.len() != (if has_histograms { points.len() } else { 0 }) { return false; }
+                self.points.rehouse_small(points);
+                rehouse_hist(&mut self.hist, histograms);
+            }
+            Growth::Chunk(capacity, table, rows) => {
+                if !self.points.takes_table(capacity, &table) || rows.len() != (if has_histograms { table.len() } else { 0 }) { return false; }
+                self.points.shrink_chunk(capacity, table);
+                shrink_hist(&mut self.hist, capacity, rows);
+            }
+            Growth::Starts(starts) => {
+                if self.points.run_count() > starts.len() { return false; }
+                self.points.rehouse_starts(starts);
+            }
+            Growth::Extras(extras) => {
+                if self.points.extra_count() > extras.len() { return false; }
+                self.points.rehouse_extras(extras);
+            }
+        }
+        true
     }
 }

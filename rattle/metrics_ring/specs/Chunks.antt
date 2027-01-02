@@ -1,0 +1,52 @@
+-- A chunked circular buffer without per-slot Option tags or doubling past 64 slots.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.metrics_ring.specs.Parts use RingParts
+from Rattle.metrics_ring.specs.Ring use after, front, place
+from RattleGenerated.Prelude use Bool, cond, leb, length, List, ltb, None, Option, Some, [], ⊤, ◌≡◌, ◌⊎◌, ◌∷◌
+from native.List use get_elem?, set
+
+abbrev pub CHUNK_LEN : ℕ
+CHUNK_LEN = 64
+
+abbrev pub AllSixtyFour : {T : Type 0} → List (List T) → Type 0
+AllSixtyFour [] = ⊤
+AllSixtyFour (chunk ∷ rest) = (length chunk ≡ 64) × AllSixtyFour rest
+
+abbrev pub MAX_CHUNKED_CAP : ℕ
+MAX_CHUNKED_CAP = 67108864
+
+abbrev pub Shape : {T : Type 0} → List (List T) → ℕ → Type 0
+Shape [] capacity = capacity ≡ 0
+Shape (only ∷ []) capacity = (0 < capacity) × (capacity ≤ 64) × (length only ≡ capacity)
+Shape (first ∷ (second ∷ rest)) capacity =
+    AllSixtyFour (first ∷ (second ∷ rest))
+    × ((1 + length rest) * 64 < capacity)
+    × (capacity ≤ (2 + length rest) * 64)
+    × (capacity ≤ MAX_CHUNKED_CAP)
+
+abbrev pub phys_cap : {T : Type 0} → List (List T) → ℕ
+phys_cap [] = 0
+phys_cap (only ∷ []) = length only
+phys_cap (first ∷ (second ∷ rest)) = (2 + length rest) * 64
+
+abbrev pub chunk_count : ℕ → ℕ
+chunk_count zero = 0
+chunk_count (suc n) = n / 64 + 1
+
+abbrev pub slot_at : {T : Type 0} → List (List T) → ℕ → Option T
+slot_at chunks p = elim (get_elem? chunks (p / 64)) [ Some chunk ↦ get_elem? chunk (p % 64) | None ↦ None ]
+
+abbrev pub set_at : {T : Type 0} → List (List T) → ℕ → T → List (List T)
+set_at chunks p value = elim (get_elem? chunks (p / 64))
+    [ Some chunk ↦ set chunks (p / 64) (set chunk (p % 64) value)
+    | None ↦ chunks ]
+
+abbrev pub window : {T : Type 0} → List (List T) → ℕ → ℕ → List T
+window chunks at zero = []
+window chunks at (suc n) = front (slot_at chunks at) (window chunks (after (phys_cap chunks) at) n)
+
+abbrev pub Round : {T : Type 0} → List (List T) → ℕ → ℕ → ℕ → Type 0
+Round chunks head len capacity =
+    Shape chunks capacity
+    × (len ≤ capacity)
+    × ((head < phys_cap chunks) ⊎ (head ≡ 0))

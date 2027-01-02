@@ -311,7 +311,11 @@ fn answers_the_recorded_cases_like_the_interpreter() {
             .map(|at| u8::from_str_radix(&parts[1][at..at + 2], 16).unwrap())
             .collect();
         assert_ne!(parts[2], "0", "{line}");
-        assert_eq!(ring_cases(&input).to_string(), parts[2], "{line}");
+        let answer = match parts[0] {
+            "point_cases" => point_cases(&input),
+            _ => ring_cases(&input),
+        };
+        assert_eq!(answer.to_string(), parts[2], "{line}");
         count += 1;
     }
     assert!(count > 10);
@@ -1826,7 +1830,7 @@ fn a_cumulative_histogram_goes_on_without_free_bytes() {
 #[test]
 fn a_busy_series_leaves_room_for_new_ones() {
     let mut f = Fixture::new(tight(40_000, 4));
-    for at in 0..900 {
+    for at in 0..3000 {
         f.now = NOW + at;
         assert_eq!(f.delta("a", "busy", 1).stored, 1);
     }
@@ -2319,7 +2323,15 @@ fn a_batch_that_the_heap_refuses_changes_nothing_and_can_come_again() {
                         ..stats
                     }
                 );
-                assert_eq!(alloc::live(), before);
+                // Lazy slabs may keep backing capacity already reserved in `empty`,
+                // but a refused batch must stay within `empty` and never leak.
+                let after_fail = alloc::live();
+                assert!(after_fail >= before && after_fail - start <= empty as i64);
+                let (again, _) = alloc::refuse(0, alloc::Refusal::Onward, || {
+                    ring.ingest(clock(GOLDEN_NOW), &source, &batch)
+                });
+                assert_eq!(again, failed);
+                assert_eq!(alloc::live(), after_fail);
                 // The batch was never remembered, so it can come again, and does the same as if nothing had happened.
                 let retry = ring.ingest(clock(GOLDEN_NOW), &source, &batch);
                 assert_eq!(retry, IngestOutcome::Committed(clean.2));
@@ -3455,6 +3467,25 @@ fn resident() -> i64 {
     pages.unwrap_or(0i64) * 4096
 }
 
+#[test]
+fn lazy_slab_does_not_allocate_unused_series_slots() {
+    let config = LimitsConfig {
+        max_prefixes: 4_096,
+        max_points_per_series: 16,
+        max_symbols: 1_024,
+        ..LimitsConfig::new(256_000_000, 100_000, 16, 4_096)
+    };
+    let before = alloc::live();
+    let f = Fixture::new(config);
+    let startup_heap = alloc::live() - before;
+    // Before lazy Slab growth, reserving 100k exact series slots allocated ~80 MiB upfront.
+    assert!(
+        startup_heap < 4_000_000,
+        "expected lazy slab startup heap < 4 MiB, got {startup_heap} bytes"
+    );
+    assert!(startup_heap <= f.ring.memory_bytes() as i64);
+}
+
 /// Ten thousand broadcasts, each of its own scope, with four counters, and an allowance for a busy tenant's overflow.
 #[test]
 fn ten_thousand_leaves_reserve_no_overflow_of_their_own() {
@@ -3538,7 +3569,8 @@ fn mutated_frames_never_break_the_ring() {
 
     let scripts: Vec<Vec<u8>> = include_str!("../rattle/metrics_ring/mir/cases.txt")
         .lines()
-        .map(|line| line.split(' ').nth(1).unwrap())
+        .filter_map(|line| line.strip_prefix("ring_cases "))
+        .map(|line| line.split(' ').next().unwrap())
         .map(|hex| {
             (0..hex.len())
                 .step_by(2)
@@ -3550,6 +3582,10 @@ fn mutated_frames_never_break_the_ring() {
         let script = rng.pick(&scripts).clone();
         let script = fuzz::mutate(rng, &script);
         parity.add("script", &script, &ring_cases(&script).to_string());
+    }
+    for _ in 0..40 {
+        let script: Vec<u8> = (0..1 + rng.below(600)).map(|_| rng.next() as u8).collect();
+        parity.add("points", &script, &point_cases(&script).to_string());
     }
     parity.write();
 }
@@ -3588,4 +3624,495 @@ fn rebasing_credits_one_snapshot_and_a_real_refusal_remembers_the_time() {
         f.counted(f.only("a", false, "n")),
         [(PointKind::Baseline, 0)]
     );
+}
+
+#[test]
+fn an_event_is_charged_what_it_has_on_the_heap() {
+    let mut f = Fixture::new(wide());
+    // What one peer and one scope need once, and the slots for some more events.
+    for seq in 0..33 {
+        f.event(Event::new(seq, NOW, "a/b", "warm", Labels::empty()).unwrap());
+    }
+    let long = "a value that is longer than a pair of labels may be to fit in place";
+    let sets: [&[(&str, &str)]; 5] = [
+        &[],
+        &[("k", "v")],
+        &[("key", "exactly-21-bytes-long"), ("z", "1")],
+        &[("key", "exactly-22-bytes--long")],
+        &[("a", long), ("b", "short"), ("c", long)],
+    ];
+    for (at, pairs) in sets.into_iter().enumerate() {
+        for fields in [0, 1, 4, 5, 9, 64] {
+            f.now += 1;
+            let seq = 100 * (at as u64 + 1) + fields;
+            let mut event = Event::new(seq, f.now, "a/b", "a-kind", labels(pairs)).unwrap();
+            for field in 0..fields {
+                event.push_field(&format!("field-{field:02}"), "what it says").unwrap();
+            }
+            let mut batch = f.batch();
+            batch.push_event(event).unwrap();
+            let before = (alloc::live(), f.ring.memory_bytes());
+            assert_eq!(committed(f.ingest(f.now, &batch)).events_stored, 1);
+            let held = alloc::live() - before.0;
+            let charged = (f.ring.memory_bytes() - before.1) as i64;
+            assert_eq!(charged, held, "{pairs:?} and {fields} fields");
+        }
+    }
+}
+
+// ---- Compact points against the layout before them, which kept every field of every point
+
+#[test]
+fn compact_points_answer_like_whole_ones() {
+    fuzz::cases("point_cases", 400, |random| {
+        let script: Vec<u8> = (0..4000).map(|_| random.next() as u8).collect();
+        // Short ones too, which end while the ring is small.
+        let script = &script[..random.below(4001) as usize];
+        assert_ne!(point_cases(script), 0);
+    });
+}
+
+/// A point as the changes said it, and the buckets that it had right afterwards.
+#[derive(Clone, PartialEq, Debug)]
+struct Whole {
+    cursor: u64,
+    timestamp_ms: u64,
+    start_ms: Option<u64>,
+    kind: PointKind,
+    value: PointValue,
+    buckets: String,
+}
+
+fn buckets(ring: &HotRing, key: SeriesKey, index: u32) -> String {
+    let Some(it) = ring.point_histogram(key, index) else {
+        return String::new();
+    };
+    let positive = (0..it.positive_runs).map(|run| ring.point_positive_run(key, index, run));
+    let negative = (0..it.negative_runs).map(|run| ring.point_negative_run(key, index, run));
+    let runs: Vec<_> = positive
+        .chain(negative)
+        .map(|run| run.map(|run| (run.offset, run.count)))
+        .collect();
+    format!("{} {} {runs:?}", it.scale, it.zero_count)
+}
+
+/// Whole points of each series, filled only from what the ring says that changed. The oldest ones may be gone there.
+#[derive(Default)]
+struct Mirror {
+    series: Vec<(SeriesKey, std::collections::VecDeque<Whole>)>,
+    longest: usize,
+}
+
+impl Mirror {
+    /// How many points the ring told of since the last time.
+    fn follow(&mut self, ring: &mut HotRing) -> usize {
+        let mut told = 0;
+        let mut touched = Vec::new();
+        while let Some(delta) = ring.next_delta() {
+            match delta {
+                IngestDelta::Point {
+                    series,
+                    cursor,
+                    timestamp_ms,
+                    start_ms,
+                    kind,
+                    value,
+                } => {
+                    let at = ring.first_after(series, cursor - 1);
+                    let at = at.filter(|at| ring.point_cursor(series, *at) == Some(cursor));
+                    let whole = Whole {
+                        cursor,
+                        timestamp_ms,
+                        start_ms,
+                        kind,
+                        value,
+                        buckets: at.map_or(String::new(), |at| buckets(ring, series, at)),
+                    };
+                    match self.series.iter_mut().find(|it| it.0 == series) {
+                        Some(it) => it.1.push_back(whole),
+                        None => self.series.push((series, [whole].into())),
+                    }
+                    touched.push(series);
+                    told += 1;
+                }
+                IngestDelta::Joined {
+                    series,
+                    cursor,
+                    value,
+                    ..
+                } => {
+                    let it = self.series.iter_mut().find(|it| it.0 == series).unwrap();
+                    let it = it.1.iter_mut().find(|it| it.cursor == cursor).unwrap();
+                    it.value = match (it.value, value) {
+                        (
+                            PointValue::Counter(CounterValue::Integer(one)),
+                            PointValue::Counter(CounterValue::Integer(two)),
+                        ) => PointValue::Counter(CounterValue::Integer(one + two)),
+                        (
+                            PointValue::Counter(CounterValue::Float(one)),
+                            PointValue::Counter(CounterValue::Float(two)),
+                        ) => PointValue::Counter(CounterValue::Float(
+                            NonNegativeFinite::new(one.get() + two.get()).unwrap(),
+                        )),
+                        (PointValue::Histogram, PointValue::Histogram) => PointValue::Histogram,
+                        (one, two) => panic!("{two:?} joined {one:?}"),
+                    };
+                    if let Some(at) = ring.first_after(series, cursor - 1) {
+                        if ring.point_cursor(series, at) == Some(cursor) {
+                            it.buckets = buckets(ring, series, at);
+                        }
+                    }
+                    touched.push(series);
+                    told += 1;
+                }
+                IngestDelta::SeriesEvicted { series, .. } => {
+                    self.series.retain(|it| it.0 != series);
+                    touched.retain(|it| *it != series);
+                }
+                _ => (),
+            }
+        }
+        assert!(!ring.is_lagged());
+        for key in touched {
+            self.check(ring, key);
+        }
+        told
+    }
+
+    fn check(&mut self, ring: &HotRing, key: SeriesKey) {
+        let whole = &mut self.series.iter_mut().find(|it| it.0 == key).unwrap().1;
+        let count = ring.series_point_count(key).unwrap() as usize;
+        self.longest = self.longest.max(count);
+        whole.drain(..whole.len().checked_sub(count).expect("a point from nowhere"));
+        for (index, it) in whole.iter().enumerate() {
+            let index = index as u32;
+            let counter = ring.point_counter(key, index).map(PointValue::Counter);
+            let gauge = ring.point_gauge(key, index).map(PointValue::Gauge);
+            let value = match it.value {
+                PointValue::Histogram | PointValue::EndOfSeries => {
+                    assert_eq!((counter, gauge), (None, None));
+                    it.value
+                }
+                _ => counter.or(gauge).unwrap(),
+            };
+            let now = Whole {
+                cursor: ring.point_cursor(key, index).unwrap(),
+                timestamp_ms: ring.point_timestamp_ms(key, index).unwrap(),
+                start_ms: ring.point_start_ms(key, index),
+                kind: ring.point_kind(key, index).unwrap(),
+                value,
+                buckets: buckets(ring, key, index),
+            };
+            assert_eq!(&now, it);
+            assert_eq!(ring.first_after(key, it.cursor - 1), Some(index));
+        }
+        if let Some(it) = whole.back() {
+            assert_eq!(ring.first_after(key, it.cursor), None);
+            let range = TimeRange::closed(it.timestamp_ms, it.timestamp_ms + 1).unwrap();
+            let first = whole.iter().position(|one| one.timestamp_ms == it.timestamp_ms);
+            let found = ring.next_in_range(key, 0, range);
+            assert_eq!(found, first.map(|at| at as u32));
+        }
+    }
+
+    fn check_all(&mut self, ring: &HotRing) {
+        let keys: Vec<_> = self.series.iter().map(|it| it.0).collect();
+        for key in keys {
+            self.check(ring, key);
+        }
+    }
+}
+
+/// All that a reader can see of each series, in an order that no table decides.
+fn digest(ring: &HotRing) -> u64 {
+    let keys = std::iter::successors(ring.next_series(None), |key| ring.next_series(Some(*key)));
+    let mut lines: Vec<String> = keys
+        .map(|key| {
+            let labels: Vec<_> = (0..ring.series_label_count(key).unwrap())
+                .map(|at| (ring.series_label_key(key, at), ring.series_label_value(key, at)))
+                .collect();
+            let points: Vec<_> = (0..ring.series_point_count(key).unwrap())
+                .map(|at| {
+                    (
+                        (ring.point_cursor(key, at), ring.point_timestamp_ms(key, at)),
+                        (ring.point_start_ms(key, at), ring.point_kind(key, at)),
+                        ring.point_counter(key, at).map(PointValue::Counter),
+                        ring.point_gauge(key, at).map(PointValue::Gauge),
+                        buckets(ring, key, at),
+                    )
+                })
+                .collect();
+            format!(
+                "{:?} {:?} {:?} {:?} {labels:?} {:?} {:?} {:?} {:?} {:?} {points:?}",
+                ring.series_scope(key),
+                ring.series_name(key),
+                ring.series_class(key) == Some(SeriesClass::Exact),
+                ring.series_kind(key).map(|kind| kind as u8),
+                ring.series_total(key).map(PointValue::Counter),
+                ring.series_last_counter(key).map(PointValue::Counter),
+                ring.series_start_ms(key),
+                ring.series_ended_ms(key),
+                ring.series_evicted_ms(key),
+            )
+        })
+        .collect();
+    lines.sort();
+    lines.concat().bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// Seeded traffic of every kind, with what a ring has to take back or give up on the way.
+struct Traffic {
+    random: fuzz::Rng,
+    ring: HotRing,
+    source: Source,
+    mirror: Mirror,
+    /// What each cumulative stream counted so far.
+    counted: HashMap<(u64, u64), u64>,
+    now: u64,
+    sent: u64,
+    /// The heap that the ring itself holds.
+    held: i64,
+    /// Batches and samples that had no room.
+    refused: u64,
+    /// Whether the heap refuses some batches.
+    is_heap_short: bool,
+    /// Batches that the heap refused.
+    undone: u64,
+}
+
+impl Traffic {
+    fn new(seed: u64, config: LimitsConfig, now: u64) -> Traffic {
+        let limits = Limits::new(config).expect("limits that agree");
+        let before = alloc::live();
+        let ring = HotRing::new(limits, self::seed(), clock(now)).expect("room for the tables");
+        let held = alloc::live() - before;
+        Traffic {
+            random: fuzz::Rng::new(seed),
+            ring,
+            source: root(1, labels(&[("node", "n1")])),
+            mirror: Mirror::default(),
+            counted: HashMap::new(),
+            now,
+            sent: 0,
+            held,
+            refused: 0,
+            is_heap_short: false,
+            undone: 0,
+        }
+    }
+
+    /// Calls the ring, and counts what that allocates and frees.
+    fn call<T>(&mut self, call: impl FnOnce(&mut HotRing, &Source) -> T) -> T {
+        let before = alloc::live();
+        let result = call(&mut self.ring, &self.source);
+        self.held += alloc::live() - before;
+        result
+    }
+
+    fn sample(&mut self) -> MetricSample {
+        let random = &mut self.random;
+        // Some scopes get more, so that their series are long.
+        let scope = random.below(5).min(random.below(5));
+        let stream = random.below(7);
+        let late = match random.below(12) {
+            0 => random.below(70_000),
+            1 | 2 => random.below(3000),
+            _ => 0,
+        };
+        let at = self.now.saturating_sub(late);
+        let window_ms = *random.pick(&[1000, 1000, 1000, 1000, 1000, 250, 10_000, self.now + 1]);
+        let start_ms = *random.pick(&[Some(5), Some(5), Some(5), Some(5), None, Some(at)]);
+        let add = random.below(100);
+        let total = self.counted.entry((scope, stream)).or_default();
+        *total = if random.one_in(20) { add } else { *total + add };
+        let total = *total;
+        let count = |count: u64| {
+            let runs = [(3, count), (9, count % 7)];
+            let runs: Vec<_> = runs.into_iter().filter(|run| run.1 > 0).collect();
+            SampleValue::Histogram(histogram(4, count % 3, count as f64, &runs))
+        };
+        let float = |value: f64| {
+            SampleValue::Counter(CounterValue::Float(NonNegativeFinite::new(value).unwrap()))
+        };
+        let (kind, start_ms, value) = match stream {
+            0 => (SeriesKind::DeltaCounterInt { window_ms }, None, integer(add)),
+            1 => (SeriesKind::DeltaCounterFloat { window_ms }, None, float(add as f64 / 8.0)),
+            2 => (SeriesKind::DeltaHistogram { window_ms }, None, count(add)),
+            3 => (SeriesKind::CumulativeCounterInt, start_ms, integer(total)),
+            4 => (SeriesKind::CumulativeCounterFloat, start_ms, float(total as f64 / 8.0)),
+            5 => (SeriesKind::CumulativeHistogram, start_ms, count(total)),
+            _ if add < 50 => {
+                let value = GaugeValue::Integer(add as i64 - 25);
+                (SeriesKind::GaugeInt, None, SampleValue::Gauge(value))
+            }
+            _ => {
+                let value = GaugeValue::Float(finite(add as f64 / -8.0));
+                (SeriesKind::GaugeFloat, None, SampleValue::Gauge(value))
+            }
+        };
+        let (kind, start_ms, value) = match random.below(40) {
+            0 => (SeriesKind::UntypedEndOfSeries, None, SampleValue::EndOfSeries),
+            1 => (kind, start_ms, SampleValue::EndOfSeries),
+            _ => (kind, start_ms, value),
+        };
+        let name = ["di", "df", "dh", "ci", "cf", "ch", "g"][stream as usize];
+        let user = random.below(3).to_string();
+        let pairs = [("user", user.as_str())];
+        let pairs = labels(&pairs[..random.below(2) as usize]);
+        MetricSample::new_typed(at, &format!("t/s{scope}"), name, pairs, kind, start_ms, value).unwrap()
+    }
+
+    fn batch(&mut self) -> Batch {
+        self.sent += 1;
+        let mut batch = Batch::new(RunId::new(1).unwrap(), self.sent);
+        for _ in 0..1 + self.random.below(5) {
+            let sample = self.sample();
+            // One batch can't have the same series twice at one time, or more kinds than one for it.
+            let _ = batch.push_sample(sample);
+        }
+        batch
+    }
+
+    fn ingest(&mut self, batch: &Batch) -> IngestOutcome {
+        let now = clock(self.now);
+        self.call(|ring, source| ring.ingest(now, source, batch))
+    }
+
+    fn step(&mut self) {
+        self.now += match self.random.below(2000) {
+            0 => self.random.below(40_000),
+            _ => self.random.below(16),
+        };
+        let now = clock(self.now);
+        match self.random.below(21) {
+            0..=14 => {
+                let batch = self.batch();
+                match self.ingest(&batch) {
+                    IngestOutcome::Committed(it) => self.refused += it.dropped_bytes as u64,
+                    IngestOutcome::Backpressure(
+                        BackpressureReason::Unflushed | BackpressureReason::MemoryBudget,
+                    ) => self.refused += 1,
+                    it => panic!("{it:?}"),
+                }
+            }
+            15..=17 if self.is_heap_short => {
+                // The heap refuses something. Then nothing happened, and the same batch can come again.
+                let batch = self.batch();
+                self.call(|ring, _| ring.sweep(now)).unwrap();
+                self.follow();
+                let after = self.random.below(5);
+                let refusal = *self.random.pick(&[alloc::Refusal::Once, alloc::Refusal::Onward]);
+                let (outcome, _) = self.call(|ring, source| {
+                    alloc::refuse(after, refusal, || ring.ingest(now, source, &batch))
+                });
+                if outcome == IngestOutcome::Backpressure(BackpressureReason::AllocationFailed) {
+                    self.undone += 1;
+                    // A series that made room for the batch stays out. Of the batch itself, nothing stays.
+                    let told = self.mirror.follow(&mut self.ring);
+                    assert_eq!(told, 0);
+                    self.mirror.check_all(&self.ring);
+                    self.ingest(&batch);
+                }
+            }
+            18 | 19 => {
+                let token = self.ring.seal();
+                if self.random.one_in(2) {
+                    self.ring.mark_flushed(token).unwrap();
+                }
+            }
+            _ => self.call(|ring, _| ring.sweep(now)).unwrap(),
+        }
+        self.follow();
+    }
+
+    fn follow(&mut self) {
+        self.mirror.follow(&mut self.ring);
+    }
+}
+
+fn traffic_limits(max_points_per_series: u32) -> LimitsConfig {
+    LimitsConfig {
+        max_points_per_series,
+        max_prefixes: 16,
+        max_overflow_names: 12,
+        max_detail_series: 24,
+        max_prefix_detail: 12,
+        max_deltas: 4096,
+        window_ms: 60_000,
+        idle_ttl_ms: 90_000,
+        ..LimitsConfig::new(64_000_000, 32, 8, 8)
+    }
+}
+
+#[test]
+fn traffic_reads_as_it_did_before_points_were_compact() {
+    // What the ring of whole points answered, recorded with this test on that layout. The heap refuses nothing here:
+    // each layout allocates at other times, and what a refused batch evicted before that stays out.
+    const RECORDED: [u64; 12] = [
+        0x2977_605b_8e70_951e,
+        0x35c9_e366_2527_9431,
+        0x8b9f_caf1_ebf7_79fe,
+        0x951e_828f_de46_a216,
+        0x1565_67ca_bfbd_1193,
+        0x7fa6_6f9d_771c_8556,
+        0xd481_6d20_a032_f1ca,
+        0x41fc_82fd_2638_567c,
+        0xc794_fed5_1d91_5eba,
+        0x845c_06f5_5146_a511,
+        0xb04e_04e6_1e84_5b04,
+        0x0ea3_bd53_7669_76a9,
+    ];
+    let mut digests = [0; 12];
+    for (seed, digest) in digests.iter_mut().enumerate() {
+        let points = [3, 40, 64, 100, 128, 300][seed % 6];
+        // Half of these cross the end of the compact timestamps on the way.
+        let now = if seed % 2 == 0 { NOW } else { (1 << 48) - 90_000 };
+        let mut traffic = Traffic::new(seed as u64, traffic_limits(points), now);
+        for _ in 0..8000 {
+            traffic.step();
+        }
+        traffic.mirror.check_all(&traffic.ring);
+        assert_eq!(traffic.refused, 0);
+        assert!(traffic.mirror.longest >= points.min(200) as usize, "{}", traffic.mirror.longest);
+        *digest = self::digest(&traffic.ring);
+    }
+    assert_eq!(digests, RECORDED, "{digests:#x?}");
+}
+
+#[test]
+fn points_survive_without_free_bytes_and_while_they_are_pinned() {
+    let (mut refused, mut undone) = (0, 0);
+    for seed in 0..16 {
+        let mut random = fuzz::Rng::new(seed + 100);
+        let keep_unflushed = seed % 2 == 0;
+        let config = LimitsConfig {
+            keep_unflushed,
+            ..traffic_limits(1 + random.below(200) as u32)
+        };
+        let tables = Traffic::new(seed, config, NOW).ring.memory_bytes();
+        let config = LimitsConfig {
+            max_bytes: tables + 10_000 + random.below(150_000),
+            ..config
+        };
+        let now = if seed % 4 < 2 { NOW } else { (1 << 48) - 90_000 };
+        let mut traffic = Traffic::new(seed, config, now);
+        traffic.is_heap_short = true;
+        let empty = traffic.ring.memory_bytes();
+        for _ in 0..4000 {
+            traffic.step();
+            let charged = traffic.ring.memory_bytes();
+            assert!(charged <= config.max_bytes && traffic.held <= charged as i64);
+        }
+        refused += traffic.refused;
+        undone += traffic.undone;
+        // Nothing stays charged once everything went.
+        let ring = &mut traffic.ring;
+        let token = ring.seal();
+        ring.mark_flushed(token).unwrap();
+        ring.sweep(clock(traffic.now + 200_000)).unwrap();
+        assert_eq!((ring.series_count(), ring.memory_bytes()), (0, empty));
+    }
+    assert!(refused > 500 && undone > 500, "{refused} {undone}");
 }

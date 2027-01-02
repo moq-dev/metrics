@@ -9,6 +9,7 @@ use crate::identity::Stamped;
 use crate::key::EventKey;
 use crate::limits::count;
 use crate::prefix::{text_bytes, EventSlot, PrefixSlot};
+use crate::slab::bucket_count;
 use crate::source::{CommitSummary, Source};
 use crate::table::{HotRing, StoredEvent};
 
@@ -18,15 +19,15 @@ fn stamped_bytes(labels: &Stamped<'_>) -> u64 {
     let mut rest = *labels;
     for _ in 0..labels.bound() {
         let Some((label, after)) = rest.next() else { break; };
-        total = total.saturating_add(text_bytes(label.key())).saturating_add(text_bytes(label.value()));
+        total = total.saturating_add(label.heap_bytes());
         rest = after;
     }
     total
 }
 
-/// The heap of an event, whose fields are pushed one by one.
+/// The heap of an event, whose fields are pushed one by one, so that their list doubles from 4.
 fn event_bytes(event: &Event, labels: &Stamped<'_>) -> u64 {
-    let slots = if event.fields().is_empty() { 0 } else { (event.fields().len() as u64).saturating_mul(2).max(4) };
+    let slots = if event.fields().is_empty() { 0 } else { bucket_count(u32::try_from(event.fields().len()).unwrap_or(u32::MAX)).max(4) as u64 };
     let mut total = stamped_bytes(labels)
         .saturating_add(text_bytes(event.scope().as_str()))
         .saturating_add(text_bytes(event.kind()))
@@ -103,6 +104,10 @@ impl HotRing {
                 self.release_events(staged);
                 return Err(reason);
             }
+        }
+        if !self.tables.reserve_events(staged.len()) {
+            self.release_events(staged);
+            return Err(BackpressureReason::AllocationFailed);
         }
         Ok(staged)
     }

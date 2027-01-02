@@ -1,0 +1,609 @@
+-- Each change of a compact ring does to its points what its contract says.
+from RattleGenerated.Prelude use ThisTarget
+mod Ops ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.metrics_ring.crate.needs use
+    points-impl-PointRing-grow_chunk-add_chunk-requires-goal,
+    points-impl-PointRing-grow_chunk-invariant_of-self-goal,
+    points-impl-PointRing-grow_chunk-returns-goal,
+    points-impl-PointRing-pop-invariant_of-self-goal,
+    points-impl-PointRing-pop-returns-goal,
+    points-impl-PointRing-pop_last-invariant_of-self-goal,
+    points-impl-PointRing-pop_last-returns-goal,
+    points-impl-PointRing-push-invariant_of-self-goal,
+    points-impl-PointRing-push-returns-goal,
+    points-impl-PointRing-push-returns-then-is_full-goal,
+    points-impl-PointRing-push-returns-then-is_full-2-goal,
+    points-impl-PointRing-push_first-invariant_of-self-2-goal,
+    points-impl-PointRing-push_first-returns-goal,
+    points-impl-PointRing-push_first-returns-clause-room-goal,
+    points-impl-PointRing-push_first-returns-then-is_full-clause-room-goal,
+    points-impl-PointRing-push_first-returns-then-not-lead_start-clause-room-goal,
+    points-impl-PointRing-run_count-returns-goal,
+    points-impl-PointRing-extra_count-returns-goal,
+    points-impl-PointRing-push_first-returns-then-is_full-goal,
+    points-impl-PointRing-push_first-returns-then-not-lead_start-goal,
+    points-impl-PointRing-rehouse_small-invariant_of-self-goal,
+    points-impl-PointRing-rehouse_small-returns-goal,
+    points-impl-PointRing-rehouse_small-swap_small-requires-goal,
+    points-impl-PointRing-set_value-find_extra_idx-requires-goal,
+    points-impl-PointRing-set_value-invariant_of-self-goal,
+    points-impl-PointRing-set_value-returns-goal,
+    points-impl-PointRing-shrink_chunk-drop_chunk-requires-goal,
+    points-impl-PointRing-shrink_chunk-invariant_of-self-goal,
+    points-impl-PointRing-shrink_chunk-returns-goal,
+    points-pop_last_start-returns-goal,
+    points-pop_last_extra-returns-goal,
+    points-set_slot-returns-goal
+from Rattle.metrics_ring.crate.proofs.Canon use extra_here
+from Rattle.metrics_ring.crate.proofs.Ends use
+    lead_makes, lead_none, lead_refused, lead_some, led_count, model, pop_makes, push_makes, push_refused, rehouse_makes, revalued_at, runs_count, set_makes, small_like, table_like, trim_makes
+from Rattle.metrics_ring.crate.proofs.Points use
+    extra_count_snoc, extras_list_bounds, extras_seq_lt, find_extra_none_of_miss, got_len, rle_count_snoc, slots_match_len
+from Rattle.metrics_ring.crate.proofs.Steps use set_missing
+from Rattle.metrics_ring.specs.Chunks use chunk_count, MAX_CHUNKED_CAP
+from Rattle.metrics_ring.specs.Parts use RingParts
+from Rattle.metrics_ring.specs.Points use
+    can_push_first, extra_count, PointsModel, rle_count, decode_all, encode_header, encode_slot20, extras_list, find_extra, fits_compact, last_rule, revalued, rule_eq, rule_of, slots_cap, small_len, starts_led, U64_MOD, Valid, wrap_sub,
+    popped as model_popped, popped_last as model_trimmed, pushed as model_pushed, pushed_first as model_led, rehoused as model_rehoused
+from Rattle.metrics_ring.specs.Ring use newest, oldest, pushed, pushed_first, written
+from RattleGenerated.Prelude use cond, false, inl, inr, length, List, None, Some, true, [], refl, ◌≡◌, ◌∷◌
+from std.Logic use ◌≢◌
+from native.Bool use eqb, leb
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use points-Extra, points-PointSlots, points-StartRun, series-Point, series-StreamKind
+
+newest_get : {A : Type 0} (xs : List A) → 0 < length xs → get_elem? xs (length xs - 1) ≡ newest xs
+newest_get [] bad = absurd omega
+newest_get (_ ∷ []) _ = refl
+newest_get (x ∷ y ∷ ys) _ =
+    let shift : suc (suc (length ys)) - 1 ≡ suc (suc (length ys) - 1) = omega in
+    rw shift (newest_get (y ∷ ys) omega)
+
+oldest_get : {A : Type 0} (xs : List A) → get_elem? xs 0 ≡ oldest xs
+oldest_get [] = refl
+oldest_get (_ ∷ _) = refl
+
+pub points-pop_last_start-returns {𝓁} : points-pop_last_start-returns-goal {𝓁}
+points-pop_last_start-returns known = grind (auto, newest_get known.args.starts.old.items)
+
+pub points-pop_last_extra-returns {𝓁} : points-pop_last_extra-returns-goal {𝓁}
+points-pop_last_extra-returns known = grind (auto, newest_get known.args.extras.old.items)
+
+pub points-set_slot-returns {𝓁} : points-set_slot-returns-goal {𝓁}
+points-set_slot-returns known = elim known.match-slots.branch [
+  | inl way ↦ grind (auto, way, set_missing way.in-Numeric.field-0.items known.args.index (encode_slot20 known.args.point))
+  | inr way ↦ grind (auto, way, set_missing way.in-Histogram.field-0.items known.args.index (encode_header known.args.point)) ]
+
+-- The extras of a valid ring are in order.
+extras_sorted : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts : RingParts points-StartRun) (extras : RingParts points-Extra)
+    → base < U64_MOD → Valid kind slots base starts extras
+    → (length extras.items ≤ MAX_CHUNKED_CAP)
+        × ((i j : ℕ) (a b : points-Extra) → i < j → get_elem? extras.items i ≡ Some a → get_elem? extras.items j ≡ Some b → wrap_sub a.seq base < wrap_sub b.seq base)
+extras_sorted kind slots base starts extras small v =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let base0 : (base + 0) % U64_MOD ≡ base = omega small in
+    let bounds = extras_list_bounds kind base 0 items (omega (len, v.0, v.1)) in
+    let listed : extras.items ≡ extras_list kind ((base + 0) % U64_MOD) items = v.7 ∙ rw base0 refl in
+    ( omega (ap length listed, bounds.0, len, v.0, v.1)
+    , λ i j a b before at_a at_b. bounds.2 i j a b before (ap (λ l. get_elem? l i) (sym listed) ∙ at_a) (ap (λ l. get_elem? l j) (sym listed) ∙ at_b) )
+
+-- A point that isn't compact has an extra.
+extra_missing : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts : RingParts points-StartRun) (extras : RingParts points-Extra)
+    (i : ℕ) (p : series-Point)
+    → base < U64_MOD → Valid kind slots base starts extras → get_elem? (decode_all kind slots base starts.items extras.items) i ≡ Some p → fits_compact kind p ≡ false
+    → ((k : ℕ) (e : points-Extra) → get_elem? extras.items k ≡ Some e → ¬ (wrap_sub e.seq base ≡ i)) → ⊥
+extra_missing kind slots base starts extras i p small v got plain miss =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let base0 : (base + 0) % U64_MOD ≡ base = omega small in
+    let add0 : 0 + i ≡ i = omega in
+    let here : find_extra (extras_list kind base items) ((base + i) % U64_MOD) ≡ Some p = rw (base0, add0, plain) at (extra_here kind base 0 items i p (omega (len, v.0, v.1)) got) in
+    let none : find_extra (extras_list kind base items) ((base + i) % U64_MOD) ≡ None =
+        find_extra_none_of_miss (extras_list kind base items) base i (omega (got_len items i p got, len, v.0, v.1)) (extras_seq_lt kind base items small)
+            (λ k e at. miss k e (ap (λ l. get_elem? l k) v.7 ∙ at)) in
+    grind only (here, none)
+
+pub points-impl-PointRing-push-returns-then-is_full {𝓁} : points-impl-PointRing-push-returns-then-is_full-goal {𝓁}
+points-impl-PointRing-push-returns-then-is_full known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-len.result ≡ length items = known.len-len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let cap : known.capacity.result ≡ slots_cap f.slots = known.capacity.ensures.value ∙ ap (λ r. r.capacity) f.is in
+    let rule : known.same.result ≡ rule_eq (rule_of f.kind known.args.point.timestamp_ms known.args.point.start_ms) (last_rule f.kind items) =
+        known.same.ensures.value ∙ rw (known.rule_of-r.ensures.value, known.last_rule.ensures.value, f.is) refl in
+    let counts = runs_count f.kind f.slots f.base f.starts f.extras v in
+    known.end-self ∙ f.is ∙ sym (push_refused known.args.point (model f.kind f.slots f.base f.starts f.extras) (λ runs _.
+        absurd (grind (runs, rle_count_snoc f.kind items known.args.point, counts.0, rule, known.if-add_start.is, known.add_start.is, known.is_full.ensures.value, known.if-is_full.is))))
+        ∙ ap (model_pushed known.args.point) (sym f.is)
+
+pub points-impl-PointRing-push-returns-then-is_full-2 {𝓁} : points-impl-PointRing-push-returns-then-is_full-2-goal {𝓁}
+points-impl-PointRing-push-returns-then-is_full-2 known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let counts = runs_count f.kind f.slots f.base f.starts f.extras v in
+    known.end-self ∙ f.is ∙ sym (push_refused known.args.point (model f.kind f.slots f.base f.starts f.extras) (λ _ extras.
+        absurd (grind (extras, extra_count_snoc f.kind items known.args.point, counts.1, known.fits_compact.ensures.value, known.if-add_extra.is, known.add_extra.is,
+            known.is_full-then-add_extra.ensures.value, known.if-is_full-then-add_extra.is))))
+        ∙ ap (model_pushed known.args.point) (sym f.is)
+
+pub points-impl-PointRing-push_first-returns-then-is_full {𝓁} : points-impl-PointRing-push_first-returns-then-is_full-goal {𝓁}
+points-impl-PointRing-push_first-returns-then-is_full known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-old_len.result ≡ length items = known.len-old_len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let cap : known.capacity.result ≡ slots_cap f.slots = known.capacity.ensures.value ∙ ap (λ r. r.capacity) f.is in
+    let room : length items < slots_cap f.slots = omega (len, cap, known.if-old_len-capacity.is) in
+    let seq : known.wrapping_sub-new_base.result ≡ (f.base + U64_MOD - 1) % U64_MOD = known.wrapping_sub-new_base.ensures.value in
+    let follows : (known.wrapping_sub-new_base.result + 1) % U64_MOD ≡ f.base = omega (seq, small) in
+    let counts = led_count f.kind f.slots f.base known.wrapping_sub-new_base.result f.starts f.extras known.args.point small follows v room in
+    known.end-self ∙ f.is ∙ sym (lead_refused known.args.point (model f.kind f.slots f.base f.starts f.extras) (λ _ extras.
+        absurd (grind (extras, counts.1, known.fits_compact.ensures.value, known.if-add_extra.is, known.add_extra.is, known.is_full.ensures.value, known.if-is_full.is))))
+        ∙ ap (model_led known.args.point) (sym f.is)
+
+pub points-impl-PointRing-push_first-returns-then-not-lead_start {𝓁} : points-impl-PointRing-push_first-returns-then-not-lead_start-goal {𝓁}
+points-impl-PointRing-push_first-returns-then-not-lead_start known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-old_len.result ≡ length items = known.len-old_len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let cap : known.capacity.result ≡ slots_cap f.slots = known.capacity.ensures.value ∙ ap (λ r. r.capacity) f.is in
+    let room : length items < slots_cap f.slots = omega (len, cap, known.if-old_len-capacity.is) in
+    let seq : known.wrapping_sub-new_base.result ≡ (f.base + U64_MOD - 1) % U64_MOD = known.wrapping_sub-new_base.ensures.value in
+    let follows : (known.wrapping_sub-new_base.result + 1) % U64_MOD ≡ f.base = omega (seq, small) in
+    let counts = led_count f.kind f.slots f.base known.wrapping_sub-new_base.result f.starts f.extras known.args.point small follows v room in
+    let first : eqb known.len-old_len.result 0 ≡ eqb (length items) 0 = ap (λ n. eqb n 0) len in
+    let run = starts_led f.base known.wrapping_sub-new_base.result (rule_of f.kind known.args.point.timestamp_ms known.args.point.start_ms) (eqb (length items) 0) f.starts.items in
+    let asked : known.lead_start.result ≡ leb (length run) f.starts.capacity = known.lead_start.ensures.value.0 ∙ rw (known.rule_of-r.ensures.value, first) refl in
+    let starts : known.borrow-lead_start.new ≡ cond known.lead_start.result (record f.starts { items = run }) f.starts =
+        known.lead_start.ensures.value.1 ∙ rw (known.rule_of-r.ensures.value, first) refl in
+    let kept : known.borrow-lead_start.new ≡ f.starts = starts ∙ ap (λ b. cond b (record f.starts { items = run }) f.starts) known.if-not-lead_start.is in
+    known.end-self ∙ rw (kept) refl ∙ sym (lead_refused known.args.point (model f.kind f.slots f.base f.starts f.extras) (λ runs _.
+        absurd (grind (runs, counts.0, asked, known.if-not-lead_start.is))))
+        ∙ ap (model_led known.args.point) (sym f.is)
+
+pub points-impl-PointRing-set_value-find_extra_idx-requires {𝓁} : points-impl-PointRing-set_value-find_extra_idx-requires-goal {𝓁}
+points-impl-PointRing-set_value-find_extra_idx-requires known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    extras_sorted f.kind f.slots f.base f.starts f.extras small v
+
+pub points-impl-PointRing-rehouse_small-swap_small-requires {𝓁} : points-impl-PointRing-rehouse_small-swap_small-requires-goal {𝓁}
+points-impl-PointRing-rehouse_small-swap_small-requires known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len = slots_match_len f.kind f.slots items v.5 in
+    let cap : known.args.self.old.capacity ≡ slots_cap f.slots = ap (λ r. r.capacity) f.is in
+    let size : length known.args.self.old.items ≡ length items = ap (λ r. length r.items) f.is in
+    let kind : known.args.self.old.kind ≡ f.kind = ap (λ r. r.kind) f.is in
+    let r = known.requires in
+    (sym (small_like f.kind f.slots items known.args.slots v.5) ∙ rw kind at r.0, r.1, r.2, omega (r.3, cap), omega (r.4, cap))
+
+pub points-impl-PointRing-grow_chunk-add_chunk-requires {𝓁} : points-impl-PointRing-grow_chunk-add_chunk-requires-goal {𝓁}
+points-impl-PointRing-grow_chunk-add_chunk-requires known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len = slots_match_len f.kind f.slots items v.5 in
+    let cap : known.args.self.old.capacity ≡ slots_cap f.slots = ap (λ r. r.capacity) f.is in
+    let size : length known.args.self.old.items ≡ length items = ap (λ r. length r.items) f.is in
+    let kind : known.args.self.old.kind ≡ f.kind = ap (λ r. r.kind) f.is in
+    let r = known.requires in
+    ( sym (small_like f.kind f.slots items known.args.new_chunk v.5) ∙ rw kind at r.0, sym (table_like f.kind f.slots items known.args.new_table v.5) ∙ rw kind at r.2, r.1
+    , rw cap at r.4, rw cap at r.5, rw cap at r.6, rw cap at r.7, r.8, rw cap at r.3 )
+
+pub points-impl-PointRing-shrink_chunk-drop_chunk-requires {𝓁} : points-impl-PointRing-shrink_chunk-drop_chunk-requires-goal {𝓁}
+points-impl-PointRing-shrink_chunk-drop_chunk-requires known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len = slots_match_len f.kind f.slots items v.5 in
+    let cap : known.args.self.old.capacity ≡ slots_cap f.slots = ap (λ r. r.capacity) f.is in
+    let size : length known.args.self.old.items ≡ length items = ap (λ r. length r.items) f.is in
+    let kind : known.args.self.old.kind ≡ f.kind = ap (λ r. r.kind) f.is in
+    let r = known.requires in
+    ( sym (table_like f.kind f.slots items known.args.old_table v.5) ∙ rw kind at r.0, r.1, rw cap at r.2, omega (len, size, r.3), rw cap at r.4, r.5 )
+
+pub points-impl-PointRing-push-invariant_of-self {𝓁} : points-impl-PointRing-push-invariant_of-self-goal {𝓁}
+points-impl-PointRing-push-invariant_of-self known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-len.result ≡ length items = known.len-len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let cap : known.capacity.result ≡ slots_cap f.slots = known.capacity.ensures.value ∙ ap (λ r. r.capacity) f.is in
+    let rule : known.same.result ≡ rule_eq (rule_of f.kind known.args.point.timestamp_ms known.args.point.start_ms) (last_rule f.kind items) =
+        known.same.ensures.value ∙ rw (known.rule_of-r.ensures.value, known.last_rule.ensures.value, f.is) refl in
+    let seq : known.wrapping_add-seq.result ≡ (f.base + length items) % U64_MOD = known.wrapping_add-seq.ensures.value ∙ ap (λ n. (f.base + n) % U64_MOD) len in
+    let starts : known.if-add_start-2.self-starts ≡ cond known.same.result f.starts (pushed (record { seq = known.wrapping_add-seq.result; rule = known.rule_of-r.result }) f.starts) =
+        grind (known.if-add_start-2.branch, known.add_start.is) in
+    let starts_room : known.same.result ≡ false → length f.starts.items < f.starts.capacity = λ new. grind (new, known.not-then-add_start.branch, known.add_start.is) in
+    let extras : known.if-add_extra-2.self-extras ≡ cond known.fits_compact.result f.extras (pushed (record { seq = known.wrapping_add-seq.result; point = known.args.point }) f.extras) =
+        grind (known.if-add_extra-2.branch, known.add_extra.is) in
+    let extras_room : known.fits_compact.result ≡ false → length f.extras.items < f.extras.capacity = λ new. grind (new, known.not-then-add_extra.branch, known.add_extra.is) in
+    let now = push_makes f.kind f.slots f.base f.starts known.if-add_start-2.self-starts f.extras known.if-add_extra-2.self-extras known.args.point small v
+        (λ fits. known.fits_compact.ensures.valid (known.fits_compact.ensures.value ∙ fits)) (omega (len, cap, known.if-len-capacity.is))
+        (starts ∙ rw (rule, seq, known.rule_of-r.ensures.value) refl) (λ new. starts_room (rule ∙ new))
+        (extras ∙ rw (known.fits_compact.ensures.value, seq) refl) (λ new. extras_room (known.fits_compact.ensures.value ∙ new)) in
+    record { valid = rw known.push_slot.ensures.value now.0 }
+
+pub points-impl-PointRing-push-returns {𝓁} : points-impl-PointRing-push-returns-goal {𝓁}
+points-impl-PointRing-push-returns known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-len.result ≡ length items = known.len-len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let cap : known.capacity.result ≡ slots_cap f.slots = known.capacity.ensures.value ∙ ap (λ r. r.capacity) f.is in
+    let rule : known.same.result ≡ rule_eq (rule_of f.kind known.args.point.timestamp_ms known.args.point.start_ms) (last_rule f.kind items) =
+        known.same.ensures.value ∙ rw (known.rule_of-r.ensures.value, known.last_rule.ensures.value, f.is) refl in
+    let seq : known.wrapping_add-seq.result ≡ (f.base + length items) % U64_MOD = known.wrapping_add-seq.ensures.value ∙ ap (λ n. (f.base + n) % U64_MOD) len in
+    let starts : known.if-add_start-2.self-starts ≡ cond known.same.result f.starts (pushed (record { seq = known.wrapping_add-seq.result; rule = known.rule_of-r.result }) f.starts) =
+        grind (known.if-add_start-2.branch, known.add_start.is) in
+    let starts_room : known.same.result ≡ false → length f.starts.items < f.starts.capacity = λ new. grind (new, known.not-then-add_start.branch, known.add_start.is) in
+    let extras : known.if-add_extra-2.self-extras ≡ cond known.fits_compact.result f.extras (pushed (record { seq = known.wrapping_add-seq.result; point = known.args.point }) f.extras) =
+        grind (known.if-add_extra-2.branch, known.add_extra.is) in
+    let extras_room : known.fits_compact.result ≡ false → length f.extras.items < f.extras.capacity = λ new. grind (new, known.not-then-add_extra.branch, known.add_extra.is) in
+    let now = push_makes f.kind f.slots f.base f.starts known.if-add_start-2.self-starts f.extras known.if-add_extra-2.self-extras known.args.point small v
+        (λ fits. known.fits_compact.ensures.valid (known.fits_compact.ensures.value ∙ fits)) (omega (len, cap, known.if-len-capacity.is))
+        (starts ∙ rw (rule, seq, known.rule_of-r.ensures.value) refl) (λ new. starts_room (rule ∙ new))
+        (extras ∙ rw (known.fits_compact.ensures.value, seq) refl) (λ new. extras_room (known.fits_compact.ensures.value ∙ new)) in
+    known.end-self ∙ rw known.push_slot.ensures.value now.1 ∙ ap (model_pushed known.args.point) (sym f.is)
+
+pub points-impl-PointRing-pop-invariant_of-self {𝓁} : points-impl-PointRing-pop-invariant_of-self-goal {𝓁}
+points-impl-PointRing-pop-invariant_of-self known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-old_len.result ≡ length items = known.len-old_len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let next : known.wrapping_add-new_base.result ≡ (f.base + 1) % U64_MOD = known.wrapping_add-new_base.ensures.value in
+    let last : eqb known.new_len.result 0 ≡ eqb (length items - 1) 0 = ap (λ n. eqb n 0) (known.new_len.is ∙ ap (λ n. n - 1) len) in
+    let now = pop_makes f.kind f.slots f.base f.starts known.borrow-pop_start.new f.extras known.borrow-pop_extra.new small v (omega (len, known.if-old_len-eq0.is))
+        (known.pop_start.ensures.value ∙ rw (next, last) refl) known.pop_extra.ensures.value in
+    record { valid = rw (known.pop_slot.ensures.value, next) now.0 }
+
+pub points-impl-PointRing-pop-returns {𝓁} : points-impl-PointRing-pop-returns-goal {𝓁}
+points-impl-PointRing-pop-returns known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-old_len.result ≡ length items = known.len-old_len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let next : known.wrapping_add-new_base.result ≡ (f.base + 1) % U64_MOD = known.wrapping_add-new_base.ensures.value in
+    let last : eqb known.new_len.result 0 ≡ eqb (length items - 1) 0 = ap (λ n. eqb n 0) (known.new_len.is ∙ ap (λ n. n - 1) len) in
+    let now = pop_makes f.kind f.slots f.base f.starts known.borrow-pop_start.new f.extras known.borrow-pop_extra.new small v (omega (len, known.if-old_len-eq0.is))
+        (known.pop_start.ensures.value ∙ rw (next, last) refl) known.pop_extra.ensures.value in
+    ( known.get-out.ensures.value ∙ oldest_get known.args.self.old.items
+    , known.end-self ∙ rw (known.pop_slot.ensures.value, next) now.1 ∙ ap model_popped (sym f.is) )
+
+pub points-impl-PointRing-pop_last-invariant_of-self {𝓁} : points-impl-PointRing-pop_last-invariant_of-self-goal {𝓁}
+points-impl-PointRing-pop_last-invariant_of-self known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-old_len.result ≡ length items = known.len-old_len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let index : known.last_idx.result ≡ length items - 1 = known.last_idx.is ∙ ap (λ n. n - 1) len in
+    let at : known.wrapping_add-last_seq.result ≡ (f.base + (length items - 1)) % U64_MOD = known.wrapping_add-last_seq.ensures.value ∙ ap (λ n. (f.base + n) % U64_MOD) index in
+    let now = trim_makes f.kind f.slots f.base f.starts known.borrow-pop_last_start.new f.extras known.borrow-pop_last_extra.new small v (omega (len, known.if-old_len-eq0.is))
+        (known.pop_last_start.ensures.value ∙ rw at refl) (known.pop_last_extra.ensures.value ∙ rw at refl) in
+    record { valid = rw known.pop_last_slot.ensures.value now.0 }
+
+pub points-impl-PointRing-pop_last-returns {𝓁} : points-impl-PointRing-pop_last-returns-goal {𝓁}
+points-impl-PointRing-pop_last-returns known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-old_len.result ≡ length items = known.len-old_len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let index : known.last_idx.result ≡ length items - 1 = known.last_idx.is ∙ ap (λ n. n - 1) len in
+    let at : known.wrapping_add-last_seq.result ≡ (f.base + (length items - 1)) % U64_MOD = known.wrapping_add-last_seq.ensures.value ∙ ap (λ n. (f.base + n) % U64_MOD) index in
+    let now = trim_makes f.kind f.slots f.base f.starts known.borrow-pop_last_start.new f.extras known.borrow-pop_last_extra.new small v (omega (len, known.if-old_len-eq0.is))
+        (known.pop_last_start.ensures.value ∙ rw at refl) (known.pop_last_extra.ensures.value ∙ rw at refl) in
+    ( known.get-out.ensures.value ∙ ap (get_elem? known.args.self.old.items) (known.last_idx.is ∙ ap (λ n. n - 1) known.len-old_len.ensures.value)
+        ∙ newest_get known.args.self.old.items (omega (known.len-old_len.ensures.value, known.if-old_len-eq0.is))
+    , known.end-self ∙ rw known.pop_last_slot.ensures.value now.1 ∙ ap model_trimmed (sym f.is) )
+
+pub points-impl-PointRing-push_first-invariant_of-self-2 {𝓁} : points-impl-PointRing-push_first-invariant_of-self-2-goal {𝓁}
+points-impl-PointRing-push_first-invariant_of-self-2 known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-old_len.result ≡ length items = known.len-old_len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let cap : known.capacity.result ≡ slots_cap f.slots = known.capacity.ensures.value ∙ ap (λ r. r.capacity) f.is in
+    let room : length items < slots_cap f.slots = omega (len, cap, known.if-old_len-capacity.is) in
+    let seq : known.wrapping_sub-new_base.result ≡ (f.base + U64_MOD - 1) % U64_MOD = known.wrapping_sub-new_base.ensures.value in
+    let follows : (known.wrapping_sub-new_base.result + 1) % U64_MOD ≡ f.base = omega (seq, small) in
+    let counts = led_count f.kind f.slots f.base known.wrapping_sub-new_base.result f.starts f.extras known.args.point small follows v room in
+    let first : eqb known.len-old_len.result 0 ≡ eqb (length items) 0 = ap (λ n. eqb n 0) len in
+    let run = starts_led f.base known.wrapping_sub-new_base.result (rule_of f.kind known.args.point.timestamp_ms known.args.point.start_ms) (eqb (length items) 0) f.starts.items in
+    let asked : known.lead_start.result ≡ leb (length run) f.starts.capacity = known.lead_start.ensures.value.0 ∙ rw (known.rule_of-r.ensures.value, first) refl in
+    let starts : known.borrow-lead_start.new ≡ cond known.lead_start.result (record f.starts { items = run }) f.starts =
+        known.lead_start.ensures.value.1 ∙ rw (known.rule_of-r.ensures.value, first) refl in
+    let extras : known.if-add_extra-2.self-extras ≡ cond known.fits_compact.result f.extras (pushed_first (record { seq = known.wrapping_sub-new_base.result; point = known.args.point }) f.extras) =
+        grind (known.if-add_extra-2.branch, known.add_extra.is) in
+    let extras_room : known.fits_compact.result ≡ false → length f.extras.items < f.extras.capacity = λ new. grind (new, known.not-then-add_extra.branch, known.add_extra.is) in
+    let now = lead_makes f.kind f.slots f.base known.wrapping_sub-new_base.result f.starts known.borrow-lead_start.new f.extras known.if-add_extra-2.self-extras known.args.point
+        small known.wrapping_sub-new_base.range follows v (λ fits. known.fits_compact.ensures.valid (known.fits_compact.ensures.value ∙ fits)) room
+        (grind only (asked, known.if-not-lead_start.is)) (starts ∙ rw known.if-not-lead_start.is refl)
+        (extras ∙ rw known.fits_compact.ensures.value refl) (λ new. extras_room (known.fits_compact.ensures.value ∙ new)) in
+    record { valid = rw known.lead_slot.ensures.value now.0 }
+
+pub points-impl-PointRing-push_first-returns {𝓁} : points-impl-PointRing-push_first-returns-goal {𝓁}
+points-impl-PointRing-push_first-returns known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-old_len.result ≡ length items = known.len-old_len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let cap : known.capacity.result ≡ slots_cap f.slots = known.capacity.ensures.value ∙ ap (λ r. r.capacity) f.is in
+    let room : length items < slots_cap f.slots = omega (len, cap, known.if-old_len-capacity.is) in
+    let seq : known.wrapping_sub-new_base.result ≡ (f.base + U64_MOD - 1) % U64_MOD = known.wrapping_sub-new_base.ensures.value in
+    let follows : (known.wrapping_sub-new_base.result + 1) % U64_MOD ≡ f.base = omega (seq, small) in
+    let counts = led_count f.kind f.slots f.base known.wrapping_sub-new_base.result f.starts f.extras known.args.point small follows v room in
+    let first : eqb known.len-old_len.result 0 ≡ eqb (length items) 0 = ap (λ n. eqb n 0) len in
+    let run = starts_led f.base known.wrapping_sub-new_base.result (rule_of f.kind known.args.point.timestamp_ms known.args.point.start_ms) (eqb (length items) 0) f.starts.items in
+    let asked : known.lead_start.result ≡ leb (length run) f.starts.capacity = known.lead_start.ensures.value.0 ∙ rw (known.rule_of-r.ensures.value, first) refl in
+    let starts : known.borrow-lead_start.new ≡ cond known.lead_start.result (record f.starts { items = run }) f.starts =
+        known.lead_start.ensures.value.1 ∙ rw (known.rule_of-r.ensures.value, first) refl in
+    let extras : known.if-add_extra-2.self-extras ≡ cond known.fits_compact.result f.extras (pushed_first (record { seq = known.wrapping_sub-new_base.result; point = known.args.point }) f.extras) =
+        grind (known.if-add_extra-2.branch, known.add_extra.is) in
+    let extras_room : known.fits_compact.result ≡ false → length f.extras.items < f.extras.capacity = λ new. grind (new, known.not-then-add_extra.branch, known.add_extra.is) in
+    let now = lead_makes f.kind f.slots f.base known.wrapping_sub-new_base.result f.starts known.borrow-lead_start.new f.extras known.if-add_extra-2.self-extras known.args.point
+        small known.wrapping_sub-new_base.range follows v (λ fits. known.fits_compact.ensures.valid (known.fits_compact.ensures.value ∙ fits)) room
+        (grind only (asked, known.if-not-lead_start.is)) (starts ∙ rw known.if-not-lead_start.is refl)
+        (extras ∙ rw known.fits_compact.ensures.value refl) (λ new. extras_room (known.fits_compact.ensures.value ∙ new)) in
+    known.end-self ∙ rw known.lead_slot.ensures.value now.1 ∙ ap (model_led known.args.point) (sym f.is)
+
+pub points-impl-PointRing-set_value-invariant_of-self {𝓁} : points-impl-PointRing-set_value-invariant_of-self-goal {𝓁}
+points-impl-PointRing-set_value-invariant_of-self known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let p = known.in-Some.field-0 in
+    let got : get_elem? items known.args.index ≡ Some p = ap (λ r. get_elem? r.items known.args.index) (sym f.is) ∙ sym known.get-old_point.ensures.value ∙ known.in-Some.is in
+    let p' : series-Point = record p { value = known.args.value } in
+    let was = known.fits_compact-was_compact.ensures.value in
+    let same : fits_compact f.kind p' ≡ fits_compact f.kind p = grind (was, known.fits_compact-now_compact.ensures.value, known.if-was_compact-now_compact.is) in
+    let plain : fits_compact f.kind p ≡ true → known.if-not-was_compact.self-extras ≡ f.extras = λ fits. elim known.if-not-was_compact.branch [
+      | inl way ↦ absurd (grind (fits, was, way.if-not-was_compact.is))
+      | inr way ↦ way.self-extras-is ] in
+    let extra : fits_compact f.kind p ≡ false → (k : ℕ) × (e : points-Extra) × (get_elem? f.extras.items k ≡ Some e) × (wrap_sub e.seq f.base ≡ known.args.index)
+        × (known.if-not-was_compact.self-extras ≡ written k (record { seq = e.seq; point = p' }) f.extras) = λ plain. elim known.if-not-was_compact.branch [
+      | inl way ↦ elim way.after-match-find_extra_idx.branch [
+        | inl arm ↦
+            let (e, at, off) = rw arm.in-Some-find_extra_idx.is at way.find_extra_idx.ensures.value in
+            elim arm.after-match-get_mut.branch [
+              | inl slot ↦
+                  let (before, after) = rw slot.in-Some-get_mut.is at arm.get_mut.ensures.value in
+                  let old : slot.in-Some-get_mut.field-0.old ≡ e = grind only (before, at) in
+                  ( arm.in-Some-find_extra_idx.field-0, e, at, off
+                  , way.self-extras-is ∙ arm.self-extras-is ∙ after ∙ ap (λ x. written arm.in-Some-find_extra_idx.field-0 x f.extras)
+                      (slot.end-e ∙ ap (λ x. record { seq = x.seq; point = p' }) old) )
+              | inr slot ↦
+                  let (none, _) = rw slot.in-None-get_mut.is at arm.get_mut.ensures.value in
+                  absurd (grind only (none, at)) ]
+        | inr arm ↦
+            let miss = rw arm.in-None-find_extra_idx.is at way.find_extra_idx.ensures.value in
+            absurd (extra_missing f.kind f.slots f.base f.starts f.extras known.args.index p small v got plain miss) ]
+      | inr way ↦ absurd (grind (plain, was, way.if-not-was_compact.is)) ] in
+    let now = set_makes f.kind f.slots f.base f.starts f.extras known.if-not-was_compact.self-extras known.args.index p p' small v got refl refl same
+        (λ fits. known.fits_compact-now_compact.ensures.valid (known.fits_compact-now_compact.ensures.value ∙ fits)) plain extra in
+    record { valid = rw known.set_slot.ensures.value now.0 }
+
+pub points-impl-PointRing-set_value-returns {𝓁} : points-impl-PointRing-set_value-returns-goal {𝓁}
+points-impl-PointRing-set_value-returns known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let p = known.in-Some.field-0 in
+    let got : get_elem? items known.args.index ≡ Some p = ap (λ r. get_elem? r.items known.args.index) (sym f.is) ∙ sym known.get-old_point.ensures.value ∙ known.in-Some.is in
+    let p' : series-Point = record p { value = known.args.value } in
+    let was = known.fits_compact-was_compact.ensures.value in
+    let same : fits_compact f.kind p' ≡ fits_compact f.kind p = grind (was, known.fits_compact-now_compact.ensures.value, known.if-was_compact-now_compact.is) in
+    let plain : fits_compact f.kind p ≡ true → known.if-not-was_compact.self-extras ≡ f.extras = λ fits. elim known.if-not-was_compact.branch [
+      | inl way ↦ absurd (grind (fits, was, way.if-not-was_compact.is))
+      | inr way ↦ way.self-extras-is ] in
+    let extra : fits_compact f.kind p ≡ false → (k : ℕ) × (e : points-Extra) × (get_elem? f.extras.items k ≡ Some e) × (wrap_sub e.seq f.base ≡ known.args.index)
+        × (known.if-not-was_compact.self-extras ≡ written k (record { seq = e.seq; point = p' }) f.extras) = λ plain. elim known.if-not-was_compact.branch [
+      | inl way ↦ elim way.after-match-find_extra_idx.branch [
+        | inl arm ↦
+            let (e, at, off) = rw arm.in-Some-find_extra_idx.is at way.find_extra_idx.ensures.value in
+            elim arm.after-match-get_mut.branch [
+              | inl slot ↦
+                  let (before, after) = rw slot.in-Some-get_mut.is at arm.get_mut.ensures.value in
+                  let old : slot.in-Some-get_mut.field-0.old ≡ e = grind only (before, at) in
+                  ( arm.in-Some-find_extra_idx.field-0, e, at, off
+                  , way.self-extras-is ∙ arm.self-extras-is ∙ after ∙ ap (λ x. written arm.in-Some-find_extra_idx.field-0 x f.extras)
+                      (slot.end-e ∙ ap (λ x. record { seq = x.seq; point = p' }) old) )
+              | inr slot ↦
+                  let (none, _) = rw slot.in-None-get_mut.is at arm.get_mut.ensures.value in
+                  absurd (grind only (none, at)) ]
+        | inr arm ↦
+            let miss = rw arm.in-None-find_extra_idx.is at way.find_extra_idx.ensures.value in
+            absurd (extra_missing f.kind f.slots f.base f.starts f.extras known.args.index p small v got plain miss) ]
+      | inr way ↦ absurd (grind (plain, was, way.if-not-was_compact.is)) ] in
+    let now = set_makes f.kind f.slots f.base f.starts f.extras known.if-not-was_compact.self-extras known.args.index p p' small v got refl refl same
+        (λ fits. known.fits_compact-now_compact.ensures.valid (known.fits_compact-now_compact.ensures.value ∙ fits)) plain extra in
+    known.end-self ∙ rw known.set_slot.ensures.value now.1 ∙ sym (revalued_at (model f.kind f.slots f.base f.starts f.extras) known.args.index p known.args.value got same)
+        ∙ ap (revalued known.args.index known.args.value) (sym f.is)
+
+pub points-impl-PointRing-rehouse_small-invariant_of-self {𝓁} : points-impl-PointRing-rehouse_small-invariant_of-self-goal {𝓁}
+points-impl-PointRing-rehouse_small-invariant_of-self known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len = slots_match_len f.kind f.slots items v.5 in
+    let cap : known.args.self.old.capacity ≡ slots_cap f.slots = ap (λ r. r.capacity) f.is in
+    let size : length known.args.self.old.items ≡ length items = ap (λ r. length r.items) f.is in
+    let kind : known.args.self.old.kind ≡ f.kind = ap (λ r. r.kind) f.is in
+    let now = rehouse_makes f.kind f.slots f.base f.starts f.extras (small_len known.args.slots) small v (omega (size, known.requires.5)) (omega (known.requires.2)) in
+    record { valid = rw known.swap_small.ensures.value.0 now.0 }
+
+pub points-impl-PointRing-rehouse_small-returns {𝓁} : points-impl-PointRing-rehouse_small-returns-goal {𝓁}
+points-impl-PointRing-rehouse_small-returns known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len = slots_match_len f.kind f.slots items v.5 in
+    let cap : known.args.self.old.capacity ≡ slots_cap f.slots = ap (λ r. r.capacity) f.is in
+    let size : length known.args.self.old.items ≡ length items = ap (λ r. length r.items) f.is in
+    let kind : known.args.self.old.kind ≡ f.kind = ap (λ r. r.kind) f.is in
+    let now = rehouse_makes f.kind f.slots f.base f.starts f.extras (small_len known.args.slots) small v (omega (size, known.requires.5)) (omega (known.requires.2)) in
+    ( known.end-self ∙ rw known.swap_small.ensures.value.0 now.1 ∙ ap (model_rehoused (small_len known.args.slots)) (sym f.is)
+    , known.swap_small.ensures.value.1 ∙ sym cap
+    , rw kind (small_like f.kind f.slots items known.swap_small.result v.5 ∙ known.swap_small.ensures.value.2) )
+
+pub points-impl-PointRing-grow_chunk-invariant_of-self {𝓁} : points-impl-PointRing-grow_chunk-invariant_of-self-goal {𝓁}
+points-impl-PointRing-grow_chunk-invariant_of-self known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len = slots_match_len f.kind f.slots items v.5 in
+    let cap : known.args.self.old.capacity ≡ slots_cap f.slots = ap (λ r. r.capacity) f.is in
+    let size : length known.args.self.old.items ≡ length items = ap (λ r. length r.items) f.is in
+    let kind : known.args.self.old.kind ≡ f.kind = ap (λ r. r.kind) f.is in
+    let now = rehouse_makes f.kind f.slots f.base f.starts f.extras known.args.new_capacity small v (omega (len, v.0, cap, known.requires.6)) (omega (known.requires.8)) in
+    record { valid = rw known.add_chunk.ensures.value.0 now.0 }
+
+pub points-impl-PointRing-grow_chunk-returns {𝓁} : points-impl-PointRing-grow_chunk-returns-goal {𝓁}
+points-impl-PointRing-grow_chunk-returns known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len = slots_match_len f.kind f.slots items v.5 in
+    let cap : known.args.self.old.capacity ≡ slots_cap f.slots = ap (λ r. r.capacity) f.is in
+    let size : length known.args.self.old.items ≡ length items = ap (λ r. length r.items) f.is in
+    let kind : known.args.self.old.kind ≡ f.kind = ap (λ r. r.kind) f.is in
+    let now = rehouse_makes f.kind f.slots f.base f.starts f.extras known.args.new_capacity small v (omega (len, v.0, cap, known.requires.6)) (omega (known.requires.8)) in
+    ( known.end-self ∙ rw known.add_chunk.ensures.value.0 now.1 ∙ ap (model_rehoused known.args.new_capacity) (sym f.is)
+    , known.add_chunk.ensures.value.1 ∙ ap chunk_count (sym cap)
+    , rw kind (table_like f.kind f.slots items known.add_chunk.result v.5 ∙ known.add_chunk.ensures.value.2) )
+
+pub points-impl-PointRing-shrink_chunk-invariant_of-self {𝓁} : points-impl-PointRing-shrink_chunk-invariant_of-self-goal {𝓁}
+points-impl-PointRing-shrink_chunk-invariant_of-self known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len = slots_match_len f.kind f.slots items v.5 in
+    let cap : known.args.self.old.capacity ≡ slots_cap f.slots = ap (λ r. r.capacity) f.is in
+    let size : length known.args.self.old.items ≡ length items = ap (λ r. length r.items) f.is in
+    let kind : known.args.self.old.kind ≡ f.kind = ap (λ r. r.kind) f.is in
+    let now = rehouse_makes f.kind f.slots f.base f.starts f.extras known.args.old_capacity small v (omega (size, known.requires.3)) (omega (cap, known.requires.2, v.1)) in
+    record { valid = rw known.drop_chunk.ensures.value now.0 }
+
+pub points-impl-PointRing-shrink_chunk-returns {𝓁} : points-impl-PointRing-shrink_chunk-returns-goal {𝓁}
+points-impl-PointRing-shrink_chunk-returns known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len = slots_match_len f.kind f.slots items v.5 in
+    let cap : known.args.self.old.capacity ≡ slots_cap f.slots = ap (λ r. r.capacity) f.is in
+    let size : length known.args.self.old.items ≡ length items = ap (λ r. length r.items) f.is in
+    let kind : known.args.self.old.kind ≡ f.kind = ap (λ r. r.kind) f.is in
+    let now = rehouse_makes f.kind f.slots f.base f.starts f.extras known.args.old_capacity small v (omega (size, known.requires.3)) (omega (cap, known.requires.2, v.1)) in
+    known.end-self ∙ rw known.drop_chunk.ensures.value now.1 ∙ ap (model_rehoused known.args.old_capacity) (sym f.is)
+
+pub points-impl-PointRing-push_first-returns-then-is_full-clause-room {𝓁} : points-impl-PointRing-push_first-returns-then-is_full-clause-room-goal {𝓁}
+points-impl-PointRing-push_first-returns-then-is_full-clause-room known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-old_len.result ≡ length items = known.len-old_len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let cap : known.capacity.result ≡ slots_cap f.slots = known.capacity.ensures.value ∙ ap (λ r. r.capacity) f.is in
+    let room : length items < slots_cap f.slots = omega (len, cap, known.if-old_len-capacity.is) in
+    let seq : known.wrapping_sub-new_base.result ≡ (f.base + U64_MOD - 1) % U64_MOD = known.wrapping_sub-new_base.ensures.value in
+    let follows : (known.wrapping_sub-new_base.result + 1) % U64_MOD ≡ f.base = omega (seq, small) in
+    let counts = led_count f.kind f.slots f.base known.wrapping_sub-new_base.result f.starts f.extras known.args.point small follows v room in
+    lead_none known.args.point (model f.kind f.slots f.base f.starts f.extras) (λ _ extras.
+        absurd (grind (extras, counts.1, known.fits_compact.ensures.value, known.if-add_extra.is, known.add_extra.is, known.is_full.ensures.value, known.if-is_full.is)))
+        ∙ ap (can_push_first known.args.point) (sym f.is)
+
+pub points-impl-PointRing-push_first-returns-then-not-lead_start-clause-room {𝓁} : points-impl-PointRing-push_first-returns-then-not-lead_start-clause-room-goal {𝓁}
+points-impl-PointRing-push_first-returns-then-not-lead_start-clause-room known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-old_len.result ≡ length items = known.len-old_len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let cap : known.capacity.result ≡ slots_cap f.slots = known.capacity.ensures.value ∙ ap (λ r. r.capacity) f.is in
+    let room : length items < slots_cap f.slots = omega (len, cap, known.if-old_len-capacity.is) in
+    let seq : known.wrapping_sub-new_base.result ≡ (f.base + U64_MOD - 1) % U64_MOD = known.wrapping_sub-new_base.ensures.value in
+    let follows : (known.wrapping_sub-new_base.result + 1) % U64_MOD ≡ f.base = omega (seq, small) in
+    let counts = led_count f.kind f.slots f.base known.wrapping_sub-new_base.result f.starts f.extras known.args.point small follows v room in
+    let first : eqb known.len-old_len.result 0 ≡ eqb (length items) 0 = ap (λ n. eqb n 0) len in
+    let run = starts_led f.base known.wrapping_sub-new_base.result (rule_of f.kind known.args.point.timestamp_ms known.args.point.start_ms) (eqb (length items) 0) f.starts.items in
+    let asked : known.lead_start.result ≡ leb (length run) f.starts.capacity = known.lead_start.ensures.value.0 ∙ rw (known.rule_of-r.ensures.value, first) refl in
+    let starts : known.borrow-lead_start.new ≡ cond known.lead_start.result (record f.starts { items = run }) f.starts =
+        known.lead_start.ensures.value.1 ∙ rw (known.rule_of-r.ensures.value, first) refl in
+    let kept : known.borrow-lead_start.new ≡ f.starts = starts ∙ ap (λ b. cond b (record f.starts { items = run }) f.starts) known.if-not-lead_start.is in
+    lead_none known.args.point (model f.kind f.slots f.base f.starts f.extras) (λ runs _.
+        absurd (grind (runs, counts.0, asked, known.if-not-lead_start.is)))
+        ∙ ap (can_push_first known.args.point) (sym f.is)
+
+pub points-impl-PointRing-push_first-returns-clause-room {𝓁} : points-impl-PointRing-push_first-returns-clause-room-goal {𝓁}
+points-impl-PointRing-push_first-returns-clause-room known =
+    let f = known.fields_of-self in
+    let v = known.invariant_of-self.valid in
+    let items = decode_all f.kind f.slots f.base f.starts.items f.extras.items in
+    let small = known.ranges-fields_of-self.self-base in
+    let len : known.len-old_len.result ≡ length items = known.len-old_len.ensures.value ∙ ap (λ r. length r.items) f.is in
+    let cap : known.capacity.result ≡ slots_cap f.slots = known.capacity.ensures.value ∙ ap (λ r. r.capacity) f.is in
+    let room : length items < slots_cap f.slots = omega (len, cap, known.if-old_len-capacity.is) in
+    let seq : known.wrapping_sub-new_base.result ≡ (f.base + U64_MOD - 1) % U64_MOD = known.wrapping_sub-new_base.ensures.value in
+    let follows : (known.wrapping_sub-new_base.result + 1) % U64_MOD ≡ f.base = omega (seq, small) in
+    let counts = led_count f.kind f.slots f.base known.wrapping_sub-new_base.result f.starts f.extras known.args.point small follows v room in
+    let first : eqb known.len-old_len.result 0 ≡ eqb (length items) 0 = ap (λ n. eqb n 0) len in
+    let run = starts_led f.base known.wrapping_sub-new_base.result (rule_of f.kind known.args.point.timestamp_ms known.args.point.start_ms) (eqb (length items) 0) f.starts.items in
+    let asked : known.lead_start.result ≡ leb (length run) f.starts.capacity = known.lead_start.ensures.value.0 ∙ rw (known.rule_of-r.ensures.value, first) refl in
+    let starts : known.borrow-lead_start.new ≡ cond known.lead_start.result (record f.starts { items = run }) f.starts =
+        known.lead_start.ensures.value.1 ∙ rw (known.rule_of-r.ensures.value, first) refl in
+    let extras : known.if-add_extra-2.self-extras ≡ cond known.fits_compact.result f.extras (pushed_first (record { seq = known.wrapping_sub-new_base.result; point = known.args.point }) f.extras) =
+        grind (known.if-add_extra-2.branch, known.add_extra.is) in
+    let extras_room : known.fits_compact.result ≡ false → length f.extras.items < f.extras.capacity = λ new. grind (new, known.not-then-add_extra.branch, known.add_extra.is) in
+    let counts = led_count f.kind f.slots f.base known.wrapping_sub-new_base.result f.starts f.extras known.args.point small follows v room in
+    let held : length f.extras.items ≤ f.extras.capacity = v.3 in
+    lead_some known.args.point (model f.kind f.slots f.base f.starts f.extras) room (grind (counts.0, asked, known.if-not-lead_start.is))
+        (grind (counts.1, known.fits_compact.ensures.value, extras_room, held))
+        ∙ ap (can_push_first known.args.point) (sym f.is)
+
+pub points-impl-PointRing-run_count-returns {𝓁} : points-impl-PointRing-run_count-returns-goal {𝓁}
+points-impl-PointRing-run_count-returns known =
+    let f = known.fields_of-self in
+    known.len.ensures.value ∙ sym ((runs_count f.kind f.slots f.base f.starts f.extras known.invariant_of-self.valid).0)
+        ∙ ap (λ (ring : PointsModel). rle_count ring.kind ring.items) (sym f.is)
+
+pub points-impl-PointRing-extra_count-returns {𝓁} : points-impl-PointRing-extra_count-returns-goal {𝓁}
+points-impl-PointRing-extra_count-returns known =
+    let f = known.fields_of-self in
+    known.len.ensures.value ∙ sym ((runs_count f.kind f.slots f.base f.starts f.extras known.invariant_of-self.valid).1)
+        ∙ ap (λ (ring : PointsModel). extra_count ring.kind ring.items) (sym f.is)

@@ -36,16 +36,16 @@ pub struct SymbolPool {
     entries: Vec<Entry>,
     text: Vec<u8>,
     free: [u32; CLASSES],
-    ghost paired: { length heads ≡ length entries },
+    ghost paired: { 0 < length heads },
     ghost apart: { specs.symbols.Apart entries },
     ghost within: { specs.symbols.Within entries text },
 }
 
-/// A contract sees every slot, and that each has a hash head.
+/// A contract sees every slot, and that the hash table is non-empty.
 impl Model for SymbolPool {
     ghost Value = { specs.parts.PoolParts types.symbol-Entry };
     ghost SymbolPool = { λ heads entries text free. record { heads = heads; entries = entries; text = text; free = free } };
-    ghost facts = { λ pool. length pool.heads ≡ length pool.entries };
+    ghost facts = { λ pool. 0 < length pool.heads };
 }
 
 fn width(class: usize) -> u32
@@ -91,8 +91,9 @@ impl SymbolPool {
     /// What `new` allocates, or nothing if the slots can't be counted.
     pub fn bytes(shared: u32, floor: u32) -> Option<u64> {
         let (count, bytes) = totals(shared, floor)?;
-        let entry = (std::mem::size_of::<Entry>() as u64).saturating_add(4);
-        Some((count as u64).saturating_mul(entry).saturating_add(bytes as u64))
+        let entry = std::mem::size_of::<Entry>() as u64;
+        let buckets = crate::slab::bucket_count(count) as u64;
+        Some((count as u64).saturating_mul(entry).saturating_add(buckets.saturating_mul(4)).saturating_add(bytes as u64))
     }
 
     pub fn new(shared: u32, floor: u32) -> Option<SymbolPool>
@@ -100,9 +101,10 @@ impl SymbolPool {
         ensures fresh { (pool : _) → result ≡ Some pool → (i : ℕ) → specs.symbols.refs_at pool i ≡ 0 }
     {
         let (count, bytes) = totals(shared, floor)?;
+        let buckets = crate::slab::bucket_count(count);
         let mut heads = Vec::new();
-        heads.try_reserve_exact(count as usize).ok()?;
-        for _ in 0..count { heads.try_push(NONE).ok()?; }
+        heads.try_reserve_exact(buckets).ok()?;
+        for _ in 0..buckets { heads.try_push(NONE).ok()?; }
         let mut entries = Vec::new();
         entries.try_reserve_exact(count as usize).ok()?;
         let mut free = [NONE; CLASSES];
@@ -122,7 +124,7 @@ impl SymbolPool {
         let mut text = Vec::new();
         text.try_reserve_exact(bytes as usize).ok()?;
         text.try_resize(bytes as usize, 0u8).ok()?;
-        if heads.len() != entries.len() { return None; }
+        if heads.is_empty() || entries.len() != count as usize { return None; }
         Some(SymbolPool { heads, entries, text, free })
     }
 
@@ -150,7 +152,7 @@ impl SymbolPool {
         match self.slice(entry) { Some(bytes) => bytes == text.as_bytes(), None => false }
     }
 
-    fn head(&self, tag: u64) -> usize { tag.checked_rem(self.heads.len() as u64).unwrap_or(0) as usize }
+    fn head(&self, tag: u64) -> usize { (tag & (self.heads.len().saturating_sub(1) as u64)) as usize }
 
     fn find(&self, tag: u64, text: &str) -> Option<u32>
         ensures {

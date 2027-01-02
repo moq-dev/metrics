@@ -540,8 +540,9 @@ fn a_folded_histogram_pays_only_for_its_merged_buckets() {
 
 pub(super) fn blocks(engine: &mut Engine) -> BTreeMap<String, Vec<u8>> {
     assert!(engine.seal(NOW + SECOND).unwrap());
+    let mut encoder = metrics_block::ZstdEncoder::new();
     while let Some(page) = engine.page() {
-        let stored = crate::zstd::compress(page, 1).unwrap();
+        let stored = encoder.compress(page, 1).unwrap();
         engine.supply(stored).unwrap();
     }
     engine.close().unwrap();

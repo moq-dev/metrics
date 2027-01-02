@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod alloc;
 #[path = "common/fuzz.rs"]
 mod fuzz;
-#[path = "../rattle/metrics_block/ffi/zstd.rs"]
+#[path = "common/zstd.rs"]
 mod zstd;
 
 const START: u64 = 1_700_000_000_000;
@@ -618,9 +618,10 @@ fn seal(draft: Draft, codec: Codec) -> Block {
     if codec == Codec::Raw {
         return draft.seal().unwrap();
     }
+    let mut encoder = ZstdEncoder::new();
     let pages = (0..)
         .map_while(|at| draft.page(at))
-        .map(|raw| zstd::compress(raw, 3).unwrap())
+        .map(|raw| encoder.compress(raw, 3).unwrap())
         .collect();
     draft.seal_stored(pages).unwrap()
 }
@@ -693,7 +694,7 @@ fn raw_page(index: &Index, at: usize, block: &[u8]) -> Vec<u8> {
     let stored = index.stored(at, block).unwrap();
     match index.codec() {
         Codec::Raw => stored.to_vec(),
-        Codec::Zstd => zstd::decompress(stored, index.page(at).unwrap().raw_len).unwrap(),
+        Codec::Zstd => decompress(stored, index.page(at).unwrap().raw_len).unwrap(),
     }
 }
 
@@ -1097,7 +1098,7 @@ fn explore(block: &[u8]) -> bool {
         let stored = index.stored(at, block).ok()?;
         match index.codec() {
             Codec::Raw => Some(stored.to_vec()),
-            Codec::Zstd => zstd::decompress(stored, index.page(at)?.raw_len),
+            Codec::Zstd => decompress(stored, index.page(at)?.raw_len).ok(),
         }
     };
     for page in 0..index.event_page_count() {
@@ -2790,19 +2791,17 @@ fn digests_need_no_heap_and_match_across_stripe_boundaries() {
 #[test]
 fn zstd_reuse_is_independent_across_frames_and_threads() {
     let raw: Vec<u8> = (0..16384).map(|i| (i % 251) as u8).collect();
-    let expected = zstd::compress(&raw, 3).unwrap();
+    let expected = ZstdEncoder::new().compress(&raw, 3).unwrap();
     std::thread::scope(|scope| {
-        for level in [-1, 1, 5, 9] {
+        for level in [1, 2, 3, 1] {
             let (raw, expected) = (&raw, &expected);
             scope.spawn(move || {
+                let mut encoder = ZstdEncoder::new();
                 for len in [0, 7, 1024, raw.len()] {
-                    let frame = zstd::compress(&raw[..len], level).unwrap();
-                    assert_eq!(
-                        zstd::decompress(&frame[..frame.len() - 1], len as u32),
-                        None
-                    );
-                    assert_eq!(zstd::decompress(&frame, len as u32).unwrap(), raw[..len]);
-                    assert_eq!(zstd::compress(raw, 3).unwrap(), *expected);
+                    let frame = encoder.compress(&raw[..len], level).unwrap();
+                    assert!(decompress(&frame[..frame.len() - 1], len as u32).is_err());
+                    assert_eq!(decompress(&frame, len as u32).unwrap(), raw[..len]);
+                    assert_eq!(encoder.compress(raw, 3).unwrap(), *expected);
                 }
             });
         }
@@ -2842,12 +2841,12 @@ fn digests_match_their_published_vectors() {
 #[test]
 fn zstd_gives_exactly_the_length_that_was_asked() {
     let raw = vec![7; 100_000];
-    let stored = zstd::compress(&raw, 3).unwrap();
+    let stored = ZstdEncoder::new().compress(&raw, 3).unwrap();
     assert!(stored.len() < 100);
-    assert_eq!(zstd::decompress(&stored, 100_000), Some(raw));
-    assert_eq!(zstd::decompress(&stored, 99_999), None);
-    assert_eq!(zstd::decompress(&stored, 100_001), None);
-    assert_eq!(zstd::decompress(&stored[..10], 100_000), None);
+    assert_eq!(decompress(&stored, 100_000), Ok(raw));
+    assert!(decompress(&stored, 99_999).is_err());
+    assert!(decompress(&stored, 100_001).is_err());
+    assert!(decompress(&stored[..10], 100_000).is_err());
     // Even when an attacker asks for a very large destination, never allocate before checking its frame.
     for (frame, size) in [
         (&stored[..], 100_001),
@@ -2857,7 +2856,7 @@ fn zstd_gives_exactly_the_length_that_was_asked() {
         (&[0x28, 0xb5, 0x2f, 0xfd, 0, 0, 1, 0, 0][..], 8),
     ] {
         let before = alloc::allocations();
-        assert_eq!(zstd::decompress(frame, size), None);
+        assert!(decompress(frame, size).is_err());
         assert_eq!(alloc::allocations(), before);
     }
 }
@@ -2871,10 +2870,7 @@ fn interpreter_cases_replay() {
             parts.next().unwrap(),
             parts.next().unwrap(),
         );
-        let data: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
-            .collect();
+        let data = zstd::hex(hex);
         let got = match name {
             "golden_case" => golden_case(&data),
             "hostile_case" => hostile_case(&data),
@@ -2987,4 +2983,87 @@ fn gauge_rollups_keep_nonmonotone_ordinals_and_zero_count_corrections() {
             assert_eq!((written, count), (expected, 0));
         }
     }
+}
+
+#[test]
+fn zstd_reference_frames_and_refusals() {
+    let mut batch = zstd::hex(include_str!("fixtures/metrics_sdk_batch.hex"));
+    batch[21] += 1;
+    for (text, count) in [
+        (include_str!("fixtures/zstd/batch.hex"), 1),
+        (include_str!("fixtures/zstd/wide-size.hex"), 1),
+        (include_str!("fixtures/zstd/medium.hex"), 2),
+        (include_str!("fixtures/zstd/multi-block.hex"), 1024),
+    ] {
+        let frame = zstd::hex(text);
+        let raw = batch.repeat(count);
+        let len = raw.len() as u32;
+        assert_eq!(decompress(&frame, len).unwrap(), raw);
+        for end in 0..frame.len() {
+            assert!(decompress(&frame[..end], len).is_err());
+        }
+        let before = alloc::allocations();
+        assert!(decompress(&frame, len + 1).is_err());
+        assert!(decompress(&frame, len - 1).is_err());
+        assert_eq!(alloc::allocations(), before);
+    }
+    assert_eq!(
+        ZstdEncoder::new().compress(&batch.repeat(1024), 3).unwrap(),
+        zstd::hex(include_str!("fixtures/zstd/encoded.hex"))
+    );
+    let stream = zstd::hex(include_str!("fixtures/zstd/stream.hex"));
+    let mut wide = zstd::hex(include_str!("fixtures/zstd/wide-size.hex"));
+    wide[14] = 1; // Advertise 2^32 more bytes without changing the low word.
+    let before = alloc::allocations();
+    assert!(decompress(&stream, batch.len() as u32).is_err());
+    assert!(decompress(&wide, batch.len() as u32).is_err());
+    assert_eq!(alloc::allocations(), before);
+
+    let mut encoder = ZstdEncoder::new();
+    let frame = encoder.compress(&batch, 3).unwrap();
+    let empty = encoder.compress(&[], 3).unwrap();
+    for extra in [
+        &empty[..],
+        &frame,
+        &[0],
+        &[0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0],
+    ] {
+        assert!(decompress(&[&frame[..], extra].concat(), batch.len() as u32).is_err());
+    }
+    let mut corrupt = frame;
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(decompress(&corrupt, batch.len() as u32).is_err());
+}
+
+#[test]
+fn zstd_scratch_reuse_and_allocation_refusal() {
+    let raw = vec![17; 131073];
+    let mut encoder = ZstdEncoder::new();
+    let stored = encoder.compress(&raw, 3).unwrap();
+    let before = alloc::allocations();
+    assert_eq!(encoder.compress(&raw, 3).unwrap(), stored);
+    assert_eq!(alloc::allocations() - before, 1, "only the returned frame");
+    alloc::sweep(
+        "compress",
+        ZstdEncoder::new,
+        || (),
+        |encoder, ()| {
+            let held = alloc::live();
+            let result = encoder.compress(&raw, 3);
+            if result.is_err() {
+                assert_eq!(alloc::live(), held);
+            }
+            result
+        },
+        |error| *error == BlockError::Allocation,
+        |encoder, out| (out, encoder.compress(b"probe", 1).unwrap()),
+    );
+    alloc::sweep(
+        "decompress",
+        || (),
+        || (),
+        |_, ()| decompress(&stored, raw.len() as u32),
+        |error| *error == BlockError::Allocation,
+        |_, out| out,
+    );
 }

@@ -25,7 +25,7 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite):
   - Reuse parsed `BlockInfo` across `plan()`, `stranded()`, `to_verify()` and `expired()`. The [MB04 directory](/rattle/metrics_store/README.md#reading-an-immutable-object) already retains the decoded `Index`. Keep the check of every body needed to authorize deletion.
   - Avoid rebuilding `picked = picked.union(...)` from scratch on every loop iteration in `plan_rollup` / `plan_merges` (`plan.rt:160, 211`).
 - **4. Multi-core parallel page compression (`rattle/metrics_store/src/press.rt`, `rattle/metrics_server/src/{compaction,store}.rt`):**
-  - Extend `Press` (and `BlockWriter`) to emit batches of independent raw granule pages so `moq-metrics` compresses pages in parallel across worker threads (each using its thread-local `ZSTD_CCtx`) and seals pages in deterministic order.
+  - Extend `Press` (and `BlockWriter`) to emit batches of independent raw granule pages so `moq-metrics` compresses pages in parallel across worker threads (each reusing its own `metrics_block::zstd::ZstdEncoder`) and seals pages in deterministic order.
 - **5. Verification & physics hillclimb:**
   - Add a frozen compaction benchmark (merging 16 raw blocks / 10k series + 1m rollup with mixed scopes and events) measuring MB/s, wall time, and peak RSS via `quest gate` (≥ 5 alternating A/B trials, reverting non-wins). Any Rust benchmark harness added here is tracked for native-Rattle porting in [Rewrite benchmarks in native Rattle](/quest/m5/native-rattle-benchmarks.md).
   - Preserve every `metrics_compact` / `metrics_store` formal proof, random history differential oracle, crash/OOM refusal sweeps, and wasm32 parity; regenerate and publish MIR and pass `nix develop --command just ci`.

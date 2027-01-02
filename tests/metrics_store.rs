@@ -20,7 +20,7 @@ mod recovery;
 mod upgrade;
 #[path = "metrics_store/world.rs"]
 mod world;
-#[path = "../rattle/metrics_block/ffi/zstd.rs"]
+#[path = "common/zstd.rs"]
 mod zstd;
 
 use host::{AppendOutcome, DriverError, StoreDriver};
@@ -2098,22 +2098,25 @@ fn conditional_create_distinguishes_conflict_missing_and_outage() {
 #[test]
 fn native_zstd_round_trip_preserves_exact_raw_length() {
     let raw = b"metrics-store-zstd-page";
-    let stored = zstd::compress(raw, 1).expect("zstd compression");
-    let decoded = zstd::decompress(&stored, raw.len() as u32).expect("zstd decompression");
+    let stored = metrics_block::ZstdEncoder::new()
+        .compress(raw, 1)
+        .expect("zstd compression");
+    let decoded = metrics_block::decompress(&stored, raw.len() as u32).expect("zstd decompression");
     assert_eq!(decoded, raw);
 }
 
 /// The length comes from a footer and the page from an object store, so neither may make a reader ask for memory.
 #[test]
 fn a_page_that_lies_about_its_length_costs_no_memory() {
-    use zstd::{compress, decompress};
+    use metrics_block::{ZstdEncoder, decompress};
+    let mut encoder = ZstdEncoder::new();
     const MOST: u32 = 64 << 20;
     let raw = b"metrics-store-zstd-page";
     let len = raw.len() as u32;
-    let stored = compress(raw, 1).unwrap();
-    let empty = compress(b"", 1).unwrap();
+    let stored = encoder.compress(raw, 1).unwrap();
+    let empty = encoder.compress(b"", 1).unwrap();
     // A frame that says how long it is, and is more than any page may be.
-    let bomb = compress(&vec![0; MOST as usize + 1], 1).unwrap();
+    let bomb = zstd::hex(include_str!("fixtures/zstd/oversize.hex"));
     let cases: [(&[u8], u32); 9] = [
         (&stored, 0),
         (&stored, len - 1),
@@ -2128,10 +2131,10 @@ fn a_page_that_lies_about_its_length_costs_no_memory() {
     for (at, (page, raw_len)) in cases.into_iter().enumerate() {
         let (result, refused) =
             alloc::refuse(0, alloc::Refusal::Onward, || decompress(page, raw_len));
-        assert_eq!((result, refused), (None, 0), "{at}");
+        assert_eq!((result.is_err(), refused), (true, 0), "{at}");
     }
-    assert_eq!(decompress(&stored[..stored.len() - 1], len), None);
-    assert_eq!(decompress(&empty, 0), Some(Vec::new()));
+    assert!(decompress(&stored[..stored.len() - 1], len).is_err());
+    assert_eq!(decompress(&empty, 0), Ok(Vec::new()));
 }
 
 #[test]

@@ -19,6 +19,9 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `O
 - **1. Fast proven `crc32c` and zero-alloc `sha256` (`rattle/metrics_block/src/digest.rt`):**
   - Replace the 1-byte serial Sarwate loop (`digest.rt:28-48`) with a proven **slice-by-8** (8 × 256-entry `u32` tables, 8 KiB in L1d, processing 8 bytes per iteration with independent table lookups) — or proven 64-byte CLMUL folding via `u64::widening_carryless_mul` if A/B benchmarks on current `snek` show it faster — keeping the exact `ensures { result ≡ specs.crc32c data.now }` formal proof. Preserve MB04 page authentication by SHA-256.
   - Optimize `sha256` (`digest.rt:51-105`): replace the heap-allocated 128 B `Vec<u8>` in `padding()` (`digest.rt:94-105`) with a stack `[u8; 128]` + length, skip `sha256::schedule` + `window` shift on groups `12..15` (`digest.rt:65-66`, 25% of message-schedule work), and load 16 `u32` words directly from the input slice without copying each 64 B block twice (targeting ≥ 420 MB/s portable MIR and ≥ 1,500 MB/s with `kixel-ai/snek#869`).
+  - Then settle who owns `sha256` ([#164](https://github.com/moq-dev/metrics/issues/164)) by an A/B in `just bench-block` of whole-block `verify`: the optimized local copy against the proven `rattle/sha256` of `kixel-ai/snek`, as `[external.sha256]` at the rev in `flake.lock` (`dcf2993c369e`). That crate hashes a borrowed slice without the heap and can't fail, but its rounds are scalar and don't use `core::simd::sha256`.
+  - Take the crate only if it reaches ≥ 420 MB/s on the portable path and its rounds go through `core::simd::sha256` at the rev pinned by then. `bench-block` compiles without CPU features, so a scalar crate could win there and still cost the ≥ 1,500 MB/s of [kixel-ai/snek#869](https://github.com/kixel-ai/snek/issues/869). Then delete the local SHA-256 code, specs and proofs (CRC-32C stays), move `specs/{Digest,Block,Allows}.antt`, `proofs/{Digest,Invariants}.antt` and `lemmas/Blocks.antt` to its names, and check that fetching MIR and testing offline work with this first `[external.*]` dependency.
+  - Otherwise keep the local copy, record the numbers in the PR, and file the gap on `kixel-ai/snek` with this implementation as the proposed fix. Either result closes #164.
 - **2. Context-reused `zstd` without redundant zero-fill (`rattle/metrics_block/ffi/zstd.rs`, `rattle/metrics_server/native_ffi/seam.c`, `rattle/metrics_server/src/zstd.rt`):**
   - Reuse thread-local `ZSTD_CCtx` and `ZSTD_DCtx` (`ZSTD_compressCCtx` / `ZSTD_decompressDCtx`) in both `seam.c:343-351` and `ffi/zstd.rs:42-70` (eliminating per-page ~1–4 MB `CCtx` and ~128 KB `DCtx` allocations/frees inside libzstd).
   - Eliminate `to.resize(room, 0u8)` / `zeros(bound)` / `zeros(raw_len)` pre-zeroing (`ffi/zstd.rs:28`, `metrics_server/src/zstd.rt:11, 20`) where safe (writing into uninitialized capacity or passing exact output length after compression, and shrinking oversized capacity if retained).
@@ -33,7 +36,11 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `O
 - **5. Verification & physics hillclimb:**
   - Freeze `just bench-block` as the benchmark harness (adding a multi-label + scope `select` row and a `build` throughput row).
   - Run ≥ 5 alternating A/B trials via `quest gate` per change, reporting median and range, and revert non-wins.
-  - Preserve every `metrics_block` formal proof (including `crc32c`, `sha256`, `Sealed`, `valid_index`, `Columns`, `Chunk`, heap-limit fuzzing, OOM refusal sweeps, and wasm32 parity). Regenerate and publish MIR across all affected crates; pass `nix develop --command just ci`.
+  - Preserve every `metrics_block` formal proof (including `crc32c`, `sha256` wherever it then lives, `Sealed`, `valid_index`, `Columns`, `Chunk`, heap-limit fuzzing, OOM refusal sweeps, and wasm32 parity). Regenerate and publish MIR across all affected crates; pass `nix develop --command just ci`.
+
+## Closes
+
+- [metrics_block: use snek's proven sha256 crate instead of its own copy](https://github.com/moq-dev/metrics/issues/164)
 
 ## Related
 

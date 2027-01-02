@@ -38,11 +38,18 @@ pub fn record_at(segment: &[u8], at: usize) -> Result<Option<Record>, StoreError
 /// Checks every record of a segment, and says how many of its bytes are whole records. Only a segment that nothing was
 /// written after may end in a torn one, since the log goes on in a new segment once a write failed.
 pub fn scan_segment(segment: &[u8], is_last: bool) -> Result<usize, StoreError> {
+    scan(segment, is_last).map(|(whole, _)| whole)
+}
+
+/// The journal also needs the record count to decide when a segment can be retired.
+pub(crate) fn scan(segment: &[u8], is_last: bool) -> Result<(usize, u64), StoreError> {
+    let mut count = 0u64;
     let mut at = 0usize;
     for _ in 0..segment.len() {
         let Some(record) = record_at(segment, at)? else { break; };
+        count = count.saturating_add(1);
         at = record.next;
     }
     if at != segment.len() && !is_last { return Err(StoreError::Corrupt); }
-    Ok(at)
+    Ok((at, count))
 }

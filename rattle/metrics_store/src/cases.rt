@@ -11,6 +11,7 @@ use crate::cold::{BlockCache, ColdKey, MockStore};
 use crate::compact::CompactConfig;
 use crate::durable::{DurabilityMode, record_at, scan_segment};
 use crate::engine::{Engine, StoreConfig};
+use crate::driver::Journal;
 use crate::error::StoreError;
 use crate::flush::FlushFile;
 use crate::frame::RangeFrame;
@@ -120,19 +121,11 @@ fn increases(window_ms: u64) -> Result<AuthorizedPlan, QueryError> {
 }
 
 /// Stores a flush as it is, for a host that doesn't compress.
-fn flush(engine: &mut Engine, objects: &mut MockStore, now_ms: u64) -> Result<(), StoreError> {
-    if !engine.seal(now_ms)? { return Ok(()); }
+fn flush(journal: &mut Journal, engine: &mut Engine, objects: &mut MockStore, now_ms: u64) -> Result<(), StoreError> {
     for _ in 0..8 {
-        let Some(page) = engine.page() else { break; };
-        let stored = copy_bytes(page)?;
-        engine.supply(stored)?;
+        if journal.mock_step(engine, objects, now_ms)?.is_some() { return Ok(()); }
     }
-    engine.close()?;
-    for at in 0..engine.flush_block_count() {
-        if let (Some(key), Some(block)) = (engine.flush_key(at), engine.flush_bytes(at)) { objects.put_if_absent(key, block)?; }
-    }
-    engine.commit()?;
-    Ok(())
+    Err(StoreError::Invalid)
 }
 
 /// Lets a reader have all that it wants, and says how much it held while it read.
@@ -178,9 +171,10 @@ fn increase_of(frame: &RangeFrame) -> u64 {
 fn stitched() -> Result<bool, QueryError> {
     let mut engine = small_engine().map_err(of_store)?;
     let mut objects = MockStore::new().map_err(of_store)?;
+    let mut journal = Journal::new();
     let config = CompactConfig::new();
     take(&mut engine, 1, NOW_MS, 5)?;
-    flush(&mut engine, &mut objects, NOW_MS).map_err(of_store)?;
+    flush(&mut journal, &mut engine, &mut objects, NOW_MS).map_err(of_store)?;
     take(&mut engine, 2, NOW_MS + 5, 8)?;
     let range = TimeRange::closed(NOW_MS, NOW_MS + 6).ok_or(QueryError::Invalid)?;
     let id = engine.open_query(increases(1000)?, range, config, NOW_MS + 5)?;
@@ -192,7 +186,7 @@ fn stitched() -> Result<bool, QueryError> {
     let (frame, _) = history(&mut engine, &mut objects, id)?;
     if increase_of(&frame) != 8 { return Ok(false); }
     take(&mut engine, 3, NOW_MS + 7, 10)?;
-    flush(&mut engine, &mut objects, NOW_MS + 8).map_err(of_store)?;
+    flush(&mut journal, &mut engine, &mut objects, NOW_MS + 8).map_err(of_store)?;
     let Some(next) = engine.poll(id, NOW_MS + 1005)? else { return Ok(false); };
     let (old, new) = (frame.meta(), next.meta());
     if increase_of(&next) != 2 || new.sequence != 1 || new.after != old.until || new.until <= new.after || new.handoff_ms != NOW_MS + 8 { return Ok(false); }

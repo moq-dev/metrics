@@ -1,22 +1,12 @@
-//! Drives the generated `Engine` with files, an object store and zstd.
-//!
-//! The order of the steps is here, and so is what a failed one leaves behind. What a batch, a block or a checkpoint is,
-//! and whether one counts, is up to the engine.
-//!
-//! The directory of a store has
-//!
-//! * `<first record>.log`, segments of the log. Each flush starts a new one, and so does a write that failed.
-//! * `<flush>.flush`, all blocks of a flush and its checkpoint in one file. This is the flush's commit point: once it is
-//!   there, a restart stores the rest of it again, byte for byte.
-//! * `checkpoint`, a copy of that of the last flush whose blocks are all in the object store.
+//! Test host for generated metrics_store. The journal and recovery choose and order all durable operations.
 
-use super::disk::{LogStore, NativeLogStore, STAGING};
+use super::disk::{LogStore, NativeLogStore};
 use super::object_store::{ByteRange, LocalFs, ObjectStore, ObjectStoreError, RangeResponse};
 use super::zstd;
 use metrics_store::{
-    AuthorizedPlan, BlockCache, Codec, CompactConfig, Compactor, Engine, Envelope, FlushFile,
-    Index, PageSpan, QueryError, RangeFrame, RawScan, StoreConfig, StoreError, StreamId, TimeRange,
-    partition,
+    AuthorizedPlan, BlockCache, Codec, CompactConfig, Compactor, Engine, Envelope, Journal,
+    PageSpan, Persist, QueryError, RangeFrame, RawScan, Recovery, Reload, StoreConfig, StoreError,
+    StreamId, TimeRange, partition,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -89,63 +79,14 @@ pub struct Compacted {
     pub stranded: usize,
 }
 
-const CHECKPOINT: &str = "checkpoint";
 const ZSTD_LEVEL: i32 = 3;
-
-/// A file of the log.
-struct Segment {
-    name: String,
-    first: u64,
-    /// How many records are whole, and how long they are together.
-    records: u64,
-    len: u64,
-}
-
-impl Segment {
-    fn new(first: u64) -> Self {
-        Self {
-            name: format!("{first:020}.log"),
-            first,
-            records: 0,
-            len: 0,
-        }
-    }
-
-    /// Whether every record in it is in a flush.
-    fn is_covered(&self, covered: u64) -> bool {
-        self.first.saturating_add(self.records) <= covered.saturating_add(1)
-    }
-}
-
-/// A file of a flush, and when that was sealed.
-struct Flushed {
-    sequence: u64,
-    sealed_ms: u64,
-}
-
-fn flush_name(sequence: u64) -> String {
-    format!("{sequence:020}.flush")
-}
-
-/// How much of the flush that waits is done, so that another try goes on from there.
-#[derive(Default)]
-struct Progress {
-    is_filed: bool,
-    published: usize,
-}
 
 pub struct StoreDriver {
     engine: Engine,
     log: Box<dyn LogStore>,
     objects: Box<dyn ObjectStore>,
     cache: BlockCache,
-    segments: Vec<Segment>,
-    flushes: Vec<Flushed>,
-    progress: Progress,
-    /// Whether the last segment goes on. A new one starts after each flush and each write that failed.
-    is_open: bool,
-    /// Whether the last segment may have more than its whole records.
-    is_torn: bool,
+    journal: Journal,
     last_error: Option<DriverError>,
 }
 
@@ -198,11 +139,7 @@ impl StoreDriver {
             log,
             objects,
             cache: BlockCache::seeded(cache_budget, key1)?,
-            segments: Vec::new(),
-            flushes: Vec::new(),
-            progress: Progress::default(),
-            is_open: false,
-            is_torn: false,
+            journal: Journal::new(),
             last_error: None,
         };
         driver.recover(now_ms)?;
@@ -210,131 +147,47 @@ impl StoreDriver {
     }
 
     fn recover(&mut self, now_ms: u64) -> Result<(), DriverError> {
-        self.find_files()?;
-        let files = self.restore()?;
-        // The last totals come before anything is replayed, and before any stream counts as forgotten.
-        for file in &files {
-            for at in 0..file.block_count() {
-                self.seed(file.block(at).ok_or(StoreError::Corrupt)?)?;
+        let mut recovery = Recovery::new();
+        for name in self.log.list()? {
+            if let Err(error) = recovery.discover(&name) {
+                return Err(if error == StoreError::Invalid {
+                    DriverError::UnknownFile(name)
+                } else {
+                    error.into()
+                });
             }
         }
-        drop(files);
-        self.engine.settle();
-        let logs = self.read_log()?;
-        for (at, records) in logs {
-            let mut from = 0;
-            while let Some(record) = metrics_store::record_at(&records, from)? {
-                if self.engine.needs_flush(now_ms) {
+        let mut input = None;
+        loop {
+            let action = recovery.advance(&mut self.journal, &mut self.engine, now_ms, input)?;
+            input = None;
+            let name = recovery.name().ok_or(StoreError::Invalid);
+            match action {
+                Reload::Discard => self.log.remove(name?)?,
+                Reload::Checkpoint | Reload::File | Reload::Segment => match self.log.read(name?) {
+                    Ok(bytes) => input = Some(bytes),
+                    Err(error)
+                        if action == Reload::Checkpoint
+                            && error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        ()
+                    }
+                    Err(error) => return Err(error.into()),
+                },
+                Reload::Publish => publish(&*self.objects, name?, recovery.bytes()?)?,
+                Reload::Replace => self.log.replace(name?, recovery.bytes()?)?,
+                Reload::Decompress { raw_len } => {
+                    input = Some(decode_page(Codec::Zstd, recovery.bytes()?, raw_len)?)
+                }
+                Reload::Truncate { len } => self.log.truncate(name?, len)?,
+                Reload::Flush => {
                     self.flush(now_ms)?;
                 }
-                self.engine
-                    .replay(now_ms, &records[record.start..record.end])?;
-                from = record.next;
-            }
-            debug_assert_eq!(from, records.len(), "segment {at} was checked before");
-        }
-        self.drop_covered();
-        Ok(())
-    }
-
-    fn find_files(&mut self) -> Result<(), DriverError> {
-        let numbered = |name: &str, end: &str| {
-            name.strip_suffix(end)
-                .filter(|number| number.len() == 20)
-                .and_then(|number| number.parse::<u64>().ok())
-        };
-        for name in self.log.list()? {
-            if name.ends_with(STAGING) {
-                // It was never put in its place, so nothing counts on it.
-                self.log.remove(&name)?;
-            } else if let Some(first) = numbered(&name, ".log") {
-                self.segments.push(Segment::new(first));
-            } else if let Some(sequence) = numbered(&name, ".flush") {
-                self.flushes.push(Flushed {
-                    sequence,
-                    sealed_ms: 0,
-                });
-            } else if name != CHECKPOINT && name != "lock" {
-                return Err(DriverError::UnknownFile(name));
+                Reload::Retire => self.retire()?,
+                Reload::Done => return Ok(()),
+                Reload::List => return Err(StoreError::Invalid.into()),
             }
         }
-        self.segments.sort_by_key(|segment| segment.first);
-        self.flushes.sort_by_key(|flush| flush.sequence);
-        Ok(())
-    }
-
-    /// Goes on from the last flush, and first stores the rest of one that was cut off. Gives the flushes that are here.
-    fn restore(&mut self) -> Result<Vec<FlushFile>, DriverError> {
-        let checkpoint = match self.log.read(CHECKPOINT) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        let mut files = Vec::new();
-        for flush in &mut self.flushes {
-            let file = FlushFile::decode(&self.log.read(&flush_name(flush.sequence))?)?;
-            if file.sequence() != flush.sequence {
-                return Err(StoreError::Corrupt.into());
-            }
-            flush.sealed_ms = file.sealed_ms();
-            files.push(file);
-        }
-        let stored = match &checkpoint {
-            Some(checkpoint) => metrics_store::checkpoint_sequence(checkpoint)?,
-            None => 0,
-        };
-        let Some(newest) = files.last() else {
-            // The last flush always stays, so without one there was none.
-            return if checkpoint.is_none() {
-                Ok(files)
-            } else {
-                Err(StoreError::Corrupt.into())
-            };
-        };
-        if stored.checked_add(1) == Some(newest.sequence()) {
-            for at in 0..newest.block_count() {
-                let (Some(key), Some(block)) = (newest.key(at), newest.block(at)) else {
-                    return Err(StoreError::Corrupt.into());
-                };
-                publish(&*self.objects, key, block)?;
-            }
-            self.log.replace(CHECKPOINT, newest.checkpoint())?;
-        } else if stored != newest.sequence() {
-            return Err(StoreError::Corrupt.into());
-        }
-        self.engine.restore(newest.checkpoint())?;
-        Ok(files)
-    }
-
-    fn seed(&mut self, block: &[u8]) -> Result<(), DriverError> {
-        let index = open_index(block)?;
-        for page in 0..index.page_count() {
-            self.engine
-                .seed_page(&index, page, &raw_page(&index, page, block)?)?;
-        }
-        Ok(())
-    }
-
-    /// Reads and checks all segments before any of them counts, and cuts off what a crash left at the end.
-    fn read_log(&mut self) -> Result<Vec<(u64, Vec<u8>)>, DriverError> {
-        let mut logs = Vec::new();
-        let count = self.segments.len();
-        for (at, segment) in self.segments.iter_mut().enumerate() {
-            let mut bytes = self.log.read(&segment.name)?;
-            let whole = metrics_store::scan_segment(&bytes, at + 1 == count)?;
-            if whole != bytes.len() {
-                self.log.truncate(&segment.name, whole as u64)?;
-                bytes.truncate(whole);
-            }
-            segment.len = whole as u64;
-            let mut from = 0;
-            while let Some(record) = metrics_store::record_at(&bytes, from)? {
-                segment.records += 1;
-                from = record.next;
-            }
-            logs.push((segment.first, bytes));
-        }
-        Ok(logs)
     }
 
     /// Takes one frame of a source.
@@ -435,38 +288,22 @@ impl StoreDriver {
         }
     }
 
-    fn write(&mut self, record: &[u8]) -> std::io::Result<()> {
-        if !self.is_open {
-            self.segments.push(Segment::new(self.engine.logged() + 1));
-            self.is_open = true;
-        }
-        let segment = self
-            .segments
-            .last_mut()
-            .expect("the log has an open segment");
-        if let Err(error) = self.log.append(&segment.name, record) {
-            self.is_torn = true;
-            return Err(error);
-        }
-        segment.records += 1;
-        segment.len += record.len() as u64;
-        Ok(())
+    fn write(&mut self, record: &[u8]) -> Result<(), DriverError> {
+        self.journal.append(&self.engine)?;
+        self.log
+            .append(self.journal.active().ok_or(StoreError::Invalid)?, record)?;
+        Ok(self.journal.appended(record.len() as u64)?)
     }
 
-    /// Takes back whatever a failed write left. The log then goes on in a new segment.
     fn mend(&mut self) -> Result<(), DriverError> {
-        if !self.is_torn {
-            return Ok(());
-        }
-        if let Some(segment) = self.segments.last() {
-            self.log.truncate(&segment.name, segment.len)?;
-            if segment.records == 0 {
-                self.log.remove(&segment.name)?;
-                self.segments.pop();
+        if let Some(len) = self.journal.repair() {
+            let name = self.journal.active().ok_or(StoreError::Invalid)?;
+            self.log.truncate(name, len)?;
+            if len == 0 {
+                self.log.remove(name)?;
             }
+            self.journal.repaired();
         }
-        self.is_torn = false;
-        self.is_open = false;
         Ok(())
     }
 
@@ -483,81 +320,49 @@ impl StoreDriver {
     /// the same flush where this one stopped.
     pub fn flush(&mut self, now_ms: u64) -> Result<bool, DriverError> {
         self.mend()?;
-        if self.engine.pending_sequence() == 0 {
-            self.progress = Progress::default();
+        loop {
+            match self.journal.next(&mut self.engine, now_ms)? {
+                Persist::Idle => return Ok(false),
+                Persist::Compress => {
+                    let stored =
+                        zstd::compress(self.engine.page().ok_or(StoreError::Invalid)?, ZSTD_LEVEL)
+                            .ok_or(DriverError::Compression)?;
+                    self.engine.supply(stored)?;
+                    continue;
+                }
+                Persist::File => self.log.replace(
+                    self.journal.name().ok_or(StoreError::Invalid)?,
+                    self.engine.flush_file().ok_or(StoreError::Invalid)?,
+                )?,
+                Persist::Publish { at } => {
+                    let key = self.engine.flush_key(at).ok_or(StoreError::Invalid)?;
+                    let block = self.engine.flush_bytes(at).ok_or(StoreError::Invalid)?;
+                    publish(&*self.objects, key, block)?;
+                    let _ = self.cache.insert_block(key, block);
+                }
+                Persist::Checkpoint => self.log.replace(
+                    self.journal.name().ok_or(StoreError::Invalid)?,
+                    self.engine.flush_checkpoint().ok_or(StoreError::Invalid)?,
+                )?,
+                Persist::Retire => {
+                    self.retire()?;
+                    continue;
+                }
+                Persist::Committed => return Ok(true),
+            }
+            self.journal.persisted(&mut self.engine, now_ms)?;
         }
-        if !self.engine.seal(now_ms)? {
-            return Ok(false);
-        }
-        // The records from here on are of the next flush.
-        self.is_open = false;
-        while let Some(page) = self.engine.page() {
-            let stored = zstd::compress(page, ZSTD_LEVEL).ok_or(DriverError::Compression)?;
-            self.engine.supply(stored)?;
-        }
-        self.engine.close()?;
-        let sequence = self.engine.pending_sequence();
-        if !self.progress.is_filed {
-            self.log.replace(
-                &flush_name(sequence),
-                self.engine.flush_file().ok_or(StoreError::Invalid)?,
-            )?;
-            self.progress.is_filed = true;
-        }
-        while self.progress.published < self.engine.flush_block_count() {
-            let at = self.progress.published;
-            let (Some(key), Some(block)) = (self.engine.flush_key(at), self.engine.flush_bytes(at))
-            else {
-                return Err(StoreError::Invalid.into());
-            };
-            publish(&*self.objects, key, block)?;
-            // Without memory for it, a reader gets the block from the object store.
-            let _ = self.cache.insert_block(key, block);
-            self.progress.published += 1;
-        }
-        self.log.replace(
-            CHECKPOINT,
-            self.engine.flush_checkpoint().ok_or(StoreError::Invalid)?,
-        )?;
-        self.engine.commit()?;
-        self.flushes.push(Flushed {
-            sequence,
-            sealed_ms: now_ms,
-        });
-        self.drop_covered();
-        self.drop_old_flushes(now_ms);
-        Ok(true)
     }
 
-    /// Removes the segments that the last flush has. One that can't be removed now is tried again after the next.
-    fn drop_covered(&mut self) {
-        let covered = self.engine.covered();
-        let mut left = Vec::new();
-        for segment in self.segments.drain(..) {
-            if !segment.is_covered(covered) {
-                left.push(segment);
-            } else if let Err(error) = self.log.remove(&segment.name) {
-                self.last_error = Some(error.into());
-                left.push(segment);
-            }
+    fn retire(&mut self) -> Result<(), DriverError> {
+        let result = self
+            .log
+            .remove(self.journal.retiring().ok_or(StoreError::Invalid)?);
+        self.journal.retired(result.is_ok());
+        if let Err(error) = result {
+            self.last_error = Some(error.into());
         }
-        self.segments = left;
-    }
-
-    /// Removes flushes whose streams the live window has let go by now. The last one stays.
-    fn drop_old_flushes(&mut self, now_ms: u64) {
-        let keep_ms = self.engine.window_ms().saturating_mul(2);
-        let mut left = Vec::new();
-        let last = self.flushes.last().map_or(0, |flush| flush.sequence);
-        for flush in self.flushes.drain(..) {
-            if flush.sequence == last || flush.sealed_ms.saturating_add(keep_ms) >= now_ms {
-                left.push(flush);
-            } else if let Err(error) = self.log.remove(&flush_name(flush.sequence)) {
-                self.last_error = Some(error.into());
-                left.push(flush);
-            }
-        }
-        self.flushes = left;
+        Ok(())
     }
 
     /// A stored block, whose hash is checked unless it is in the cache.
@@ -935,16 +740,6 @@ fn publish(objects: &dyn ObjectStore, key: &str, block: &[u8]) -> Result<(), Dri
     } else {
         Err(StoreError::Conflict.into())
     }
-}
-
-fn open_index(block: &[u8]) -> Result<Index, DriverError> {
-    Index::open(block, block.len() as u64).map_err(|_| StoreError::Corrupt.into())
-}
-
-fn raw_page(index: &Index, page: usize, block: &[u8]) -> Result<Vec<u8>, DriverError> {
-    let stored = index.stored(page, block).map_err(|_| StoreError::Corrupt)?;
-    let raw_len = index.page(page).ok_or(StoreError::Corrupt)?.raw_len;
-    decode_page(index.codec(), stored, raw_len)
 }
 
 fn decode_page(codec: Codec, stored: &[u8], raw_len: u32) -> Result<Vec<u8>, DriverError> {

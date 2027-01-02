@@ -1,6 +1,6 @@
 # Durable tiers
 
-`metrics_store` keeps what the [live window](../metrics_ring/README.md) forgets. It decides what a crash may lose, flushes the window into immutable [blocks](../metrics_block/README.md), takes history that is too old for the window, and names, caches and [compacts](../metrics_compact/README.md) the blocks. The crate does no I/O. The Rust in [native_ffi](native_ffi) writes files and objects and runs zstd, in the order that the crate's `Engine` asks for.
+`metrics_store` keeps what the [live window](../metrics_ring/README.md) forgets. It decides what a crash may lose, flushes the window into immutable [blocks](../metrics_block/README.md), takes history that is too old for the window, and names, caches and [compacts](../metrics_compact/README.md) the blocks. The crate does no I/O. The [journal and recovery driver](src/driver.rt) orders persistence for both the [Linux server](../metrics_server/src/store.rt) and the [Rust test host](native_ffi/driver.rs). The in-memory server drives the same flush steps with identity compression.
 
 ## Two ways to be safe
 
@@ -27,13 +27,17 @@ There is no default. `StoreConfig::new` takes a `DurabilityMode`:
 | `checkpoint` | The checkpoint of the last flush whose blocks are all in the object store |
 | `lock` | Keeps a second process out |
 
-A flush seals the window once, compresses the pages, writes the flush file, stores each block under its name if nothing has that name yet, and replaces the checkpoint. Only then does it tell the ring that the span is stored, and removes the log that the flush covers. After an error the next call goes on with the same bytes where the last one stopped, and until then new batches are refused.
+Before appending, the host asks `Journal::append` to reserve a segment and mark it torn. Only a successful synced write gets `appended`. Otherwise `repair` gives the last whole length. Truncate to that length, remove an empty segment, then call `repaired`. A failed repair still blocks writes and flushes.
+
+`Journal::next` gives one operation at a time. Supply compressed pages to the engine and call `persisted` only after each successful durable write. A flush seals the window once, compresses the pages, writes the flush file, stores each block under its name if nothing has that name yet, and replaces the checkpoint. Only then does it tell the ring that the span is stored, and removes the log that the flush covers. After an error the next call goes on with the same bytes where the last one stopped, and until then new batches are refused.
 
 A checkpoint has the batches that count, the HTTP requests that can't be repeated yet, what is counted of each cumulative stream, and the clock. Emitters and requests are indexed by identity and by time in memory. Checkpoints still write each list in insertion order, including when the timestamps tie. On a retry, the store checks authorization for every batch and only charges the ring for new ones.
 
 ## After a crash
 
-`StoreDriver::open` does this in order, and changes nothing that it can't read:
+Pass every regular filename to `Recovery::discover` before touching any staging file. Reject non-files and unrecognized names. `Recovery::advance` takes the result of one operation and asks for the next. Only a missing checkpoint means absence. A failed read stops recovery. Discard the recovery, journal and engine together on failure.
+
+Recovery proceeds in this order.
 
 1. It restores the checkpoint of the last flush file. If the flush was cut off, it stores the rest first.
 2. It seeds the last totals of cumulative streams from the flush files that are still here. Only then are older streams marked as forgotten, so the first sample after a restart makes no spike.

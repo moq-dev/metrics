@@ -4,7 +4,7 @@
 use metrics_block::{BlockError, Index};
 use metrics_core::{Grant, PrincipalRole};
 use metrics_query::QueryError;
-use metrics_store::{Compactor, Envelope, FrameSource, MockStore, RangeFrame, StoreError};
+use metrics_store::{Compactor, Envelope, FrameSource, Journal, MockStore, RangeFrame, StoreError};
 use metrics_wire::{Batch, Labels, WireError};
 use crate::auth::{AuthTable, Principal};
 use crate::cases::read_lines;
@@ -20,7 +20,7 @@ use crate::text::own;
 const MANY: usize = 100_000;
 
 #[derive(Drop)]
-pub struct Server { engine: Engine, auth: AuthTable, objects: MockStore }
+pub struct Server { journal: Journal, engine: Engine, auth: AuthTable, objects: MockStore }
 
 fn of_store(error: StoreError) -> QueryError { if error == StoreError::Allocation { QueryError::Allocation } else { QueryError::Invalid } }
 fn of_block(error: BlockError) -> QueryError { if error == BlockError::Allocation { QueryError::Allocation } else { QueryError::Invalid } }
@@ -32,7 +32,7 @@ impl Server {
         let config = read_lines(settings).map_err(explain)?;
         let auth = AuthTable::parse(auth).map_err(|_| "the credentials can't be read")?;
         let engine = Engine::new(&config, 1, 2, Reading::new(wall_ms, boot_ms)).map_err(explain)?;
-        Ok(Server { engine, auth, objects: MockStore::new().map_err(|_| "out of memory")? })
+        Ok(Server { journal: Journal::new(), engine, auth, objects: MockStore::new().map_err(|_| "out of memory")? })
     }
 
     /// Takes a frame of an emitter whose grant is a scope, or all of them for an empty one.
@@ -46,9 +46,14 @@ impl Server {
     }
 
     fn take(&mut self, envelope: &Envelope, samples: u64) -> Result<(), Refusal> {
-        if self.engine.needs_flush() && self.engine.is_open() { self.flush()?; }
+        match self.engine.admit(envelope) { Ok(()) | Err(Refusal::Backpressure) => {} Err(error) => return Err(error) }
+        if self.engine.needs_flush() { self.flush()?; }
         self.engine.admit(envelope)?;
-        self.engine.record(envelope)?;
+        if self.engine.store().has_log() {
+            let record = self.engine.record(envelope)?;
+            self.journal.append(self.engine.store()).map_err(refusal)?;
+            self.journal.appended(record.len() as u64).map_err(refusal)?;
+        }
         self.engine.apply(envelope, samples)
     }
 
@@ -65,19 +70,10 @@ impl Server {
     pub fn flush(&mut self) -> Result<bool, Refusal> {
         let now_ms = self.engine.now_ms();
         let store = self.engine.store_mut();
-        if !store.seal(now_ms).map_err(refusal)? { return Ok(false); }
         for _ in 0..MANY {
-            let Some(page) = store.page() else { break; };
-            let mut stored = Vec::new();
-            stored.try_extend_from_slice(page).map_err(|_| Refusal::Allocation)?;
-            store.supply(stored).map_err(refusal)?;
+            if let Some(done) = self.journal.mock_step(store, &mut self.objects, now_ms).map_err(refusal)? { return Ok(done); }
         }
-        store.close().map_err(refusal)?;
-        for at in 0..store.flush_block_count() {
-            if let (Some(key), Some(block)) = (store.flush_key(at), store.flush_bytes(at)) { self.objects.put_if_absent(key, block).map_err(refusal)?; }
-        }
-        store.commit().map_err(refusal)?;
-        Ok(true)
+        Err(Refusal::Backpressure)
     }
 
     /// Rolls up and merges the blocks of a tenant, deletes those that nobody needs, and says how many steps that took.
@@ -97,7 +93,7 @@ impl Server {
     }
 
     fn serve(&mut self, request: &Request<'_>) -> Result<Response, QueryError> {
-        let Server { engine, auth, objects } = self;
+        let Server { engine, auth, objects, .. } = self;
         let (route, principal) = match route(request, auth, None)? { Ok(found) => found, Err(refused) => return Ok(refused) };
         match route {
             Route::Health => Ok(Response::new(if engine.is_open() { 200 } else { 503 }, health::report(&health::snapshot(engine), "")?)),

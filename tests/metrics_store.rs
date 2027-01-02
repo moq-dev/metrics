@@ -117,9 +117,16 @@ fn check_script(stored: &Stored, what: &str) {
 
 /// Sends the script to a store that fails once, and gives how many writes there were. A store that is gone is opened
 /// again after `outage_ms`, which fails at its first write, then at its second, and so on until it gets through.
-fn run_script(mode: DurabilityMode, fault: Option<Fault>, outage_ms: u64) -> u64 {
-    let what = format!("{mode:?} {fault:?} outage={outage_ms}");
-    let world = World::default();
+fn run_script(
+    mode: DurabilityMode,
+    seed: Option<u64>,
+    fault: Option<Fault>,
+    outage_ms: u64,
+) -> u64 {
+    let what = format!("{mode:?} seed={seed:?} {fault:?} outage={outage_ms}");
+    let world = seed.map_or_else(World::default, |seed| {
+        World::seeded(&mut fuzz::Rng::new(seed))
+    });
     let config = small(mode);
     let mut late_ms = 0;
     let mut driver = Some(world.open(config, NOW).unwrap());
@@ -188,24 +195,107 @@ fn run_script(mode: DurabilityMode, fault: Option<Fault>, outage_ms: u64) -> u64
 #[test]
 fn a_failure_at_any_write_loses_nothing_and_counts_nothing_twice() {
     for mode in [LOGGED, DOUBLED] {
-        let writes = run_script(mode, None, 0);
-        assert!(writes > 10, "{writes}");
-        std::thread::scope(|scope| {
-            for loss in LOSSES {
-                for is_crash in [false, true] {
-                    scope.spawn(move || {
-                        for at in 1..=writes {
-                            run_script(mode, Some(Fault { at, loss, is_crash }), 0);
-                            // By then everything in the log is history, and the live window has to start over.
-                            if is_crash {
-                                run_script(mode, Some(Fault { at, loss, is_crash }), 2 * HOUR);
+        // Include the original stream of hash words and the three streams compared
+        // byte for byte with the former Rust journal during the migration.
+        for seed in [None, Some(0), Some(1771), Some(93287)] {
+            let writes = run_script(mode, seed, None, 0);
+            assert!(writes > 10, "{writes}");
+            std::thread::scope(|scope| {
+                for loss in LOSSES {
+                    for is_crash in [false, true] {
+                        scope.spawn(move || {
+                            for at in 1..=writes {
+                                run_script(mode, seed, Some(Fault { at, loss, is_crash }), 0);
+                                // By then everything in the log is history, and the live window has to start over.
+                                if is_crash {
+                                    run_script(
+                                        mode,
+                                        seed,
+                                        Some(Fault { at, loss, is_crash }),
+                                        2 * HOUR,
+                                    );
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn a_segment_opens_only_after_retirement_and_a_successful_reservation() {
+    let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+    alloc::sweep(
+        "open segment",
+        Journal::new,
+        || (),
+        |journal, ()| journal.append(&engine),
+        |error| *error == StoreError::Allocation,
+        |journal, _| (journal.active().map(str::to_owned), journal.repair()),
+    );
+    let mut journal = Journal::new();
+    let mut envelope = Envelope::new(&system(7)).unwrap();
+    envelope.push_frame(&script()[0].frame).unwrap();
+    engine.admit(NOW, &envelope).unwrap();
+    let record = engine.record(NOW, &envelope).unwrap();
+    journal.append(&engine).unwrap();
+    assert_eq!(journal.next(&mut engine, NOW), Err(StoreError::Invalid));
+    journal.appended(record.len() as u64).unwrap();
+    engine.apply(NOW, &envelope).unwrap();
+    loop {
+        let request = journal.next(&mut engine, NOW).unwrap();
+        assert_eq!(journal.append(&engine), Err(StoreError::Invalid));
+        match request {
+            Persist::Compress => engine.supply(engine.page().unwrap().to_vec()).unwrap(),
+            Persist::File | Persist::Publish { .. } | Persist::Checkpoint => {
+                // A lost reply repeats the operation without advancing.
+                assert_eq!(journal.next(&mut engine, NOW), Ok(request));
+                journal.persisted(&mut engine, NOW).unwrap();
+                if request == Persist::Checkpoint {
+                    assert_eq!(journal.append(&engine), Err(StoreError::Invalid));
                 }
             }
-        });
+            Persist::Retire => {
+                assert_eq!(journal.retiring(), Some("00000000000000000001.log"));
+                journal.retired(true);
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
+    assert_eq!(journal.next(&mut engine, NOW), Ok(Persist::Committed));
+    journal.append(&engine).unwrap();
+    assert_eq!(journal.active(), Some("00000000000000000002.log"));
+}
+
+#[test]
+fn recovery_checks_the_entire_listing_before_removing_staging_files() {
+    let world = World::default();
+    for name in ["checkpoint.tmp", "00000000000000000001.flush.tmp"] {
+        world
+            .state()
+            .files
+            .insert(name.into(), b"unfinished".to_vec());
+    }
+    for foreign in [
+        "checkpoint.tmp.tmp",
+        "00000000000000000001.log.tmp",
+        "notes.tmp",
+        "18446744073709551616.flush.tmp",
+    ] {
+        world.state().files.insert(foreign.into(), b"keep".to_vec());
+        let before = world.state().files.clone();
+        assert!(
+            matches!(world.open(small(LOGGED), NOW), Err(DriverError::UnknownFile(name)) if name == foreign)
+        );
+        assert_eq!(world.state().files, before);
+        assert!(world.state().writes.is_empty());
+        world.state().files.remove(foreign);
+    }
+    world.open(small(LOGGED), NOW).unwrap();
+    assert!(world.state().files.is_empty());
 }
 
 #[test]

@@ -86,6 +86,8 @@ A long pause confirmed by both clocks causes a flush before the server advances 
 
 ## Local storage
 
+The [store journal](../metrics_store/src/driver.rt) chooses the segment, orders flush writes and drives recovery. The [server](src/store.rt) performs those requests with the [Linux backend](src/disk.rt). It holds the writer across a request and releases the mutex before I/O or compression.
+
 Use a filesystem that supports hard links and directory `fsync`. The operator’s `data-dir` path may contain symlinks. The server syncs each parent on that path and refuses symlinks when opening store directories below it. Each log segment open syncs its directory before the first append. Later appends reuse the descriptor until rotation or a failed write or sync. Every append waits for `fdatasync` in frame-log mode.
 
 Flush files and checkpoints replace their previous names with `renameat`. Immutable blocks use `linkat` in the same directory after syncing an exclusively created staging file. If another publisher wins, only identical bytes count as success. The server syncs existing and new parent entries, including the directory after removing a staging name, expired block or retired segment. Recovery and queries accept raw and zstd pages. The writer continues to use zstd.

@@ -1,0 +1,438 @@
+//! A single writer owns the journal and its engine. The host does one requested operation at a time.
+//! A failed append leaves the segment torn until repaired. A failed flush leaves its last unacknowledged
+//! operation outstanding. Only retirement, after commit, is allowed to fail and still make progress.
+
+use metrics_block::{Codec, Index};
+use crate::codec::{copy_bytes, copy_text, of_block};
+use crate::durable::record_at;
+use crate::engine::{Engine, checkpoint_sequence};
+use crate::error::StoreError;
+use crate::flush::FlushFile;
+
+const CHECKPOINT: &str = "checkpoint";
+pub const STAGING: &str = ".tmp";
+
+pub fn numbered(name: &str, end: &str) -> Option<u64> {
+    let digits = name.strip_suffix(end)?;
+    if digits.len() != 20 || !digits.as_bytes().iter().all(u8::is_ascii_digit) { return None; }
+    digits.parse().ok()
+}
+
+/// Fixed width, so lexicographic order is record order.
+pub fn filename(mut value: u64, end: &str) -> Result<String, StoreError> {
+    let mut digits = [b'0'; 20];
+    for digit in digits.iter_mut().rev() {
+        *digit = b'0'.saturating_add((value % 10) as u8);
+        value /= 10;
+    }
+    let mut name = String::new();
+    for digit in digits { name.try_push(digit as char).map_err(|_| StoreError::Allocation)?; }
+    name.try_push_str(end).map_err(|_| StoreError::Allocation)?;
+    Ok(name)
+}
+
+#[derive(Drop)]
+struct Segment { name: String, first: u64, records: u64, len: u64, retired: bool }
+
+#[derive(Drop)]
+struct Flushed { name: String, sequence: u64, sealed_ms: u64, retired: bool }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Persist {
+    Idle,
+    Compress,
+    File,
+    Publish { at: usize },
+    Checkpoint,
+    Retire,
+    Committed,
+}
+
+#[derive(Drop)]
+pub struct Journal {
+    segments: Vec<Segment>,
+    flushes: Vec<Flushed>,
+    open: bool,
+    torn: bool,
+    pending: Option<Flushed>,
+    filed: bool,
+    published: usize,
+    request: Persist,
+    // Retirement visits each entry once, including entries whose unlink failed.
+    segment: usize,
+    flush: usize,
+}
+
+impl Journal {
+    pub fn new() -> Journal {
+        Journal {
+            segments: Vec::new(), flushes: Vec::new(), open: false, torn: false,
+            pending: None, filed: false, published: 0, request: Persist::Idle, segment: 0, flush: 0,
+        }
+    }
+
+    /// Reserve before the write. Until its acknowledgement even a complete record is ambiguous.
+    pub fn append(&mut self, engine: &Engine) -> Result<(), StoreError> {
+        if self.torn || self.request != Persist::Idle || self.pending.is_some() || engine.pending_sequence() != 0 || !engine.has_log() { return Err(StoreError::Invalid); }
+        if !self.open {
+            let first = engine.logged().checked_add(1).ok_or(StoreError::Limit)?;
+            let name = filename(first, ".log")?;
+            self.segments.try_push(Segment { name, first, records: 0, len: 0, retired: false }).map_err(|_| StoreError::Allocation)?;
+            self.open = true;
+        }
+        self.torn = true;
+        Ok(())
+    }
+
+    pub fn active(&self) -> Option<&str> { Some(self.segments.last()?.name.as_str()) }
+
+    pub fn appended(&mut self, len: u64) -> Result<(), StoreError> {
+        if !self.torn { return Err(StoreError::Invalid); }
+        let segment = self.segments.last_mut().ok_or(StoreError::Invalid)?;
+        segment.len = segment.len.checked_add(len).ok_or(StoreError::Limit)?;
+        segment.records = segment.records.saturating_add(1);
+        self.torn = false;
+        Ok(())
+    }
+
+    /// Truncate to this length, then unlink if empty. A retry repeats both operations.
+    pub fn repair(&self) -> Option<u64> { if self.torn { Some(self.segments.last()?.len) } else { None } }
+
+    pub fn repaired(&mut self) {
+        if !self.torn { return; }
+        if self.repair() == Some(0) { self.segments.pop(); }
+        self.open = false;
+        self.torn = false;
+    }
+
+    /// Supply each compressed page to the engine. Acknowledge the durable writes with persisted.
+    pub fn next(&mut self, engine: &mut Engine, now_ms: u64) -> Result<Persist, StoreError> {
+        if self.torn { return Err(StoreError::Invalid); }
+        if self.request == Persist::Retire {
+            if self.retire(engine, Some(now_ms)) { return Ok(Persist::Retire); }
+            self.request = Persist::Idle;
+            return Ok(Persist::Committed);
+        }
+        if !engine.seal(now_ms)? { return Ok(Persist::Idle); }
+        self.open = false;
+        if engine.page().is_some() { return Ok(Persist::Compress); }
+        engine.close()?;
+        if self.pending.is_none() {
+            let sequence = engine.pending_sequence();
+            let name = filename(sequence, ".flush")?;
+            self.flushes.try_reserve(1).map_err(|_| StoreError::Allocation)?;
+            self.pending = Some(Flushed { name, sequence, sealed_ms: now_ms, retired: false });
+            self.filed = false;
+            self.published = 0;
+        }
+        self.request = if !self.filed { Persist::File }
+            else if self.published < engine.flush_block_count() { Persist::Publish { at: self.published } }
+            else { Persist::Checkpoint };
+        Ok(self.request)
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match self.request {
+            Persist::File => Some(self.pending.as_ref()?.name.as_str()),
+            Persist::Checkpoint => Some(CHECKPOINT),
+            _ => None,
+        }
+    }
+
+    /// The .flush file commits the intent. Once every block and the checkpoint are durable, the
+    /// engine can forget the pending seal. All memory for the new entry was reserved before filing.
+    pub fn persisted(&mut self, engine: &mut Engine, now_ms: u64) -> Result<(), StoreError> {
+        match self.request {
+            Persist::File => self.filed = true,
+            Persist::Publish { .. } => self.published = self.published.saturating_add(1),
+            Persist::Checkpoint => {
+                let flush = self.pending.as_mut().ok_or(StoreError::Invalid)?;
+                if flush.sequence != engine.pending_sequence() { return Err(StoreError::Invalid); }
+                flush.sealed_ms = now_ms;
+                engine.commit()?;
+                self.flushes.try_push(self.pending.take().ok_or(StoreError::Invalid)?).map_err(|_| StoreError::Allocation)?;
+                self.request = Persist::Retire;
+                return Ok(());
+            }
+            _ => return Err(StoreError::Invalid),
+        }
+        self.request = Persist::Idle;
+        Ok(())
+    }
+
+    /// Memory hosts discard log writes and use identity compression. Each call performs one operation.
+    pub fn mock_step(&mut self, engine: &mut Engine, objects: &mut crate::cold::MockStore, now_ms: u64) -> Result<Option<bool>, StoreError> {
+        match self.next(engine, now_ms)? {
+            Persist::Idle => return Ok(Some(false)),
+            Persist::Committed => return Ok(Some(true)),
+            Persist::Compress => {
+                let stored = copy_bytes(engine.page().ok_or(StoreError::Invalid)?)?;
+                engine.supply(stored)?;
+            }
+            Persist::File | Persist::Checkpoint => self.persisted(engine, now_ms)?,
+            Persist::Publish { at } => {
+                let key = engine.flush_key(at).ok_or(StoreError::Invalid)?;
+                let block = engine.flush_bytes(at).ok_or(StoreError::Invalid)?;
+                if !objects.put_if_absent(key, block)? && objects.get(key)?.as_slice() != block { return Err(StoreError::Conflict); }
+                self.persisted(engine, now_ms)?;
+            }
+            Persist::Retire => self.retired(true),
+        }
+        Ok(None)
+    }
+
+    fn retire(&mut self, engine: &Engine, now_ms: Option<u64>) -> bool {
+        let end = engine.covered().saturating_add(1);
+        for at in self.segment..self.segments.len() {
+            let Some(segment) = self.segments.get(at) else { break; };
+            if segment.first.saturating_add(segment.records) <= end { return true; }
+            self.segment = self.segment.saturating_add(1);
+        }
+        if let Some(now) = now_ms {
+            let keep = engine.window_ms().saturating_mul(2);
+            if let Some(file) = self.flushes.get(self.flush) {
+                if self.flush.saturating_add(1) < self.flushes.len() && file.sealed_ms.saturating_add(keep) < now { return true; }
+            }
+        }
+        self.segments.retain(|segment| !segment.retired);
+        self.flushes.retain(|file| !file.retired);
+        self.segment = 0;
+        self.flush = 0;
+        false
+    }
+
+    pub fn retiring(&self) -> Option<&str> {
+        if let Some(segment) = self.segments.get(self.segment) { return Some(segment.name.as_str()); }
+        Some(self.flushes.get(self.flush)?.name.as_str())
+    }
+
+    pub fn retired(&mut self, removed: bool) {
+        if let Some(segment) = self.segments.get_mut(self.segment) {
+            segment.retired = removed;
+            self.segment = self.segment.saturating_add(1);
+        } else if let Some(file) = self.flushes.get_mut(self.flush) {
+            file.retired = removed;
+            self.flush = self.flush.saturating_add(1);
+        }
+    }
+}
+
+/// Recovery is disposable. On any error discard the engine and reopen, just as after a crash.
+/// Only the last, covered-segment cleanup can fail without failing the open.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Reload {
+    List,
+    Discard,
+    Checkpoint,
+    File,
+    Publish,
+    Replace,
+    Decompress { raw_len: u32 },
+    Segment,
+    Truncate { len: u64 },
+    Flush,
+    Retire,
+    Done,
+}
+
+#[derive(Drop)]
+pub struct Recovery {
+    action: Reload,
+    staged: Vec<String>,
+    flushes: Vec<u64>,
+    segments: Vec<u64>,
+    name: String,
+    checkpoint: Option<u64>,
+    files: Vec<FlushFile>,
+    file: usize,
+    block: usize,
+    index: Option<Index>,
+    page: usize,
+    logs: Vec<Vec<u8>>,
+    log: usize,
+    from: usize,
+}
+
+impl Recovery {
+    pub fn new() -> Recovery {
+        Recovery {
+            action: Reload::List, staged: Vec::new(), flushes: Vec::new(), segments: Vec::new(), name: String::new(), checkpoint: None,
+            files: Vec::new(), file: 0, block: 0, index: None, page: 0, logs: Vec::new(), log: 0, from: 0,
+        }
+    }
+
+    /// Accept regular files only. Do not remove even known staging files until the entire listing was checked.
+    pub fn discover(&mut self, name: &str) -> Result<(), StoreError> {
+        if self.action != Reload::List { return Err(StoreError::Invalid); }
+        if let Some(first) = numbered(name, ".log") {
+            self.segments.try_push(first).map_err(|_| StoreError::Allocation)?;
+        } else if let Some(sequence) = numbered(name, ".flush") {
+            self.flushes.try_push(sequence).map_err(|_| StoreError::Allocation)?;
+        } else if name.strip_suffix(STAGING).map_or(false, |base| base == CHECKPOINT || numbered(base, ".flush").is_some()) {
+            self.staged.try_push(copy_text(name)?).map_err(|_| StoreError::Allocation)?;
+        } else if name != CHECKPOINT && name != "lock" { return Err(StoreError::Invalid); }
+        Ok(())
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match self.action {
+            Reload::Discard => Some(self.staged.last()?.as_str()),
+            Reload::Checkpoint | Reload::Replace => Some(CHECKPOINT),
+            Reload::File | Reload::Segment | Reload::Truncate { .. } => Some(self.name.as_str()),
+            Reload::Publish => self.files.last()?.key(self.block),
+            _ => None,
+        }
+    }
+
+    pub fn bytes(&self) -> Result<&[u8], StoreError> {
+        match self.action {
+            Reload::Publish => self.files.last().and_then(|file| file.block(self.block)).ok_or(StoreError::Invalid),
+            Reload::Replace => Ok(self.files.last().ok_or(StoreError::Invalid)?.checkpoint()),
+            Reload::Decompress { .. } => {
+                let block = self.files.get(self.file).and_then(|file| file.block(self.block)).ok_or(StoreError::Invalid)?;
+                self.index.as_ref().ok_or(StoreError::Invalid)?.stored(self.page, block).map_err(of_block)
+            }
+            _ => Err(StoreError::Invalid),
+        }
+    }
+
+    /// Start after listing. Subsequently pass a successful read or decompression, or None for
+    /// completed writes and an absent checkpoint. A read error other than absence must stop the open.
+    pub fn advance(&mut self, journal: &mut Journal, engine: &mut Engine, now_ms: u64, input: Option<Vec<u8>>) -> Result<Reload, StoreError> {
+        self.action = match self.action {
+            Reload::List => {
+                crate::order::sort(&mut self.segments)?;
+                crate::order::sort(&mut self.flushes)?;
+                self.staged.reverse();
+                if self.staged.is_empty() { Reload::Checkpoint } else { Reload::Discard }
+            }
+            Reload::Discard => {
+                self.staged.pop();
+                if self.staged.is_empty() { Reload::Checkpoint } else { Reload::Discard }
+            }
+            Reload::Checkpoint => {
+                if let Some(bytes) = input { self.checkpoint = Some(checkpoint_sequence(&bytes)?); }
+                self.read_flush(engine)?
+            }
+            Reload::File => {
+                let file = FlushFile::decode(&input.ok_or(StoreError::Corrupt)?)?;
+                let sequence = file.sequence();
+                if self.flushes.get(self.files.len()) != Some(&sequence) { return Err(StoreError::Corrupt); }
+                let name = std::mem::take(&mut self.name);
+                let flush = Flushed { name, sequence, sealed_ms: file.sealed_ms(), retired: false };
+                journal.flushes.try_push(flush).map_err(|_| StoreError::Allocation)?;
+                self.files.try_push(file).map_err(|_| StoreError::Allocation)?;
+                self.read_flush(engine)?
+            }
+            Reload::Publish => {
+                self.block = self.block.saturating_add(1);
+                if self.block < self.files.last().ok_or(StoreError::Corrupt)?.block_count() { Reload::Publish } else { Reload::Replace }
+            }
+            Reload::Replace => self.restore(engine)?,
+            Reload::Decompress { .. } => {
+                engine.seed_page(self.index.as_ref().ok_or(StoreError::Invalid)?, self.page, &input.ok_or(StoreError::Invalid)?)?;
+                self.page = self.page.saturating_add(1);
+                self.seed(engine)?
+            }
+            Reload::Segment => self.scanned(journal, engine, now_ms, input.ok_or(StoreError::Corrupt)?)?,
+            Reload::Truncate { .. } => self.read_log(journal, engine, now_ms)?,
+            Reload::Flush => self.replay(journal, engine, now_ms)?,
+            Reload::Retire => if journal.retire(engine, None) { Reload::Retire } else { Reload::Done },
+            Reload::Done => return Err(StoreError::Invalid),
+        };
+        Ok(self.action)
+    }
+
+    /// At most one flush can be ahead of the checkpoint. Re-publish exactly its bytes, in order.
+    fn read_flush(&mut self, engine: &mut Engine) -> Result<Reload, StoreError> {
+        if let Some(sequence) = self.flushes.get(self.files.len()) {
+            self.name = filename(*sequence, ".flush")?;
+            return Ok(Reload::File);
+        }
+        if let Some(newest) = self.files.last() {
+            let stored = self.checkpoint.unwrap_or(0);
+            if stored.checked_add(1) == Some(newest.sequence()) {
+                return Ok(if newest.block_count() > 0 { Reload::Publish } else { Reload::Replace });
+            }
+            if stored != newest.sequence() { return Err(StoreError::Corrupt); }
+        } else if self.checkpoint.is_some() { return Err(StoreError::Corrupt); }
+        self.restore(engine)
+    }
+
+    fn restore(&mut self, engine: &mut Engine) -> Result<Reload, StoreError> {
+        if let Some(newest) = self.files.last() { engine.restore(newest.checkpoint())?; }
+        self.block = 0;
+        self.seed(engine)
+    }
+
+    /// Seed all cumulative baselines before settling. FlushFile::decode checked each whole block.
+    fn seed(&mut self, engine: &mut Engine) -> Result<Reload, StoreError> {
+        for file in self.files.get(self.file..).ok_or(StoreError::Invalid)? {
+            for at in self.block..file.block_count() {
+                let block = file.block(at).ok_or(StoreError::Corrupt)?;
+                if self.index.is_none() { self.index = Some(Index::open(block, block.len() as u64).map_err(of_block)?); }
+                let index = self.index.as_ref().ok_or(StoreError::Invalid)?;
+                for page in self.page..index.page_count() {
+                    match index.codec() {
+                        Codec::Raw => engine.seed_page(index, page, index.stored(page, block).map_err(of_block)?)?,
+                        Codec::Zstd => {
+                            let raw_len = index.page(page).ok_or(StoreError::Corrupt)?.raw_len;
+                            self.page = page;
+                            return Ok(Reload::Decompress { raw_len });
+                        }
+                    }
+                }
+                self.page = 0;
+                self.index = None;
+                self.block = self.block.saturating_add(1);
+            }
+            self.block = 0;
+            self.file = self.file.saturating_add(1);
+        }
+        self.files.clear();
+        engine.settle();
+        self.segment()
+    }
+
+    fn segment(&mut self) -> Result<Reload, StoreError> {
+        let Some(first) = self.segments.get(self.logs.len()) else { return Ok(Reload::Done); };
+        self.name = filename(*first, ".log")?;
+        Ok(Reload::Segment)
+    }
+
+    /// Check every segment before changing the ring. Only the last can be torn.
+    fn scanned(&mut self, journal: &mut Journal, engine: &mut Engine, now_ms: u64, mut bytes: Vec<u8>) -> Result<Reload, StoreError> {
+        let first = *self.segments.get(self.logs.len()).ok_or(StoreError::Invalid)?;
+        let last = self.logs.len().saturating_add(1) == self.segments.len();
+        let (whole, records) = crate::durable::scan(&bytes, last)?;
+        let torn = whole != bytes.len();
+        bytes.truncate(whole);
+        let len = whole as u64;
+        let name = copy_text(self.name.as_str())?;
+        journal.segments.try_push(Segment { name, first, records, len, retired: false }).map_err(|_| StoreError::Allocation)?;
+        self.logs.try_push(bytes).map_err(|_| StoreError::Allocation)?;
+        if torn { return Ok(Reload::Truncate { len }); }
+        self.read_log(journal, engine, now_ms)
+    }
+
+    fn read_log(&mut self, journal: &mut Journal, engine: &mut Engine, now_ms: u64) -> Result<Reload, StoreError> {
+        if self.logs.len() < self.segments.len() { return self.segment(); }
+        self.replay(journal, engine, now_ms)
+    }
+
+    /// A replay flush may retire files, so the cursor refers to the checked bytes, never a directory index.
+    fn replay(&mut self, journal: &mut Journal, engine: &mut Engine, now_ms: u64) -> Result<Reload, StoreError> {
+        for bytes in self.logs.get(self.log..).ok_or(StoreError::Invalid)? {
+            for _ in self.from..bytes.len() {
+                if self.from == bytes.len() { break; }
+                if engine.needs_flush(now_ms) { return Ok(Reload::Flush); }
+                let record = record_at(bytes, self.from)?.ok_or(StoreError::Corrupt)?;
+                engine.replay(now_ms, bytes.get(record.start..record.end).ok_or(StoreError::Corrupt)?)?;
+                self.from = record.next;
+            }
+            self.from = 0;
+            self.log = self.log.saturating_add(1);
+        }
+        Ok(if journal.retire(engine, None) { Reload::Retire } else { Reload::Done })
+    }
+}

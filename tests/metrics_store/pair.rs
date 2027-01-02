@@ -42,9 +42,8 @@ impl Senders {
         for _ in 0..rng.below(5) {
             let late_ms = match rng.below(12) {
                 0..=7 => rng.below(2 * SECOND),
-                8..=10 => rng.below(14 * MINUTE),
-                // Whatever is nearly too old for the window may leave it before it is stored:
-                // https://github.com/moq-dev/metrics/issues/129
+                8..=10 => rng.below(15 * MINUTE),
+                // Samples this old go straight to history instead of entering the live ring.
                 _ => 16 * MINUTE + rng.below(3 * HOUR),
             };
             let (ts_ms, scope) = (now_ms - late_ms, *rng.pick(&SCOPES));

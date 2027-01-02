@@ -566,7 +566,7 @@ impl Fleet {
         for _ in 0..1 + rng.below(8) {
             let late_ms = match rng.below(12) {
                 0..=6 => rng.below(2 * SECOND),
-                7..=9 => rng.below(window_ms - MINUTE),
+                7..=9 => rng.below(window_ms),
                 10 => 0,
                 _ => rng.below(6 * HOUR),
             };

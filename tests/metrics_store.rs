@@ -1347,6 +1347,28 @@ fn a_busy_series_is_flushed_before_it_is_full() {
 }
 
 #[test]
+fn a_live_sample_near_the_window_boundary_survives_until_flush() {
+    let world = World::default();
+    let config = small(LOGGED);
+    let mut driver = world.open(config, NOW).unwrap();
+    let first = NOW - config.window_ms + 2;
+    commit(
+        &mut driver,
+        NOW,
+        &system(1),
+        &Frame::new(1, 1).delta(first, "a", "hits", 1).encode(),
+    );
+    commit(
+        &mut driver,
+        NOW + 3,
+        &system(1),
+        &Frame::new(1, 2).delta(NOW + 3, "a", "hits", 1).encode(),
+    );
+    driver.flush(NOW + 3).unwrap();
+    assert_eq!(world.stored().total("hits"), 2);
+}
+
+#[test]
 fn damage_is_refused_and_never_cut_off() {
     let world = World::default();
     let (mut driver, startup) = alloc::peak(|| world.open(small(LOGGED), NOW).unwrap());

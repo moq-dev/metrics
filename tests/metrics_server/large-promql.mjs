@@ -21,7 +21,11 @@ try {
 			};
 			add("soak0/api", "requests", labels, "DeltaCounterInt",
 				() => sdk.BatchValue.make("CounterInt", { _0: BigInt(i % 2 + 1) }), ages);
-			const nativeLabels = { region: labels.region, instance: labels.instance, slot: labels.slot };
+			const nativeLabels = {
+				region: ["east", "west", "north", "south"][i % 4],
+				instance: "node-" + String(i).padStart(5, "0"),
+				slot: labels.slot,
+			};
 			add("soak0/api", "latency", nativeLabels, "DeltaHistogram",
 				() => histogram(Float64Array.of(1), 3), ages);
 		}

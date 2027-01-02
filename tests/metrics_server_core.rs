@@ -1677,6 +1677,15 @@ fn remote_allocation_refusal_can_only_commit_once_or_halt() {
     sweep_ingest(bytes, count, accepted, duplicate);
 }
 
+fn assert_remote_commit(server: &mut Server) {
+    let (status, body) = send(server, "GET", "/health", "root", "");
+    assert_eq!(status, 200);
+    let health = Json::parse(&body);
+    for key in ["samples", "series", "unflushed_records"] {
+        assert_eq!(health.get(key).number(), 1.0, "{key}: {body}");
+    }
+}
+
 fn sweep_ingest(bytes: Vec<u8>, count: u64, accepted: Vec<u8>, duplicate: Vec<u8>) {
     for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
         for after in 0..count {
@@ -1686,8 +1695,16 @@ fn sweep_ingest(bytes: Vec<u8>, count: u64, accepted: Vec<u8>, duplicate: Vec<u8
                 let (reply, refused) = alloc::refuse(after, refusal, || server.respond(&bytes));
                 assert!(refused > 0);
                 if let Ok(answer) = reply {
-                    let (status, body) = read(&answer.unwrap());
-                    assert!([401, 503].contains(&status), "{status} {body}");
+                    let answer = answer.unwrap();
+                    let (status, body) = read(&answer);
+                    if status == 204 {
+                        // The store may fail to memoize the series digest after
+                        // computing it. Success still requires a full durable write.
+                        assert_eq!(answer, accepted);
+                        assert_remote_commit(&mut server);
+                    } else {
+                        assert!([401, 503].contains(&status), "{status} {body}");
+                    }
                 }
                 // Refusal before the log write leaves the request fresh. Failure
                 // publishing the record halts. Losing just the ACK leaves a duplicate.
@@ -1705,6 +1722,9 @@ fn sweep_ingest(bytes: Vec<u8>, count: u64, accepted: Vec<u8>, duplicate: Vec<u8
                         read(&retry)
                     );
                     assert_eq!(server.respond(&bytes).unwrap().unwrap(), duplicate);
+                    if read(&accepted).0 == 204 {
+                        assert_remote_commit(&mut server);
+                    }
                 }
             });
         }

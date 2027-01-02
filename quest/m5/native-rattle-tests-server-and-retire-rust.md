@@ -14,7 +14,7 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice from `claude-opus-5-6`
 - **Port `tests/metrics_server.rs` to native Rattle:**
   - Migrate all 4 process-lifecycle, `flock`, truncated-record, bit-flip corruption, and stray-file recovery tests in `tests/metrics_server.rs` to native Rattle using modeled `std::process::Command` (`openssl` cert generation, `moq-metrics` spawn/stdout readiness/`SIGTERM`/`SIGKILL`) and `std::fs`.
   - Any new `m3`/`m4` crates (`metrics_push`, `metrics_client`, `metrics_relay`, `metrics_agent`) should write `.rt` test suites directly if `m5/native-rattle-test-harness.md` lands first, or be ported before this retirement gate merges.
-  - Delete `tests/metrics_server.rs`, `tests/common/alloc.rs`, and `tests/common/fuzz.rs`.
+  - Delete `tests/metrics_server.rs`, `tests/common/alloc.rs`, `tests/common/fuzz.rs`, and `tests/common/zstd.rs`.
 - **Retire `rustc`/`rustfmt` from default/check dev shells, `justfile`, and `quest.toml`:**
   - Remove legacy `rustc` / `snek rs emit` fallback branches from `justfile`'s `test-crate` recipe so every crate test runs purely via native Rattle + `snek js` wasm32, while keeping interpreter `mir/cases.txt` checks, golden fixtures, and `promtool` mandatory.
   - Drop `rust = { extensions = [ "rustfmt" ]; tools = false; }` and `pkgs.rust-bin.stable.latest.rustfmt` from `devShells.default` and `devShells.check` in `flake.nix`, and drop `*.rs` from `[tests.format]` in `quest.toml` (keeping `snek fmt` coverage where appropriate).
@@ -34,7 +34,6 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice from `claude-opus-5-6`
 
 ## Required
 
-- [Replace libzstd Rust and C FFI with pure-Rattle RFC 8878 Zstandard](/quest/m5/pure-rattle-zstd.md) - ensures `rattle/metrics_block/ffi/zstd.rs` is deleted
 - [Rewrite metrics_block and metrics_live benchmarks in native Rattle](/quest/m5/native-rattle-benchmarks.md) - ensures `bench/*.rs` files are deleted
 - [Build native Rattle test harness and port core, sketch, wire, query, and sdk suites](/quest/m5/native-rattle-test-harness.md) - retires the 5 foundational `.rs` suites
 - [Port ring, metrics_live, and metrics_serve test suites to native Rattle](/quest/m5/native-rattle-tests-streaming.md) - retires streaming `.rs` suites

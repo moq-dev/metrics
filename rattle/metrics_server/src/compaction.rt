@@ -14,10 +14,10 @@ struct Known { directory: String, compactor: Compactor }
 
 /// What rounds of compaction keep between them.
 #[derive(Drop)]
-pub struct Compaction { config: CompactConfig, tenants: Vec<Known> }
+pub struct Compaction { config: CompactConfig, tenants: Vec<Known>, encoder: zstd::ZstdEncoder }
 
 impl Compaction {
-    pub fn new(config: CompactConfig) -> Compaction { Compaction { config, tenants: Vec::new() } }
+    pub fn new(config: CompactConfig) -> Compaction { Compaction { config, tenants: Vec::new(), encoder: zstd::ZstdEncoder::new() } }
 
     /// Goes once through all tenants. If one fails, the others still have their turn, and it starts over in the next round.
     /// It ends early once the bell rings.
@@ -42,7 +42,7 @@ impl Compaction {
 
     #[partial]
     #[unconfined]
-    fn tenant(&self, store_of: &Store, rest: &mut Rest, directory: &str, known: Option<Compactor>) -> Result<Option<Compactor>, Fault> {
+    fn tenant(&mut self, store_of: &Store, rest: &mut Rest, directory: &str, known: Option<Compactor>) -> Result<Option<Compactor>, Fault> {
         let prefix = join(&[directory, "/"]).map_err(disk)?;
         // Cut before listing, while publication and the clock are locked.
         let held = store_of.take();
@@ -59,7 +59,7 @@ impl Compaction {
             let tail = store_of.tail(key.as_str())?;
             compactor.add_tail(key.as_str(), tail.bytes(), tail.total(), before).map_err(store)?;
         }
-        let made = make(store_of, rest, &mut compactor);
+        let made = make(store_of, rest, &mut compactor, &mut self.encoder);
         // On a full disk nothing can be made, and this is what makes room.
         let expired = expire(store_of, rest, &mut compactor);
         made?;
@@ -82,7 +82,7 @@ impl Compaction {
 /// Makes all blocks that are due, until the bell rings.
 #[partial]
 #[unconfined]
-fn make(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor) -> Result<(), Fault> {
+fn make(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor, encoder: &mut zstd::ZstdEncoder) -> Result<(), Fault> {
     let mut job = Rewrite::new();
     let held = store_of.take();
     let mut time = held.engine.retention_time();
@@ -107,7 +107,7 @@ fn make(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor) -> Result<
                 continue;
             }
             Action::Compress => {
-                let stored = zstd::compress(compactor.page().ok_or(invalid)?)?;
+                let stored = zstd::compress(encoder, compactor.page().ok_or(invalid)?)?;
                 compactor.supply(stored).map_err(store)?;
                 continue;
             }

@@ -12,7 +12,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 - ✅ **Rewrite both benchmarks as native Rattle `-O3` programs (`just bench-block`, `just bench-live`):** Eliminates the last two Rust benchmark binaries (674 LOC) and measures actual native Rattle / `mir2llvm` codegen rather than `mir2rs` + `rustc` output (rejected: leaving `bench/*.rs` on `mir2rs`; collapsing benchmarks into minimal `mir/cases.txt` micro-inputs that lose realistic multi-series workload measurements).
 
 - **Port `bench/block.rs` and `bench/live.rs` to native Rattle:**
-  - Port `tests/bench/block.rs` to `rattle/metrics_block/bench/block.rt` (or a dedicated unproved Rattle benchmark crate per `kixel-ai/snek#936`'s convention), using `core::hint::black_box`, `std::time::Instant`, pure-Rattle `zstd` (from `m5/pure-rattle-zstd.md`), and the exact same 8 series shapes, 3 workloads, Gorilla reference encoder, and CRC32C/SHA-256 timing loops.
+  - Port `tests/bench/block.rs` to `rattle/metrics_block/bench/block.rt` (or a dedicated unproved Rattle benchmark crate per `kixel-ai/snek#936`'s convention), using `core::hint::black_box`, `std::time::Instant`, pure-Rattle `zstd` (from `metrics_block`), and the exact same 8 series shapes, 3 workloads, Gorilla reference encoder, and CRC32C/SHA-256 timing loops.
   - Port `tests/bench/live.rs` to native Rattle using the exact same 10,000-series / 20-view spread and burst workloads, the 100-view spread case with 80 absent metrics, and `--focused` mode for just those three workloads (`ingest`, `apply`, `advances` median/worst, `frames` median/worst, bytes/tick).
   - Port any additional `tests/bench/*.rs` harnesses introduced by `m3/perf-*` (`bench-promql`, `bench-range`, `bench-ingest`, `bench-store`, `bench-compact`) to native Rattle `-O3` and delete every remaining `bench/*.rs` file so zero Rust benchmark harnesses remain ahead of `m5/native-rattle-tests-server-and-retire-rust.md`.
   - Delete `tests/bench/block.rs` and `tests/bench/live.rs`.
@@ -25,10 +25,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 ## Waiting
 
 - kixel-ai/snek: native Rattle unproved `-O3` test/benchmark runner ([kixel-ai/snek#936](https://github.com/kixel-ai/snek/issues/936)) merged and pinned in `flake.lock`
-
-## Required
-
-- [Replace libzstd Rust and C FFI with pure-Rattle RFC 8878 Zstandard](/quest/m5/pure-rattle-zstd.md) - removes `rattle/metrics_block/ffi/zstd.rs` so `bench-block` runs pure native Rattle with zero FFI
 
 ## Related
 

@@ -15,7 +15,8 @@ validates the complete frame with `metrics_live::Frame::decode`, returns its
 single owned `Vec<u8>`, and exposes quality, folded-row, sequence, and layout
 metadata alongside it. The JS binding makes typed-array views over that one
 copied buffer and calls one `TextDecoder.decode` for its validated string table.
-No mutable static or thread-local state is used.
+The Rattle facade has no mutable static or thread-local state. JavaScript
+reuses a UTF-8 encoder and decoder and an eight-byte scratch view for scalars.
 
 `encode_batch` is the only encoder. It takes samples of every `SeriesKind` of
 `metrics_wire`, structured events, labels for the whole batch and labels for
@@ -47,16 +48,18 @@ the boundary. The core proofs do not claim those implementation layers.
 
 ## Measured browser artifact
 
-With the pinned snek main, `snek js --size` produces a 97,260-byte `index.wasm`,
-38,834 bytes after `gzip -9`. The interpreter cases aren't in it.
+With snek `dcf2993c`, `snek js --size` produces a 97,260-byte `index.wasm`,
+38,834 bytes after `gzip -9c index.wasm`. The interpreter cases aren't in it.
 
-On an aarch64 Linux host on 2027-01-01, Node.js 24.22.3 decoded the 156-byte
-recorded timed-group frame in 9.0 to 10.6 microseconds, as the means of five
-runs of 10,000 calls after 1,000 warm-up calls. This measures the generated
-facade and its one owned `copyBytes` result, without transport or scheduling
-time. `decodeFrame` of `@moq/metrics`, which also makes the views, strings and
-folded keys, took 10.3 to 12.2 microseconds.
+On aarch64 Linux on 2027-01-02, Node.js 24.22.3 decoded the 156-byte first
+[recorded timed group](../../tests/fixtures/metrics_serve_timed_group.hex)
+in a median 9.4 µs (9.1–11.1 µs) for the generated facade including one owned
+`copyBytes` result. The full `@moq/metrics` `decodeFrame`, including typed
+views, strings and folded keys, took 10.6 µs (9.9–14.3 µs). These are the
+median and range of seven run means of 10,000 calls per path after 1,000
+warm-up calls, alternating order and checking the returned bytes. They
+exclude transport and scheduling.
 
-The contracts of this crate and of `@moq/metrics` ran in Node.js 24.22.3 and
-Bun 1.4.5. Headless Chromium 159.0.8154.107 loaded the package over HTTP,
-encoded a gauge, and refused a preset named `../q/foo`.
+Headless Chromium 159.0.8154.107 loaded the built package over HTTP, used
+both a custom URL and WASM bytes, encoded a gauge, histogram, event and end
+marker, and refused a non-finite counter, an oversized gauge and an empty batch.

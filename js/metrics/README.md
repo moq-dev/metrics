@@ -32,6 +32,13 @@ can request historical groups followed by the live edge, and
 `QueryResult.subscribe` provides a small reactive listener API in addition to
 async iteration.
 
+On a gap, the client skips deltas until the next keyframe. That keyframe has
+`resynced: true`, as does any keyframe whose sequence jumps forward or back,
+including a server restart at zero. A restart at exactly the next sequence
+would require a wire epoch to detect. Aborting a query preserves the signal's
+reason. After `unsubscribe()`, await the subscription's `closed` promise to
+observe cleanup errors without receiving more callbacks.
+
 `client.preset(scope, name)` reads a preset of the server's configuration. A
 scope or name that the server could have no preset for, such as `../q/foo`,
 fails before anything is asked of the transport.
@@ -40,12 +47,13 @@ fails before anything is asked of the transport.
 
 ```ts
 const requests = client.emitter(await client.destination("cdn/p1", "requests"));
-const at = { runId, batchId, timestampMs };
 await requests.publish(transport, {
+  runId,
+  batchId,
   labels: [{ key: "region", value: "eu" }],
   samples: [
-    { kind: "counter", ...at, windowMs: 1000n, value: 9n, labels: [{ key: "code", value: "200" }] },
-    { kind: "event", ...at, seq: 1n, fields: [{ key: "outcome", value: "failed" }] },
+    { kind: "counter", timestampMs, windowMs: 1000n, value: 9n, labels: [{ key: "code", value: "200" }] },
+    { kind: "event", timestampMs, seq: 1n, fields: [{ key: "outcome", value: "failed" }] },
   ],
 });
 ```
@@ -53,8 +61,16 @@ await requests.publish(transport, {
 `client.destination(scope, name)` checks both in Rattle and rejects with a
 `MetricsSdkError` if either is invalid. `Emitter<D>` keeps that destination in
 its type and calls the transport only after Rattle has encoded a valid v4
-telemetry batch. `publish` and `encode` take one sample or a bounded list, which
-shares one `runId` and `batchId`.
+telemetry batch. Pass `runId` and `batchId` once on the batch. Both `encode`
+and `publish` also accept a single sample with the IDs at the top level.
+The `counter`, `gauge`, `histogram`, `event` and `end` helpers encode one such
+sample and supply its `kind`, as in
+`await requests.end({ runId, batchId, timestampMs })`.
+
+Validation failures, including empty batches, IDs inside `samples`, out-of-range
+integers and non-finite values, throw `MetricsSdkError`. Its `code` describes
+the failure. For generated binding errors, `cause` holds the original exception.
+Query limits throw the `MetricsLimitError` subclass with code `Limit`.
 
 | `kind` | `value` |
 | --- | --- |
@@ -75,6 +91,12 @@ follows it emits the asset. The generated module reads its ABI metadata from a
 custom section in that WASM, so no separate JSON file is needed. The tests
 check this with webpack.
 
+To supply a different asset location, pass a fetchable URL or a
+`BufferSource` to `loadGeneratedMetricsWasm`. For example, a worker can use
+`createMetricsClient(connection, { wasm: loadGeneratedMetricsWasm(bytes) })`.
+For direct access to the generated API, import `instantiate` from
+`@moq/metrics` and call `await instantiate(bytes)`.
+
 The current build of `index.wasm` is 97,260 bytes, or 38,834 bytes with
 `gzip -9c index.wasm`. If you serve the generated assets separately, deploy
 the JavaScript and WASM files together. They use web ABI v2.
@@ -82,6 +104,7 @@ the JavaScript and WASM files together. They use web ABI v2.
 ## Build
 
 From the repository development shell, run `npm run build` in this directory to
-compile the declarations and ESM output in `dist/`. After a change to
+compile the declarations and ESM output in `dist/`. Run `npm test` to also
+check the types, Node contracts and browser bundle. After a change to
 `rattle/metrics_sdk` or the crates below it, run `just generate-sdk` and commit
 `generated/`. The gate builds it again and refuses any difference.

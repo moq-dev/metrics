@@ -26,7 +26,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 ## Required
 
 - [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - provides the collector-side `Service::MoqPush` listener tested end to end
-- [Fix @moq/metrics restart resync and tighten pre-1.0 JS/WASM SDK API contract](/quest/m3/sdk-resync-and-api-contract.md) - settles the `TelemetryBatch` `runId`/`batchId` and `MetricsSdkError` API contract before browser push builds on it
 
 ## Hosts
 

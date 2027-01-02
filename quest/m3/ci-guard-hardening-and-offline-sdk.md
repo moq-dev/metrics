@@ -29,7 +29,6 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice from `claude-opus-5-6`
 
 ## Related
 
-- [Fix @moq/metrics restart resync and tighten pre-1.0 JS/WASM SDK API contract](/quest/m3/sdk-resync-and-api-contract.md) - exercises `test-sdk`
 - [Port metrics_server tests to native Rattle and retire Rust toolchain and guards](/quest/m5/native-rattle-tests-server-and-retire-rust.md) - extends `tests/crates.mjs` with the final zero-`.rs` guard
 
 ## Hosts

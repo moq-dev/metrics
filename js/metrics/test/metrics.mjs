@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createMetricsClient, GeneratedMetricsWasm, MetricsSdkError } from "../dist/index.js";
+import { createMetricsClient, GeneratedMetricsWasm, instantiate, loadGeneratedMetricsWasm, MetricsSdkError, QueryResult } from "@moq/metrics";
 import { checkBundle } from "./bundle/check.mjs";
 
 const fixture = Buffer.from(readFileSync(new URL("../../../tests/fixtures/metrics_serve_timed_group.hex", import.meta.url), "utf8").trim().split(" ")[1], "hex");
@@ -38,6 +38,15 @@ const connection = {
 };
 
 const client = await createMetricsClient(connection);
+const wasmBytes = readFileSync(new URL("../generated/index.wasm", import.meta.url));
+const wasmUrl = new URL(`data:application/wasm;base64,${wasmBytes.toString("base64")}`);
+for (const wasm of [
+  await loadGeneratedMetricsWasm(wasmBytes),
+  await loadGeneratedMetricsWasm(wasmUrl),
+  new GeneratedMetricsWasm(await instantiate(wasmBytes)),
+]) {
+  assert.equal(wasm.delta(1.5, 3), 1.5);
+}
 const frames = [];
 for await (const frame of client.query("metrics('cdn/p1/**','egress_bytes') | sum")) frames.push(frame);
 assert.equal(frames.length, 1);
@@ -50,6 +59,10 @@ assert.equal(frames[0].bytes.byteOffset % 8, 0);
 assert.equal(closed, true);
 assert.equal(await client.delta(1.5, 3), 1.5);
 const isRefused = (code) => (error) => error instanceof MetricsSdkError && error.code === code;
+const facade = await loadGeneratedMetricsWasm();
+assert.throws(() => facade.decodeFrame([]), (error) => isRefused("Invalid")(error) && error.cause instanceof TypeError);
+assert.throws(() => client.query("test", { maxFrameBytes: 0 }), isRefused("Limit"));
+await assert.rejects(createMetricsClient(connection, { limits: { maxFrames: -1 } }), isRefused("Limit"));
 const deep = Array(33).fill("a").join("/");
 const badScopes = ["", "/a", "a/", "a//b", "a/../b", "a/./b", "a/.metrics", "a/.overflow", "a/*", "a/**", "a\u0085b", "a\u007f", "a\\b", deep];
 for (const scope of badScopes) await assert.rejects(client.destination(scope, "requests"), isRefused("Invalid"), scope);
@@ -81,46 +94,71 @@ assert.equal(asked[3][0], "a\\/.metrics/b");
 assert.match(asked[3][1], /^\.metrics\/q\/[\w-]+$/);
 
 const emitter = client.emitter(await client.destination("tenant/service", "requests"));
-const at = (timestampMs) => ({ runId: 1n, batchId: 3n, timestampMs });
+const ids = { runId: 1n, batchId: 3n };
+const at = (timestampMs) => ({ ...ids, timestampMs });
 const full = {
+  ...ids,
   labels: [{ key: "region", value: "eu" }],
   samples: [
-    { kind: "counter", ...at(10n), windowMs: 1000n, value: 9n, labels: [{ key: "code", value: "200" }] },
-    { kind: "counter", ...at(11n), startMs: 1n, value: 9_007_199_254_740_993n },
-    { kind: "counter", ...at(12n), value: 0.5 },
-    { kind: "gauge", ...at(13n), value: -7n },
-    { kind: "gauge", ...at(14n), value: 0.5 },
-    { kind: "histogram", ...at(15n), windowMs: 1000n, value: await client.histogram([0.5, 2, 2, -1, 0], { scale: 2 }) },
-    { kind: "end", ...at(16n) },
-    { kind: "event", ...at(17n), seq: 42n, labels: [{ key: "code", value: "500" }], fields: [{ key: "outcome", value: "failed" }] },
+    { kind: "counter", timestampMs: 10n, windowMs: 1000n, value: 9n, labels: [{ key: "code", value: "200" }] },
+    { kind: "counter", timestampMs: 11n, startMs: 1n, value: 9_007_199_254_740_993n },
+    { kind: "counter", timestampMs: 12n, value: 0.5 },
+    { kind: "gauge", timestampMs: 13n, value: -7n },
+    { kind: "gauge", timestampMs: 14n, value: 0.5 },
+    { kind: "histogram", timestampMs: 15n, windowMs: 1000n, value: await client.histogram([0.5, 2, 2, -1, 0], { scale: 2 }) },
+    { kind: "end", timestampMs: 16n },
+    { kind: "event", timestampMs: 17n, seq: 42n, labels: [{ key: "code", value: "500" }], fields: [{ key: "outcome", value: "failed" }] },
   ],
 };
 let published;
 await emitter.publish({ publish: (_destination, payload) => { published = payload; } }, full);
 // `batch_case` of metrics_sdk builds the same batch in Rattle, and checks what these bytes decode to.
 assert.equal(Buffer.from(published).toString("hex"), readFileSync(new URL("../../../tests/fixtures/metrics_sdk_batch.hex", import.meta.url), "utf8").trim());
+assert.deepEqual(await client.encodeBatch({ destination: emitter.destination, ...full }), published);
+for (const sample of full.samples) {
+  const { kind, ...fields } = sample;
+  assert.deepEqual(await emitter[kind]({ ...ids, ...fields }), await emitter.encode({ ...ids, samples: [sample] }), kind);
+}
 // One sample alone keeps its labels and window.
 const labels = [{ key: "code", value: "200" }];
 const single = await emitter.counter({ ...at(10n), windowMs: 1000n, value: 9n, labels });
-assert.deepEqual(single, await emitter.encode({ labels, samples: [{ kind: "counter", ...at(10n), windowMs: 1000n, value: 9n }] }));
+assert.deepEqual(single, await emitter.encode({ ...ids, labels, samples: [{ kind: "counter", timestampMs: 10n, windowMs: 1000n, value: 9n }] }));
 assert.notDeepEqual(single, await emitter.counter({ ...at(10n), windowMs: 1000n, value: 9n }));
 const refused = [
-  ["NonCanonical", { ...full, samples: [{ kind: "gauge", ...at(10n), value: 1, labels: full.labels }] }],
+  ["NonCanonical", { ...full, samples: [{ kind: "gauge", timestampMs: 10n, value: 1, labels: full.labels }] }],
+  ["Invalid", { ...ids, samples: [] }],
+  ["Invalid", { ...ids, samples: [{ ...full.samples[0], runId: 2n }] }],
+  ["Invalid", { ...ids, samples: [{ ...full.samples[0], batchId: 4n }] }],
   ["Invalid", { kind: "counter", ...at(10n), windowMs: 1000n, startMs: 1n, value: 9n }],
   ["Invalid", { kind: "counter", ...at(10n), windowMs: 0n, value: 9n }],
   ["Invalid", { kind: "counter", ...at(10n), value: -0.5 }],
-  ["Invalid", { kind: "gauge", ...at(10n), value: Number.NaN }],
+  ["TypeMismatch", { kind: "gauge", ...at(10n), value: "1" }],
   ["Invalid", { kind: "histogram", ...at(10n), value: { ...full.samples[5].value, count: 9n } }],
   ["Invalid", { kind: "histogram", ...at(10n), value: { ...full.samples[5].value, max: undefined } }],
   ["Unsupported", { kind: "summary", ...at(10n), value: 1 }],
 ];
 for (const [code, sample] of refused) await assert.rejects(emitter.encode(sample), isRefused(code), code);
 // What doesn't fit its integer is refused and not cut off.
-for (const sample of [{ kind: "counter", ...at(10n), value: 1n << 64n }, { kind: "counter", ...at(10n), value: -1n }, { kind: "gauge", ...at(10n), value: 1n << 63n }]) {
-  await assert.rejects(emitter.encode(sample));
+const outOfRange = (error) => isRefused("Invalid")(error) && error.cause instanceof RangeError;
+for (const sample of [
+  { kind: "counter", ...at(10n), value: 1n << 64n },
+  { kind: "counter", ...at(10n), value: -1n },
+  { kind: "gauge", ...at(10n), value: 1n << 63n },
+  { ...full, runId: 1n << 128n },
+  { ...full, batchId: 1n << 64n },
+]) {
+  await assert.rejects(emitter.encode(sample), outOfRange);
 }
-await assert.rejects(client.histogram([1], { scale: 300 }));
-await assert.rejects(client.histogram([Number.POSITIVE_INFINITY]), isRefused("Invalid"));
+await assert.rejects(client.histogram([1], { scale: 300 }), outOfRange);
+await assert.rejects(client.histogram([1], { maxBuckets: -1 }), outOfRange);
+// The operation identifies the Rattle result, rather than a JS float pre-check.
+const invalidFloat = (operation) => (error) => isRefused("Invalid")(error) && error.message === `${operation} failed: Invalid`;
+for (const value of [NaN, Infinity, -Infinity]) {
+  await assert.rejects(emitter.gauge({ ...at(10n), value }), invalidFloat("encode_batch"));
+  await assert.rejects(emitter.counter({ ...at(10n), value }), invalidFloat("encode_batch"));
+  await assert.rejects(client.histogram([value]), invalidFloat("sketch_histogram"));
+  await assert.rejects(client.delta(1, value), invalidFloat("delta_bits"));
+}
 console.log("@moq/metrics contract passed");
 
 const decoded = (sequence, isKeyframe) => ({
@@ -162,6 +200,69 @@ const gap = await createMetricsClient(resyncConnection([
 const gapFrames = [];
 for await (const frame of gap.query("metrics('tenant/**','value') | sum")) gapFrames.push(frame);
 assert.deepEqual(gapFrames.map((frame) => [frame.sequence, frame.resynced]), [[1n, undefined], [4n, true]]);
+// An adjacent keyframe is continuous. Repeated and skipped sequences both reset the stream.
+const keys = await createMetricsClient(resyncConnection([0, 0, 1, 3].map((seq) => Uint8Array.of(seq, 1))), { wasm: resyncWasm });
+const flags = [];
+for await (const frame of keys.query("test")) flags.push(frame.resynced);
+assert.deepEqual(flags, [undefined, true, undefined, true]);
+const limited = await createMetricsClient(resyncConnection([Uint8Array.of(0, 1), Uint8Array.of(1, 0)]), {
+  wasm: resyncWasm, limits: { maxFrames: 1 },
+});
+const iterator = limited.query("test")[Symbol.asyncIterator]();
+assert.equal((await iterator.next()).value.sequence, 0n);
+await assert.rejects(iterator.next(), isRefused("Limit"));
+
+const withReader = (ordered, close) => createMetricsClient({
+  consumeBroadcast: () => ({ track: () => ({ subscribe: () => ({ ordered: () => ordered, close }) }) }),
+}, { wasm: resyncWasm });
+for (const reject of [false, true]) {
+  const controller = new AbortController();
+  const reason = new Error("caller stopped the query");
+  const aborted = await withReader({
+    async readFrame() {
+      controller.abort(reason);
+      if (reject) throw new Error("transport closed");
+      return undefined;
+    },
+  });
+  await assert.rejects(drain(aborted.query("test", { signal: controller.signal })), (error) => error === reason);
+}
+
+// Unsubscribe while the generator is suspended at yield. Its return() runs the throwing finally.
+const failure = new Error("subscriber close failed");
+const throwing = await withReader({ readFrame: async () => ({ payload: Uint8Array.of(0, 1) }) }, () => { throw failure; });
+const subscription = throwing.query("test").subscribe(() => subscription.unsubscribe(), assert.fail);
+assert.equal((await subscription.closed).error, failure);
+
+// A cleanup failure must not replace the error that caused cleanup.
+const listenerError = new Error("listener failed");
+let reported;
+const listener = throwing.query("test").subscribe(() => { throw listenerError; }, (error) => { reported = error; });
+assert.equal((await listener.closed).error, listenerError);
+assert.equal(reported, listenerError);
+const stopped = new AbortController();
+const reason = new Error("query stopped");
+const failedClose = await withReader({
+  async readFrame() { stopped.abort(reason); },
+  async close() { throw failure; },
+});
+await assert.rejects(drain(failedClose.query("test", { signal: stopped.signal })), (error) => error === reason);
+
+// An iterator may rely on return() to unblock a pending next().
+let returns = 0;
+let finishRead;
+const pending = new QueryResult(() => ({
+  next: () => new Promise((resolve) => { finishRead = resolve; }),
+  async return() {
+    returns++;
+    finishRead({ done: true });
+    throw failure;
+  },
+})).subscribe(assert.fail, assert.fail);
+pending.unsubscribe();
+pending.unsubscribe();
+assert.equal((await pending.closed).error, failure);
+assert.equal(returns, 1);
 let requestedOrigin;
 let closedOrigin = false;
 const originClient = await createMetricsClient({
@@ -238,6 +339,9 @@ const collect = async (payloads) => {
   return frames;
 };
 const loads = groupsOf("load");
+// Restart directly on a keyframe, without a missing delta to put us in recovery first.
+const restarted = await collect([...loads, loads[0], loads[1]]);
+assert.deepEqual(restarted.slice(-2).map(({ sequence, resynced }) => [sequence, resynced]), [[0n, true], [1n, undefined]]);
 assert.deepEqual((await collect(loads)).map((frame) => [frame.sequence, frame.isKeyframe, frame.resynced]), [[0n, true, undefined], [1n, false, undefined], [2n, false, undefined], [3n, false, undefined]]);
 assert.deepEqual((await collect([loads[0], loads[2], loads[3], loads[0]])).map((frame) => [frame.sequence, frame.resynced]), [[0n, undefined], [0n, true]]);
 const [event] = await collect(groupsOf("events"));

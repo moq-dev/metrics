@@ -52,7 +52,7 @@ interface DecodedFrameBase {
   readonly folded: number;
   readonly excluded: number;
   readonly foldedKeys: readonly FoldedKey[];
-  /** True when this keyframe followed a dropped or delta-only prefix. */
+  /** True on the first keyframe after skipped deltas or a sequence discontinuity. */
   readonly resynced?: boolean;
 }
 
@@ -93,14 +93,7 @@ export interface WasmMetricsFacade {
   validateMetricName(name: string): void;
   /** The track of a preset. Throws for a name that no preset can have, such as one with a `/`. */
   presetTrack(scope: string, name: string): string;
-  encodeBatch(input: {
-    runId: bigint;
-    batchId: bigint;
-    scope: string;
-    name: string;
-    labels?: readonly LabelPair[];
-    samples: readonly TelemetrySample[];
-  }): Uint8Array;
+  encodeBatch(input: TelemetryBatch & { readonly scope: string; readonly name: string }): Uint8Array;
   histogram(values: readonly number[], scale: number, maxBuckets: number): ExponentialHistogram;
   histogramQuantile(values: readonly number[], scale: number, maxBuckets: number, quantile: number): number | undefined;
   delta(previous: number, current: number): number;
@@ -199,8 +192,6 @@ export interface MetricDestination {
 }
 
 interface SampleBase {
-  readonly runId: bigint;
-  readonly batchId: bigint;
   readonly timestampMs: bigint;
   /** Labels of this sample alone, beside those of its batch. Both can't have the same key. */
   readonly labels?: readonly LabelPair[];
@@ -278,6 +269,8 @@ export interface LabelPair {
 }
 
 export interface TelemetryBatch {
+  readonly runId: bigint;
+  readonly batchId: bigint;
   readonly labels?: readonly LabelPair[];
   readonly samples: readonly TelemetrySample[];
 }

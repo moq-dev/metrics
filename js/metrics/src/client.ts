@@ -1,9 +1,12 @@
-import { loadGeneratedMetricsWasm } from "./wasm.js";
+import { loadGeneratedMetricsWasm, MetricsSdkError } from "./wasm.js";
 import type {
   CounterSample,
   DataQuality,
+  EndOfSeriesSample,
+  EventSample,
   ExponentialHistogram,
   GaugeSample,
+  HistogramSample,
   MetricDestination,
   MetricFrame,
   MetricsClientOptions,
@@ -32,9 +35,9 @@ export class MetricsConnectionError extends Error {
   }
 }
 
-export class MetricsLimitError extends Error {
+export class MetricsLimitError extends MetricsSdkError {
   constructor(message: string) {
-    super(message);
+    super(message, "Limit");
     this.name = "MetricsLimitError";
   }
 }
@@ -70,6 +73,24 @@ function defaultRanges(ranges?: readonly QueryRange[]): QueryRange[] {
   return ranges === undefined ? [{ start: { live: { min: null, max: null } }, order: "ascending" }] : [...ranges];
 }
 
+type Failure = { readonly error: unknown };
+
+// Record cleanup failures without masking the error that ended the query.
+async function cleanup(close: () => unknown): Promise<Failure | undefined> {
+  try {
+    await close();
+    return undefined;
+  } catch (error) {
+    return { error };
+  }
+}
+
+// Cancellation can start cleanup while next() is pending. The finalizer awaits the same result.
+function closeOnce(close: (reason?: Error) => unknown): (reason?: Error) => Promise<Failure | undefined> {
+  let closing: Promise<Failure | undefined> | undefined;
+  return (reason) => closing ??= cleanup(() => close(reason));
+}
+
 /** An async iterable with a listener API. Each iterator is an independent bounded subscription. */
 export class QueryResult implements AsyncIterable<MetricFrame> {
   constructor(private readonly factory: QueryFactory) {}
@@ -81,32 +102,31 @@ export class QueryResult implements AsyncIterable<MetricFrame> {
   subscribe(onFrame: (frame: MetricFrame) => void, onError?: (error: unknown) => void): QuerySubscription {
     const controller = new AbortController();
     const iterator = this.factory(controller.signal);
+    const close = closeOnce(() => iterator.return?.());
     let active = true;
-    let finish!: (value: { readonly error?: unknown }) => void;
-    const closed = new Promise<{ readonly error?: unknown }>((resolve) => { finish = resolve; });
-    void (async () => {
+    const run = async () => {
+      let failure: Failure | undefined;
       try {
         while (active) {
           const next = await iterator.next();
-          if (!active) break;
-          if (next.done) break;
+          if (!active || next.done) break;
           onFrame(next.value);
         }
-        finish({});
       } catch (error) {
-        if (active) onError?.(error);
-        finish({ error });
-      } finally {
-        await iterator.return?.();
+        failure = { error };
       }
-    })();
+      const cleanupFailure = await close();
+      const result = failure ?? cleanupFailure;
+      if (result && active) onError?.(result.error);
+      return result ?? {};
+    };
     return {
-      closed,
+      closed: run().catch((error: unknown) => ({ error })),
       unsubscribe() {
         if (!active) return;
         active = false;
         controller.abort(new MetricsConnectionError("query unsubscribed"));
-        void iterator.return?.();
+        void close();
       },
     };
   }
@@ -117,7 +137,11 @@ export class MetricsClient {
   private readonly wasm: Promise<WasmMetricsFacade>;
 
   constructor(readonly connection: MetricsConnection, options: MetricsClientOptions = {}) {
-    this.limits = Object.freeze({ maxFrameBytes: frameLimit(options.limits?.maxFrameBytes, DEFAULT_LIMITS.maxFrameBytes) });
+    const maxFrames = optionalFrameLimit(options.limits?.maxFrames, DEFAULT_LIMITS.maxFrames);
+    this.limits = Object.freeze({
+      maxFrameBytes: frameLimit(options.limits?.maxFrameBytes, DEFAULT_LIMITS.maxFrameBytes),
+      ...(maxFrames === undefined ? {} : { maxFrames }),
+    });
     this.wasm = Promise.resolve(options.wasm ?? loadGeneratedMetricsWasm());
     // The promise is also awaited by createMetricsClient. This handler prevents a direct constructor
     // from producing an unhandled rejection before its first query observes the same failure.
@@ -149,7 +173,7 @@ export class MetricsClient {
     if (markerAt <= 0) throw new MetricsConnectionError("canonical query track has an invalid scope");
     const canonicalScope = path.slice(0, markerAt);
     if (!options.preset && options.scope !== undefined && options.scope !== canonicalScope) {
-      throw new MetricsConnectionError("query scope does not match its canonical track");
+      throw new MetricsSdkError("query scope does not match its canonical track", "Invalid");
     }
     const scope = options.preset ? options.scope! : canonicalScope;
     const consume = this.connection.consumeBroadcast;
@@ -170,18 +194,30 @@ export class MetricsClient {
     const subscription = options.subscription ?? { ranges: defaultRanges(options.ranges) };
     const subscriber = track.subscribe(subscription);
     const ordered = subscriber.ordered();
-    const abort = () => ordered.close?.(new MetricsConnectionError("query aborted"));
+    const checkAbort = () => {
+      if (options.signal?.aborted || cancel?.aborted) {
+        throw options.signal?.reason ?? cancel?.reason ?? new MetricsConnectionError("query aborted");
+      }
+    };
+    const closeOrdered = closeOnce((reason) => ordered.close?.(reason));
+    const abort = () => {
+      void closeOrdered(new MetricsConnectionError("query aborted"));
+    };
     options.signal?.addEventListener("abort", abort, { once: true });
     cancel?.addEventListener("abort", abort, { once: true });
     let count = 0;
     let previousSequence: bigint | undefined;
     let awaitingKeyframe = false;
+    let failure: Failure | undefined;
     try {
       while (true) {
-        if (options.signal?.aborted) throw options.signal.reason ?? new MetricsConnectionError("query aborted");
-        if (cancel?.aborted) throw cancel.reason ?? new MetricsConnectionError("query aborted");
-        const frame = await ordered.readFrame();
-        if (options.signal?.aborted || cancel?.aborted) throw new MetricsConnectionError("query aborted");
+        checkAbort();
+        let frame;
+        try {
+          frame = await ordered.readFrame();
+        } finally {
+          checkAbort();
+        }
         if (frame === undefined) break;
         if (!(frame.payload instanceof Uint8Array)) throw new MetricsConnectionError("transport returned a non-byte frame");
         if (frame.payload.byteLength > maxFrameBytes) throw new MetricsLimitError("frame exceeds maxFrameBytes");
@@ -199,8 +235,8 @@ export class MetricsClient {
             continue;
           }
         } else {
-          resynced = awaitingKeyframe || (previousSequence !== undefined && decoded.sequence > previousSequence + 1n);
-          // A keyframe starts a new history/live epoch after a server restart or a gap.
+          // A restart at exactly the next sequence is indistinguishable without a wire epoch.
+          resynced = awaitingKeyframe || (previousSequence !== undefined && decoded.sequence !== previousSequence + 1n);
           previousSequence = decoded.sequence;
           awaitingKeyframe = false;
         }
@@ -214,13 +250,17 @@ export class MetricsClient {
           ...(transportTimestampMs === undefined ? {} : { transportTimestampMs }),
         };
       }
+    } catch (error) {
+      failure = { error };
     } finally {
       options.signal?.removeEventListener("abort", abort);
       cancel?.removeEventListener("abort", abort);
-      ordered.close?.();
-      subscriber.close?.();
-      broadcast.close?.();
-      request?.close?.();
+      const failures = await Promise.all([
+        closeOrdered(),
+        ...[subscriber, broadcast, request].map((handle) => cleanup(() => handle?.close?.())),
+      ]);
+      const first = failure ?? failures.find((result) => result !== undefined);
+      if (first) throw first.error;
     }
   }
 
@@ -240,7 +280,7 @@ export class MetricsClient {
     return Object.freeze({ scope, name }) as MetricDestination;
   }
 
-  async encodeBatch(input: Omit<Parameters<WasmMetricsFacade["encodeBatch"]>[0], "scope" | "name"> & { destination: MetricDestination }): Promise<Uint8Array> {
+  async encodeBatch(input: TelemetryBatch & { readonly destination: MetricDestination }): Promise<Uint8Array> {
     return (await this.wasm).encodeBatch({ ...input, scope: input.destination.scope, name: input.destination.name });
   }
 
@@ -262,36 +302,42 @@ export class MetricsClient {
   }
 }
 
+type BatchIds = Pick<TelemetryBatch, "runId" | "batchId">;
+type SampleInput<T extends TelemetrySample> = BatchIds & Omit<T, "kind">;
+type EmitterInput = TelemetryBatch | (BatchIds & TelemetrySample);
+
 export class Emitter<D extends MetricDestination> {
   constructor(private readonly client: MetricsClient, readonly destination: D) {}
 
-  counter(sample: Omit<CounterSample, "kind">): Promise<Uint8Array> {
+  counter(sample: SampleInput<CounterSample>): Promise<Uint8Array> {
     return this.encode({ ...sample, kind: "counter" });
   }
 
-  gauge(sample: Omit<GaugeSample, "kind">): Promise<Uint8Array> {
+  gauge(sample: SampleInput<GaugeSample>): Promise<Uint8Array> {
     return this.encode({ ...sample, kind: "gauge" });
   }
 
-  /** Encodes one sample, or a batch of samples that share a `runId` and `batchId`. */
-  async encode(sample: TelemetrySample | TelemetryBatch): Promise<Uint8Array> {
-    const batch: TelemetryBatch = "samples" in sample ? sample : { samples: [sample] };
-    const first = batch.samples[0];
-    if (first === undefined) throw new MetricsConnectionError("telemetry batch must contain a sample");
-    if (batch.samples.some((item) => item.runId !== first.runId || item.batchId !== first.batchId)) {
-      throw new MetricsConnectionError("telemetry batch samples must share runId and batchId");
-    }
-    return this.client.encodeBatch({
-      destination: this.destination,
-      runId: first.runId,
-      batchId: first.batchId,
-      ...(batch.labels === undefined ? {} : { labels: batch.labels }),
-      samples: batch.samples,
-    });
+  histogram(sample: SampleInput<HistogramSample>): Promise<Uint8Array> {
+    return this.encode({ ...sample, kind: "histogram" });
   }
 
-  async publish(transport: PublishTransport, sample: TelemetrySample | TelemetryBatch): Promise<void> {
-    await transport.publish(this.destination, await this.encode(sample));
+  event(sample: SampleInput<EventSample>): Promise<Uint8Array> {
+    return this.encode({ ...sample, kind: "event" });
+  }
+
+  end(sample: SampleInput<EndOfSeriesSample>): Promise<Uint8Array> {
+    return this.encode({ ...sample, kind: "end" });
+  }
+
+  /** A single sample is shorthand for a one-sample batch with the same IDs. */
+  async encode(input: EmitterInput): Promise<Uint8Array> {
+    if ("samples" in input) return this.client.encodeBatch({ ...input, destination: this.destination });
+    const { runId, batchId, ...sample } = input;
+    return this.client.encodeBatch({ destination: this.destination, runId, batchId, samples: [sample] });
+  }
+
+  async publish(transport: PublishTransport, input: EmitterInput): Promise<void> {
+    await transport.publish(this.destination, await this.encode(input));
   }
 }
 

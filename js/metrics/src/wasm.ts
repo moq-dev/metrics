@@ -7,7 +7,11 @@ import type {
   TimedGroupHeader,
   WasmMetricsFacade,
 } from "./types.js";
-import { load as loadGenerated, type Api, type Region } from "../generated/index.mjs";
+import { instantiate, load as loadGenerated, type Api, type Region } from "../generated/index.mjs";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const floatView = new DataView(new ArrayBuffer(8));
 
 type Sdk = Api["metrics_sdk"];
 /** A handle that a function of the generated API takes or gives. */
@@ -17,8 +21,8 @@ type Failure = { readonly tag: "Err"; readonly fields: { readonly _0: Made<Sdk["
 
 export class MetricsSdkError extends Error {
   readonly code: string;
-  constructor(operation: string, code: string) {
-    super(`${operation} failed: ${code}`);
+  constructor(operation: string, code: string, options?: ErrorOptions) {
+    super(`${operation} failed: ${code}`, options);
     this.name = "MetricsSdkError";
     this.code = code;
   }
@@ -30,11 +34,12 @@ function unwrap<T>(api: Api, result: { readonly tag: "Ok"; readonly fields: { re
 }
 
 function textRegion(api: Api, text: string): Region {
-  return api.copy(new TextEncoder().encode(wellFormed(text)));
+  return api.copy(encoder.encode(wellFormed(text)));
 }
 
 /** UTF-8 has no lone surrogate. An encoder would replace it, and so name something else than what was asked for. */
 function wellFormed(text: string): string {
+  if (typeof text !== "string") throw new MetricsSdkError("text input", "TypeMismatch");
   if (/\p{Surrogate}/u.test(text)) throw new MetricsSdkError("text input", "InvalidUtf8");
   return text;
 }
@@ -49,8 +54,20 @@ function frameKind(value: number): "groups" | "events" {
 export class GeneratedMetricsWasm implements WasmMetricsFacade {
   constructor(private readonly api: Api) {}
 
+  /** snek checks ABI arguments before Rattle can return an SdkError. */
+  private arena<T>(run: () => T): T {
+    try {
+      return this.api.arena(run);
+    } catch (cause) {
+      if (cause instanceof RangeError || cause instanceof TypeError) {
+        throw new MetricsSdkError("WASM input", "Invalid", { cause });
+      }
+      throw cause;
+    }
+  }
+
   decodeFrame(bytes: Uint8Array): DecodedFrame {
-    return this.api.arena(() => {
+    return this.arena(() => {
       const frame = this.api.metrics_sdk.DecodedFrame.split(
         unwrap(this.api, this.api.types.Result_metrics_sdk_api_DecodedFrame_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.decode_frame(this.api.copy(bytes))), "decode_frame"),
       ).fields;
@@ -76,7 +93,7 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
       const rowMask = new BigUint64Array(owned.buffer, base + layout.masksAt, layout.rowMaskWords);
       const foldedMask = new BigUint64Array(owned.buffer, base + layout.masksAt + layout.rowMaskWords * 8, layout.keyMaskWords);
       const stringEnds = new Uint32Array(owned.buffer, base + layout.endsAt, layout.stringCount);
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(owned.subarray(layout.textAt, layout.textAt + layout.textLength));
+      const text = decoder.decode(owned.subarray(layout.textAt, layout.textAt + layout.textLength));
       const strings = stringsFromEnds(text, stringEnds);
       const foldedKeys: { row: number; column: number }[] = [];
       for (let row = 0; row < named; row++) {
@@ -120,7 +137,7 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
   }
 
   timedGroupHeader(bytes: Uint8Array): TimedGroupHeader {
-    return this.api.arena(() => {
+    return this.arena(() => {
       const header = this.api.metrics_sdk.TimedGroup.split(
         unwrap(this.api, this.api.types.Result_metrics_sdk_api_TimedGroup_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.timed_group_header(this.api.copy(bytes))), "timed_group_header"),
       ).fields;
@@ -135,43 +152,43 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
   }
 
   queryTrack(query: string): string {
-    return this.api.arena(() => {
+    return this.arena(() => {
       const value = unwrap(this.api, this.api.types.Result_String_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.query_track(textRegion(this.api, query))), "query_track");
       return this.api.types.String.split(value);
     });
   }
 
   queryPlan(query: string): Uint8Array {
-    return this.api.arena(() => this.api.copyBytes(unwrap(this.api, this.api.types.Result_Vec_u8_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.query_plan(textRegion(this.api, query))), "query_plan")));
+    return this.arena(() => this.api.copyBytes(unwrap(this.api, this.api.types.Result_Vec_u8_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.query_plan(textRegion(this.api, query))), "query_plan")));
   }
 
   authorizedTrack(query: string, grant: string): string {
-    return this.api.arena(() => {
+    return this.arena(() => {
       const value = unwrap(this.api, this.api.types.Result_String_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.authorized_track(textRegion(this.api, query), textRegion(this.api, grant))), "authorized_track");
       return this.api.types.String.split(value);
     });
   }
 
   wireRoundTrip(bytes: Uint8Array): Uint8Array {
-    return this.api.arena(() => this.api.copyBytes(unwrap(this.api, this.api.types.Result_Vec_u8_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.wire_round_trip(this.api.copy(bytes))), "wire_round_trip")));
+    return this.arena(() => this.api.copyBytes(unwrap(this.api, this.api.types.Result_Vec_u8_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.wire_round_trip(this.api.copy(bytes))), "wire_round_trip")));
   }
 
   validateScope(scope: string): void {
-    this.api.arena(() => {
+    this.arena(() => {
       const { Result_unit_metrics_sdk_api_SdkError: result } = this.api.types;
       unwrap(this.api, result.split(this.api.metrics_sdk.validate_scope(textRegion(this.api, scope))), "validate_scope");
     });
   }
 
   validateMetricName(name: string): void {
-    this.api.arena(() => {
+    this.arena(() => {
       const { Result_unit_metrics_sdk_api_SdkError: result } = this.api.types;
       unwrap(this.api, result.split(this.api.metrics_sdk.validate_metric_name(textRegion(this.api, name))), "validate_metric_name");
     });
   }
 
   presetTrack(scope: string, name: string): string {
-    return this.api.arena(() => {
+    return this.arena(() => {
       const { Result_String_metrics_sdk_api_SdkError: result, String: text } = this.api.types;
       const track = this.api.metrics_sdk.preset_track(textRegion(this.api, scope), textRegion(this.api, name));
       return text.split(unwrap(this.api, result.split(track), "preset_track"));
@@ -179,11 +196,13 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
   }
 
   encodeBatch(input: Parameters<WasmMetricsFacade["encodeBatch"]>[0]): Uint8Array {
-    return this.api.arena(() => {
+    return this.arena(() => {
       const { metrics_sdk: sdk, types } = this.api;
       const samples: Made<Sdk["BatchSample"]>[] = [];
       const events: Made<Sdk["BatchEvent"]>[] = [];
+      if (input.samples.length === 0) throw new MetricsSdkError("encode_batch", "Invalid");
       for (const sample of input.samples) {
+        if ("runId" in sample || "batchId" in sample) throw new MetricsSdkError("sample with batch IDs", "Invalid");
         const labels = this.labels(sample.labels);
         if (sample.kind === "event") {
           events.push(sdk.BatchEvent.make({ seq: sample.seq, timestamp_ms: sample.timestampMs, labels, fields: this.labels(sample.fields) }));
@@ -201,7 +220,7 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
   }
 
   histogram(values: readonly number[], scale: number, maxBuckets: number): ExponentialHistogram {
-    return this.api.arena(() => {
+    return this.arena(() => {
       const { metrics_sdk: sdk, metrics_sketch: sketch, types } = this.api;
       const result = types.Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError.split(sdk.sketch_histogram(this.floats(values), scale, maxBuckets));
       const made = sdk.BatchHistogram.split(unwrap(this.api, result, "sketch_histogram")).fields;
@@ -227,7 +246,7 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
   }
 
   histogramQuantile(values: readonly number[], scale: number, maxBuckets: number, quantile: number): number | undefined {
-    return this.api.arena(() => {
+    return this.arena(() => {
       const { metrics_sdk: sdk, types } = this.api;
       const result = types.Result_Option_u64_metrics_sdk_api_SdkError.split(
         sdk.histogram_quantile_bits(this.floats(values), scale, maxBuckets, floatBits(quantile)),
@@ -238,7 +257,7 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
   }
 
   delta(previous: number, current: number): number {
-    return this.api.arena(() => bitsFloat(unwrap(this.api, this.api.types.Result_u64_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.delta_bits(floatBits(previous), floatBits(current))), "delta_bits")));
+    return this.arena(() => bitsFloat(unwrap(this.api, this.api.types.Result_u64_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.delta_bits(floatBits(previous), floatBits(current))), "delta_bits")));
   }
 
   private option(value: bigint | undefined): Made<Api["types"]["Option_u64"]> {
@@ -261,7 +280,7 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
     const region = this.api.reserve(values.length * 8);
     region.fill((target) => {
       const view = new DataView(target.buffer, target.byteOffset, target.byteLength);
-      values.forEach((value, index) => view.setBigUint64(index * 8, floatBits(value), true));
+      for (let i = 0; i < values.length; i++) view.setFloat64(i * 8, numeric(values[i]), true);
     });
     return region;
   }
@@ -319,17 +338,20 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
   }
 }
 
+// DataView would coerce a non-number. Rattle checks the actual IEEE-754 value.
+function numeric(value: unknown): number {
+  if (typeof value !== "number") throw new MetricsSdkError("numeric input", "TypeMismatch");
+  return value;
+}
+
 function floatBits(value: number): bigint {
-  if (!Number.isFinite(value)) throw new MetricsSdkError("numeric input", "Invalid");
-  const bytes = new ArrayBuffer(8);
-  new DataView(bytes).setFloat64(0, value, true);
-  return new DataView(bytes).getBigUint64(0, true);
+  floatView.setFloat64(0, numeric(value), true);
+  return floatView.getBigUint64(0, true);
 }
 
 function bitsFloat(bits: bigint): number {
-  const bytes = new ArrayBuffer(8);
-  new DataView(bytes).setBigUint64(0, bits, true);
-  return new DataView(bytes).getFloat64(0, true);
+  floatView.setBigUint64(0, bits, true);
+  return floatView.getFloat64(0, true);
 }
 
 function stringsFromEnds(text: string, ends: Uint32Array): readonly string[] {
@@ -359,7 +381,13 @@ function stringsFromEnds(text: string, ends: Uint32Array): readonly string[] {
   return strings;
 }
 
-/** Loads the generated module emitted by `snek js --size`. */
-export async function loadGeneratedMetricsWasm(): Promise<WasmMetricsFacade> {
-  return new GeneratedMetricsWasm(await loadGenerated());
+/** Load the packaged module, a fetchable WASM URL, or the bytes of a matching build. */
+export async function loadGeneratedMetricsWasm(source?: string | URL | BufferSource): Promise<WasmMetricsFacade> {
+  if (source === undefined) return new GeneratedMetricsWasm(await loadGenerated());
+  if (typeof source === "string" || source instanceof URL) {
+    const response = await fetch(source);
+    if (!response.ok) throw new Error(`metrics WASM: ${response.status}`);
+    source = await response.arrayBuffer();
+  }
+  return new GeneratedMetricsWasm(await instantiate(source));
 }

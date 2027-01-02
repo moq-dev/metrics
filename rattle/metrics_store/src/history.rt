@@ -142,22 +142,19 @@ fn anchored(series: BlockHash, anchor: &Anchor) -> Result<Snapshot, StoreError> 
     Ok(Snapshot { series, ts_ms: anchor.ts_ms, start_ms: anchor.start_ms, value: anchor.value.copy()?, is_opening: false })
 }
 
-fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, works: &Table<Work<'_>>, mut incoming: Vec<Snapshot>) -> Result<(), StoreError> {
+fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, works: &Table<Work<'_>>, incoming: Vec<Snapshot>) -> Result<(), StoreError> {
     if incoming.is_empty() { return Ok(()); }
     let mut table = SnapshotTable::new();
     table.ingest_batch(incoming)?;
-    incoming = Vec::new();
-    for (series, work) in works.items() {
-        // Only conflicting points in this import count, before the coverage anchors join them.
-        if let Some(ts_ms) = table.conflict_ms(*series) { staged.mark(work.stream.scope.as_str(), batch, ts_ms, DataQuality::LATE_OR_LAGGED)?; }
-        if table.snapshot_count(*series) == 0 { continue; }
-        let Some(span) = coverage.get(*series) else { continue; };
-        incoming.try_push(anchored(*series, &span.first)?).map_err(|_| StoreError::Allocation)?;
-        if span.last.ts_ms != span.first.ts_ms { incoming.try_push(anchored(*series, &span.last)?).map_err(|_| StoreError::Allocation)?; }
+    // Take all anchors before widening one span can evict another.
+    let mut all = table.into_series();
+    for (id, series) in &mut all {
+        let Some(span) = coverage.get(*id) else { continue; };
+        series.anchor(anchored(*id, &span.first)?, anchored(*id, &span.last)?)?;
     }
-    table.ingest_batch(incoming)?;
-    for (id, series) in table.into_series() {
+    for (id, series) in all {
         let Some(work) = works.get(id) else { return Err(StoreError::Invalid); };
+        if let Some(ts_ms) = series.conflict_ms { staged.mark(work.stream.scope.as_str(), batch, ts_ms, DataQuality::LATE_OR_LAGGED)?; }
         stage_series(coverage, staged, batch, work, series)?;
     }
     Ok(())
@@ -180,8 +177,6 @@ fn stage_series(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, 
         staged.push(stream, batch, first.ts_ms, first.start_ms, 0, first.value.zero()?.into_sample())?;
     }
     for increase in series.into_increases() {
-        let is_counted = work.counted.map_or(false, |(first, last)| first < increase.ts_ms && increase.ts_ms <= last);
-        if is_counted { continue; }
         staged.push(stream, batch, increase.ts_ms, increase.start_ms, increase.resets, increase.value.into_sample())?;
     }
     let latest = match coverage.get(stream.id) {

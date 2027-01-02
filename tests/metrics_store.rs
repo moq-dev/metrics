@@ -784,6 +784,87 @@ fn overflow_and_marks_stay_with_their_tenant() {
     );
 }
 
+/// The first snapshot counts in full. At that same time, a backfill must end at zero
+/// and a later import must go on from the snapshot's value.
+#[test]
+fn history_on_either_side_of_a_counter_that_opened_at_its_first_snapshot() {
+    let at = LONG_AGO;
+    let first = (at, at, 4);
+    let earlier = (at - SECOND, at - SECOND, 9);
+    let later = (at + SECOND, at, 7);
+    for live in [false, true] {
+        for import in [
+            &[later][..],
+            &[earlier],
+            &[earlier, later],
+            &[earlier, first, later, later],
+        ] {
+            let world = World::default();
+            let now = if live { at } else { NOW };
+            let mut driver = world.open(small(LOGGED), now).unwrap();
+            let mut totals = BTreeMap::new();
+            let mut send = |driver: &mut StoreDriver, now, batch, points: &[(u64, u64, u64)]| {
+                let mut frame = Frame::new(1, batch);
+                for &(ts, start, total) in points {
+                    // Each monotone lifetime contributes its largest sent total, in any order.
+                    let high = totals.entry(start).or_insert(0);
+                    *high = total.max(*high);
+                    frame = frame.total(ts, "a", "requests", total, Some(start));
+                }
+                commit(driver, now, &system(1), &frame.encode());
+            };
+            send(&mut driver, now, 1, &[first]);
+            if live {
+                driver.flush(now).unwrap();
+                drop(driver);
+                driver = world.open(small(LOGGED), NOW).unwrap();
+            }
+            send(&mut driver, NOW, 2, import);
+            driver.flush(NOW).unwrap();
+            let stored = world.stored();
+            assert_eq!(
+                stored.total("requests"),
+                totals.values().sum::<u64>(),
+                "live={live} import={import:?}"
+            );
+            assert_eq!(
+                stored.of("requests").map(|chunk| chunk.resets).sum::<u64>(),
+                totals.len() as u64 - 1,
+                "live={live} import={import:?}"
+            );
+            assert!(stored.quality.is_empty(), "{:?}", stored.quality);
+        }
+    }
+}
+
+/// An earlier sample can tell us the lifetime of a baseline with no start.
+/// A drop under that same start marks a reset but adds nothing.
+#[test]
+fn a_backfill_establishes_the_start_of_a_baseline() {
+    let start = LONG_AGO;
+    for peak in [12, 10] {
+        let world = World::default();
+        let mut driver = world.open(small(LOGGED), NOW).unwrap();
+        let mut baseline = Frame::new(1, 1).total(start + 20, "a", "requests", 10, None);
+        if peak > 10 {
+            baseline = baseline.total(start + 21, "a", "requests", peak, None);
+        }
+        let both = Frame::new(1, 2)
+            .total(start + 10, "a", "requests", 7, Some(start))
+            .total(start + 30, "a", "requests", 4, Some(start));
+        for frame in [baseline, both] {
+            commit(&mut driver, NOW, &system(1), &frame.encode());
+        }
+        driver.flush(NOW).unwrap();
+        let stored = world.stored();
+        assert_eq!(stored.total("requests"), peak);
+        assert_eq!(
+            stored.of("requests").map(|chunk| chunk.resets).sum::<u64>(),
+            1
+        );
+    }
+}
+
 /// Two samples of a stream are in one import, and the one between them in another.
 #[test]
 fn a_backfill_between_two_snapshots_changes_no_total() {

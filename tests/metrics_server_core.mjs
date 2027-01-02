@@ -100,14 +100,14 @@ api.arena(() => {
 	const now = NOW / 1000n;
 	assert.equal(own.fresh(10n, 1009n), true);
 	assert.equal(own.fresh(10n, 1010n), false);
-	assert.equal(own.Server.token_valid(server, NOW, 0n, now, now + 1n), true);
-	assert.equal(own.Server.token_valid(server, NOW + 1000n, 1000n, now, now + 1n), false);
+	assert.equal(own.Server.valid_lifetime(server, NOW, 0n, now, now + 1n), true);
+	assert.equal(own.Server.valid_lifetime(server, NOW + 1000n, 1000n, now, now + 1n), false);
 	const wall = NOW - 30_000n;
 	for (const t of [0n, 100n, 200n]) {
 		assert.equal(api.split(own.Server.observe(server, wall + t, t)).tag, "Unconfirmed");
-		assert.equal(own.Server.token_valid(server, wall + t, t, 0n, now + 1n), false);
+		assert.equal(own.Server.valid_lifetime(server, wall + t, t, 0n, now + 1n), false);
 	}
 	inner(own.Server.resume(server, wall + 200n, 200n));
-	assert.equal(own.Server.token_valid(server, wall + 200n, 200n, 0n, now + 1n), false);
+	assert.equal(own.Server.valid_lifetime(server, wall + 200n, 200n, 0n, now + 1n), false);
 });
 console.log("metrics_server_core wasm32 contract passed");

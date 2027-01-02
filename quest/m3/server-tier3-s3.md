@@ -38,6 +38,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 ## Related
 
+- [Remember what retention expired so a backward restart never answers it as empty](/quest/m3/store-expired-spans.md) - whichever lands second keeps the expired spans below `tier3-prefix` too
 - [Expose tenant deletion, live TLS certificate reload, and HA prefix failover verification](/quest/m3/server-ops-tenant-delete-and-tls-reload.md) - adds `delete_tenant` over Tier 3 objects and end-to-end HA `tier3-prefix` failover tests
 - [Mount live alert loop, HA webhook/SMTP delivery, and alert-test CLI on moq-metrics](/quest/m4/server-alerting-and-cli.md) - reuses the outbound TLS client and Landlock TCP egress seam
 

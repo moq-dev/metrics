@@ -1044,18 +1044,19 @@ fn credentials_expire_by_boot_time_even_if_the_wall_clock_stops() {
 fn signed_lifetimes_obey_both_clock_gates() {
     let mut server = server(SETTINGS);
     let now = NOW / SECOND;
-    assert!(!server.token_valid(NOW - 1, 0, now, now + 1));
-    assert!(server.token_valid(NOW, 0, now, now + 1));
-    assert!(server.token_valid(NOW + 999, 999, now, now + 1));
-    assert!(!server.token_valid(NOW + SECOND, SECOND, now, now + 1));
-    assert!(!server.token_valid(NOW, 0, now, u64::MAX));
-    assert!(!server.token_valid(NOW, 0, u64::MAX, now + 1));
-    assert!(!server.token_valid(NOW - 30 * SECOND, 0, 0, now + 1));
+    assert!(!server.valid_lifetime(NOW - 1, 0, now, now + 1));
+    assert!(server.valid_lifetime(NOW, 0, now, now + 1));
+    assert!(server.valid_lifetime(NOW + 999, 999, now, now + 1));
+    assert!(!server.valid_lifetime(NOW + SECOND, SECOND, now, now + 1));
+    assert!(!server.valid_lifetime(NOW, 0, now, u64::MAX));
+    assert!(!server.valid_lifetime(NOW, 0, u64::MAX, now + 1));
+    assert!(!server.valid_lifetime(NOW - 30 * SECOND, 0, 0, now + 1));
 
     // A small, tolerated correction must still respect the observed high water.
     assert_eq!(server.observe(NOW + SECOND, SECOND), Gate::Open);
-    assert!(!server.token_valid(NOW, SECOND, now, now + 1));
-    assert!(server.token_valid(NOW, SECOND, now, now + 2));
+    assert!(!server.valid_lifetime(NOW, 0, now, now + 2));
+    assert!(!server.valid_lifetime(NOW, SECOND, now, now + 1));
+    assert!(server.valid_lifetime(NOW, SECOND, now, now + 2));
 
     // After three readings ordinary service resumes. Even a lifetime covering
     // both wall readings is refused, so the latch alone must be sufficient.
@@ -1063,11 +1064,11 @@ fn signed_lifetimes_obey_both_clock_gates() {
         let wall = NOW - 30 * SECOND + elapsed;
         let boot = SECOND + elapsed;
         assert_eq!(server.observe(wall, boot), Gate::Unconfirmed);
-        assert!(!server.token_valid(wall, boot, 0, now + 2));
+        assert!(!server.valid_lifetime(wall, boot, 0, now + 2));
         if elapsed == 200 {
             assert_eq!(server.resume(wall, boot), Ok(()));
-            assert!(!server.token_valid(wall, boot, 0, now));
-            assert!(!server.token_valid(wall, boot, 0, now + 2));
+            assert!(!server.valid_lifetime(wall, boot, 0, now));
+            assert!(!server.valid_lifetime(wall, boot, 0, now + 2));
         }
     }
 }

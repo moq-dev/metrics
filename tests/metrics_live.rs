@@ -1475,10 +1475,46 @@ fn a_long_window_expires_each_deadline_once_across_radix_boundaries() {
 }
 
 #[test]
+fn extrema_repair_member_handles_across_duplicates_removals_and_reuse() {
+    let mut f = Fixture::roomy();
+    let (low, mut least) = f.view("metrics('cdn/**', 'load') | raw | min");
+    let (high, mut most) = f.view("metrics('cdn/**', 'load') | raw | max");
+    let mut values = [None; 31];
+    let mut rng = Rng::new(947);
+    for step in 0..1000 {
+        f.now += 1;
+        let i = if step < values.len() {
+            step
+        } else {
+            rng.below(values.len() as u64) as usize
+        };
+        let scope = format!("cdn/s{i}");
+        if step >= values.len() && rng.below(5) == 0 {
+            f.end(&scope, "load", &[]);
+            values[i] = None;
+        } else {
+            let n = rng.below(13) as i32 - 6;
+            f.gauge(&scope, "load", &[], f64::from(n));
+            values[i] = Some(n);
+        }
+        if step < values.len() {
+            f.advance();
+        } else {
+            alloc::needs_no_memory(|| f.advance());
+        }
+        f.tick(0, low, &mut least).unwrap();
+        f.tick(0, high, &mut most).unwrap();
+        let active = values.iter().flatten().copied();
+        assert_eq!(least.only(), active.clone().min().map(f64::from));
+        assert_eq!(most.only(), active.max().map(f64::from));
+    }
+}
+
+#[test]
 fn delta_extrema_reuse_existing_ranks_without_allocating_an_exact_sum() {
     let mut f = Fixture::roomy();
     let (id, mut reader) = f.view("metrics('cdn/**', 'load') | delta(10s) | min | stale 1m");
-    // Keep both ranks present. Introducing a new rank can grow the ordered index.
+    // Equal values still belong to separate members.
     for scope in ["cdn/a", "cdn/b", "cdn/c"] {
         f.gauge(scope, "load", &[], 0.125);
     }
@@ -1748,6 +1784,109 @@ fn a_view_that_drops_points_says_so() {
     assert_eq!(reader.only(), Some(4.0));
     assert_eq!(f.tick(1, id, &mut reader), Ok(0));
     assert_eq!(reader.only(), Some(4.0));
+}
+
+#[test]
+fn evicting_long_windows_needs_no_replay_buffer() {
+    let mut config = roomy();
+    config.idle_ttl_ms = 1500;
+    let mut f = Fixture::new(config, LiveConfig::new());
+    let (sum, mut bytes) = f.view("metrics('cdn/**', 'bytes') | increase(12s) | sum");
+    let (delta, mut load) = f.view("metrics('cdn/**', 'load') | delta(12s) | sum");
+    for i in 0..8 {
+        for scope in ["cdn/a", "cdn/b"] {
+            f.count(scope, "bytes", &[], 1);
+            f.gauge(scope, "load", &[], f64::from(i));
+        }
+        f.advance();
+        f.now += 1000;
+    }
+    f.count("cdn/b", "bytes", &[], 1);
+    f.gauge("cdn/b", "load", &[], 8.0);
+    assert_eq!(f.tick(0, sum, &mut bytes), Ok(0));
+    assert_eq!(bytes.only(), Some(17.0));
+    assert_eq!(f.tick(0, delta, &mut load), Ok(0));
+    assert_eq!(load.only(), Some(15.0));
+    f.now += 1000;
+    f.sweep();
+    assert_eq!(f.ring.series_count(), 2);
+    alloc::needs_no_memory(|| f.advance());
+    assert_eq!(f.tick(0, sum, &mut bytes), Ok(0));
+    assert_eq!(bytes.only(), Some(9.0));
+    assert_eq!(f.tick(0, delta, &mut load), Ok(0));
+    assert_eq!(load.only(), Some(8.0));
+}
+
+#[test]
+fn replaying_a_long_chain_under_allocation_refusal_is_local_to_its_view() {
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        for after in 0.. {
+            let _step = alloc::Step::new("window replay", "refused allocation", after);
+            let mut f = Fixture::roomy();
+            let (all, mut total) = f.view("metrics('cdn/**', 'bytes') | increase(12s) | sum");
+            let (other, mut single) = f.view("metrics('cdn/b', 'bytes') | increase(12s) | sum");
+            for i in 0..12 {
+                f.count("cdn/a", "bytes", &[], i + 1);
+                f.count("cdn/b", "bytes", &[], 1);
+                f.advance();
+                f.now += 1000;
+            }
+            // Replaying the late point grows one member's buffer. The other
+            // view only expires its first point and must not need a rebuild.
+            f.send(
+                f.now - 1500,
+                "cdn/a",
+                "bytes",
+                &[],
+                SeriesKind::DeltaCounterInt { window_ms: 1000 },
+                integer(10),
+            );
+            let (_, refused) = alloc::refuse(after, refusal, || f.advance());
+            assert_eq!(f.tick(0, other, &mut single), Ok(0));
+            assert_eq!(single.only(), Some(11.0));
+            let quality = f.tick(0, all, &mut total).unwrap();
+            assert_eq!(quality, if refused == 0 { 0 } else { LAGGED });
+            assert_eq!(total.only(), Some(98.0));
+            assert_eq!(f.tick(10_500, all, &mut total), Ok(0));
+            assert_eq!(total.only(), Some(13.0));
+            if refused == 0 {
+                assert!(after > 0);
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn delta_replaces_both_edges_then_drains_and_accepts_late_and_future_gauges() {
+    let mut f = Fixture::roomy();
+    let (id, mut reader) = f.view("metrics('cdn/**', 'load') | delta(6s) | sum | stale 9s");
+    for i in 0..30 {
+        f.gauge("cdn/a", "load", &[], f64::from(i * i));
+        if i > 6 {
+            alloc::needs_no_memory(|| f.advance());
+        }
+        assert_eq!(f.tick(0, id, &mut reader), Ok(0));
+        let first = (i - 5).max(0);
+        assert_eq!(reader.only(), Some(f64::from(i * i - first * first)));
+        f.now += 1000;
+    }
+    for (at, value) in [(f.now - 1500, 9.0), (f.now + 500, 1000.0)] {
+        f.send(
+            at,
+            "cdn/a",
+            "load",
+            &[],
+            SeriesKind::GaugeFloat,
+            gauge(value),
+        );
+    }
+    assert_eq!(f.tick(500, id, &mut reader), Ok(0));
+    assert_eq!(reader.only(), Some(375.0));
+    assert_eq!(f.tick(6000, id, &mut reader), Ok(0));
+    assert_eq!(reader.only().unwrap().to_bits(), 0);
+    assert_eq!(f.tick(3000, id, &mut reader), Ok(0));
+    assert!(reader.rows.is_empty());
 }
 
 #[test]

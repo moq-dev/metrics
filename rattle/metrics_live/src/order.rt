@@ -181,22 +181,83 @@ impl<K: Ord, V> Order<K, V> {
     }
 }
 
-impl Order<u64, u32> {
-    /// Reuse the search path when a value arrives for the first time.
-    pub fn increment(&mut self, key: u64) -> bool {
-        let path = self.path(&key);
-        let Some(place) = self.found(&path, &key) else { return self.insert_at(key, 1, path); };
-        let Some(count) = self.value_mut(place) else { return false; };
-        *count = count.saturating_add(1);
-        true
+/// The group only reads one extreme. Each position names a stable handle,
+/// and each handle indexes the inverse permutation in the very same array.
+/// The inactive suffix holds all free handles, including after a removal.
+#[derive(Copy, Clone, Drop)]
+struct Rank { key: u64, handle: u32, position: u32 }
+
+#[derive(Drop)]
+pub(crate) struct Extremes {
+    ranks: Vec<Rank>,
+    len: u32,
+    mask: u64,
+}
+
+impl Extremes {
+    pub(crate) fn new(maximum: bool) -> Extremes {
+        Extremes { ranks: Vec::new(), len: 0, mask: if maximum { u64::MAX } else { 0 } }
     }
 
-    pub fn decrement_or_remove(&mut self, key: u64) {
-        let path = self.path(&key);
-        let Some(place) = self.found(&path, &key) else { return; };
-        if let Some(count) = self.value_mut(place) {
-            if *count > 1 { *count = *count - 1; return; }
+    pub(crate) fn first(&self) -> Option<u64> {
+        if self.len == 0 { return None; }
+        Some(self.ranks.first()?.key ^ self.mask)
+    }
+
+    fn put(&mut self, at: u32, key: u64, handle: u32) {
+        if let Some(rank) = self.ranks.get_mut(at as usize) { rank.key = key; rank.handle = handle; }
+        if let Some(rank) = self.ranks.get_mut(handle as usize) { rank.position = at; }
+    }
+
+    /// Only the path through the changed key can be out of order.
+    fn repair(&mut self, mut at: u32, key: u64, handle: u32) {
+        for _ in 0..32 {
+            if at == 0 { break; }
+            let parent = (at - 1) / 2;
+            let Some(rank) = self.ranks.get(parent as usize).copied() else { break; };
+            if rank.key <= key { break; }
+            self.put(at, rank.key, rank.handle);
+            at = parent;
         }
-        self.unlink(place, path);
+        for _ in 0..32 {
+            let mut child = at.saturating_mul(2).saturating_add(1);
+            if child >= self.len { break; }
+            let Some(mut rank) = self.ranks.get(child as usize).copied() else { break; };
+            let right = child.saturating_add(1);
+            if right < self.len {
+                if let Some(other) = self.ranks.get(right as usize).copied() {
+                    if other.key < rank.key { child = right; rank = other; }
+                }
+            }
+            if key <= rank.key { break; }
+            self.put(at, rank.key, rank.handle);
+            at = child;
+        }
+        self.put(at, key, handle);
+    }
+
+    pub(crate) fn set(&mut self, old: Option<u32>, order: u64) -> Option<u32> {
+        let (at, handle) = match old {
+            Some(handle) => (self.ranks.get(handle as usize)?.position, handle),
+            None => {
+                let at = self.len;
+                if at as usize == self.ranks.len() {
+                    self.ranks.try_push(Rank { key: 0, handle: at, position: at }).ok()?;
+                }
+                self.len = at.checked_add(1)?;
+                (at, self.ranks.get(at as usize)?.handle)
+            }
+        };
+        self.repair(at, order ^ self.mask, handle);
+        Some(handle)
+    }
+
+    pub(crate) fn remove(&mut self, handle: u32) {
+        let Some(at) = self.ranks.get(handle as usize).map(|rank| rank.position) else { return; };
+        if at >= self.len { return; }
+        self.len = self.len.saturating_sub(1);
+        let Some(last) = self.ranks.get(self.len as usize).copied() else { return; };
+        self.put(self.len, 0, handle);
+        if at < self.len { self.repair(at, last.key, last.handle); }
     }
 }

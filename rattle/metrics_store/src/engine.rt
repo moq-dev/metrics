@@ -759,7 +759,7 @@ impl Engine {
     fn read(&mut self, ask: Ask<'_>, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<(Reader, u64), QueryError> {
         if self.is_halted || self.has_unread() { return Err(QueryError::Invalid); }
         let selector = ask.selector();
-        let mut reader = Reader::new(ask, range, RetentionHorizons::new(config, now_ms)?, &self.expired, now_ms)?;
+        let mut reader = Reader::new(self.readers.seeds, ask, range, RetentionHorizons::new(config, now_ms)?, &self.expired, now_ms)?;
         if let Some(boundary) = &mut self.boundary { boundary.promote(self.window.get()); }
         let token = self.window.idle().ok_or(QueryError::Invalid)?.seal();
         if let Some(flush) = &self.pending {
@@ -923,6 +923,27 @@ impl<'a> RangeReader<'a> {
     pub fn wants_whole(&self) -> bool { self.reader.wants_whole() }
     pub fn supply(&mut self, raw: &[u8]) -> Result<(), QueryError> { self.reader.supply(self.ask, raw) }
 
+    /// For a raw scan, size complete names instead of retaining the first
+    /// pass's payloads. Set before plan_reads. Keep the listing pinned until
+    /// begin_batch returns false. Any error invalidates the entire scan.
+    pub fn measure_batches(&mut self, limit: u64) -> Result<(), QueryError> {
+        if !matches!(self.ask, Ask::Scan(scan) if scan.is_raw()) { return Err(QueryError::Invalid); }
+        self.reader.measure_batches(limit)
+    }
+
+    /// After supplying the sizing pass, partition in metric and projected
+    /// label order. The caller names the label that represents the scope.
+    pub fn order_batches(&mut self, scope_key: &str) -> Result<(), QueryError> { self.reader.order_batches(scope_key) }
+
+    /// Supply wanted pages for this batch, then consume it before starting
+    /// another. Carry the evaluator's work and output budgets across calls.
+    pub fn begin_batch(&mut self) -> Result<bool, QueryError> { self.reader.begin_batch(self.ask) }
+
+    pub fn take_batch(&mut self) -> Result<RangeFrame, QueryError> {
+        let (found, resolution) = self.reader.take_batch()?;
+        Ok(range_frame(found, resolution, self.start_ms, self.until))
+    }
+
     pub fn catalog(self) -> Result<crate::gather::Catalog, QueryError> {
         if !self.ask.names_only() { return Err(QueryError::Invalid); }
         self.reader.catalog()
@@ -931,7 +952,11 @@ impl<'a> RangeReader<'a> {
     pub fn finish(self) -> Result<RangeFrame, QueryError> {
         if self.ask.names_only() { return Err(QueryError::Invalid); }
         let (found, resolution) = self.reader.finish()?;
-        let meta = RangeMeta { sequence: 0, resolution, handoff_ms: self.start_ms.max(found.last_ms.map_or(0, |ms| ms.saturating_add(1))), after: 0, until: self.until };
-        Ok(RangeFrame::new(meta, found.series, found.ids, found.events, found.quality))
+        Ok(range_frame(found, resolution, self.start_ms, self.until))
     }
+}
+
+fn range_frame(found: crate::gather::Gathering, resolution: metrics_block::Resolution, start_ms: u64, until: u64) -> RangeFrame {
+    let meta = RangeMeta { sequence: 0, resolution, handoff_ms: start_ms.max(found.last_ms.map_or(0, |ms| ms.saturating_add(1))), after: 0, until };
+    RangeFrame::new(meta, found.series, found.ids, found.events, found.quality)
 }

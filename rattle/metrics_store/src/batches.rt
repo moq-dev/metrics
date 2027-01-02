@@ -1,0 +1,72 @@
+//! A raw scan can size its matching series, then read only the pages for
+//! each ordered batch. The same reader holds the cut, indexes and page list.
+//! Nothing from the sizing pass retains buckets or point payloads.
+
+use metrics_query::QueryError;
+use crate::ask::of_store;
+use crate::gather::{Gather, MAX_ANSWER_BYTES};
+use crate::order::sort;
+use crate::reader::Work;
+
+#[derive(Drop)]
+pub(crate) struct Batches {
+    pub(crate) limit: u64,
+    // Initially (series, work, chunk within page), then sorted by batch
+    // and original page order so equal timestamps retain their write order.
+    pub(crate) chunks: Vec<(usize, usize, usize)>,
+    original: Vec<Work>,
+    next: usize,
+    started: bool,
+    cursor: usize,
+    pub(crate) measuring: bool,
+    pub(crate) open: bool,
+}
+
+impl Batches {
+    pub(crate) fn new(limit: u64) -> Batches {
+        Batches { limit: limit.min(MAX_ANSWER_BYTES), chunks: Vec::new(), original: Vec::new(), next: 0, started: false, cursor: 0, measuring: true, open: false }
+    }
+
+    pub(crate) fn plan(&mut self, gather: &mut Gather, work: &mut Vec<Work>, scope_key: &str) -> Result<(), QueryError> {
+        let batches = gather.partition(self.limit, scope_key)?;
+        for (id, _, _) in &mut self.chunks { *id = *batches.get(*id).ok_or(QueryError::Invalid)?; }
+        sort(&mut self.chunks).map_err(of_store)?;
+        self.original = std::mem::replace(work, Vec::new());
+        self.measuring = false;
+        Ok(())
+    }
+
+    /// Reuse the page reader. A page shared by several series of a batch is
+    /// requested only once. An empty scan still carries its quality marks.
+    pub(crate) fn begin(&mut self, work: &mut Vec<Work>) -> Result<bool, QueryError> {
+        if self.measuring || self.open { return Err(QueryError::Invalid); }
+        if self.next == self.chunks.len() && self.started { return Ok(false); }
+        self.open = true;
+        self.started = true;
+        self.cursor = self.next;
+        work.clear();
+        let mut previous = None;
+        let batch = self.chunks.get(self.next).map(|slot| slot.0);
+        for at in self.next..self.chunks.len() {
+            let (group, page, _) = *self.chunks.get(at).ok_or(QueryError::Invalid)?;
+            if Some(group) != batch { break; }
+            if previous != Some(page) {
+                let request = *self.original.get(page).ok_or(QueryError::Invalid)?;
+                work.try_push(request).map_err(|_| QueryError::Allocation)?;
+                previous = Some(page);
+            }
+            self.next = at.saturating_add(1);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn page(&mut self) -> Result<(usize, usize), QueryError> {
+        let from = self.cursor;
+        let page = self.chunks.get(from).ok_or(QueryError::Invalid)?.1;
+        for at in from..self.next {
+            if self.chunks.get(at).ok_or(QueryError::Invalid)?.1 != page { break; }
+            self.cursor = at.saturating_add(1);
+        }
+        Ok((from, self.cursor))
+    }
+}

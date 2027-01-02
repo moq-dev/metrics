@@ -35,7 +35,7 @@ struct Partition {
 }
 
 #[derive(Copy, Clone, Drop)]
-struct Work { block: usize, page: usize, is_known: bool }
+pub(crate) struct Work { block: usize, page: usize, is_known: bool }
 
 #[derive(Drop)]
 pub(crate) struct Reader {
@@ -54,6 +54,7 @@ pub(crate) struct Reader {
     pending: Table<(usize, Vec<u8>)>,
     resident_bytes: u64,
     work: Vec<Work>,
+    batches: Option<crate::batches::Batches>,
     next: usize,
     is_planned: bool,
     /// The coarsest tier of what is read.
@@ -79,7 +80,7 @@ impl Hull {
 }
 
 impl Reader {
-    pub(crate) fn new(ask: Ask<'_>, range: TimeRange, horizons: RetentionHorizons, records: &Table<Expired>, now: u64) -> Result<Reader, QueryError> {
+    pub(crate) fn new(seeds: metrics_core::SeededState, ask: Ask<'_>, range: TimeRange, horizons: RetentionHorizons, records: &Table<Expired>, now: u64) -> Result<Reader, QueryError> {
         let selector = ask.selector();
         let mut prefixes = Vec::new();
         let first = match selector { Some(selector) => partition(Some(tenant_of(selector.prefix()))).map_err(of_store)?, None => String::new() };
@@ -87,7 +88,7 @@ impl Reader {
         if selector.is_some() && ask.includes_root() { prefixes.try_push(partition(None).map_err(of_store)?).map_err(|_| QueryError::Allocation)?; }
         let mut reader = Reader {
             range, horizons, prefixes, places: Table::new(), partitions: Vec::new(), listed: Vec::new(), next_listed: 0, tiers: Vec::new(),
-            blocks: Vec::new(), pending: Table::new(), resident_bytes: 0, work: Vec::new(), next: 0, is_planned: false, resolution: Resolution::Raw, gather: Gather::new(),
+            blocks: Vec::new(), pending: Table::new(), resident_bytes: 0, batches: None, work: Vec::new(), next: 0, is_planned: false, resolution: Resolution::Raw, gather: Gather::new(seeds),
             has_counted: false, has_mismatched: false,
         };
         // Include records even for partitions without blocks. A scoped read
@@ -466,7 +467,7 @@ impl Reader {
     }
 
     fn read(&mut self, ask: Ask<'_>, raw: Option<&[u8]>) -> Result<(), QueryError> {
-        let Reader { blocks, work, next, gather, range, .. } = self;
+        let Reader { blocks, work, next, gather, range, batches, .. } = self;
         let work = *work.get(*next).ok_or(QueryError::Invalid)?;
         let block = blocks.get(work.block).ok_or(QueryError::Invalid)?;
         let raw = match raw { Some(raw) => raw, None => block.pages.get(work.page).ok_or(QueryError::Invalid)?.as_slice() };
@@ -478,7 +479,15 @@ impl Reader {
         let headers = index.page_headers(work.page).ok_or(QueryError::Invalid)?;
         let chunks = index.chunks(work.page, raw).map_err(of_block)?;
         let mut judge = Judge::new(ask, index);
-        for (header, chunk) in headers.iter().zip(&chunks) {
+        let (mut cursor, end) = match batches {
+            Some(batches) if !batches.measuring => batches.page()?,
+            _ => (0, 0),
+        };
+        for (at, (header, chunk)) in headers.iter().zip(&chunks).enumerate() {
+            if end != 0 {
+                if cursor == end || batches.as_ref().ok_or(QueryError::Invalid)?.chunks.get(cursor).map(|slot| slot.2) != Some(at) { continue; }
+                cursor = cursor.saturating_add(1);
+            }
             if !is_header_in(header, range) || judge.judge(header)? != Verdict::Counted { continue; }
             if ask.names_only() {
                 if chunk.timestamps().iter().any(|time| range.contains(*time)) || chunk.ends().iter().any(|time| range.contains(*time)) {
@@ -489,19 +498,52 @@ impl Reader {
             let mut labels = Vec::new();
             for label in &header.key.labels { labels.try_push((judge.text(label.key)?, judge.text(label.value)?, label.is_folded)).map_err(|_| QueryError::Allocation)?; }
             let name = Name { scope: judge.text(header.key.scope)?, class: header.key.class, metric: judge.text(header.key.metric)?, labels: &labels };
+            if let Some(batches) = batches {
+                if batches.measuring { gather.measure(&name, chunk, range, *next, at, batches)?; continue; }
+            }
             gather.take_chunk(&name, chunk, range)?;
         }
+        if cursor != end { return Err(QueryError::Invalid); }
         Ok(())
     }
 
+    pub(crate) fn measure_batches(&mut self, limit: u64) -> Result<(), QueryError> {
+        if limit == 0 || self.batches.is_some() || self.is_planned { return Err(QueryError::Invalid); }
+        self.batches = Some(crate::batches::Batches::new(limit));
+        Ok(())
+    }
+
+    pub(crate) fn order_batches(&mut self, scope_key: &str) -> Result<(), QueryError> {
+        let batches = self.batches.as_mut().ok_or(QueryError::Invalid)?;
+        if !self.is_planned || !batches.measuring || self.next != self.work.len() { return Err(QueryError::Invalid); }
+        batches.plan(&mut self.gather, &mut self.work, scope_key)?;
+        self.next = 0;
+        Ok(())
+    }
+
+    pub(crate) fn begin_batch(&mut self, ask: Ask<'_>) -> Result<bool, QueryError> {
+        let batches = self.batches.as_mut().ok_or(QueryError::Invalid)?;
+        if !batches.begin(&mut self.work)? { return Ok(false); }
+        self.next = 0;
+        self.read_ring(ask)?;
+        Ok(true)
+    }
+
+    pub(crate) fn take_batch(&mut self) -> Result<(Gathering, Resolution), QueryError> {
+        let batches = self.batches.as_mut().ok_or(QueryError::Invalid)?;
+        if !batches.open || self.next != self.work.len() { return Err(QueryError::Invalid); }
+        batches.open = false;
+        Ok((self.gather.take_batch()?, self.resolution))
+    }
+
     pub(crate) fn catalog(self) -> Result<crate::gather::Catalog, QueryError> {
-        if !self.is_planned || self.next < self.work.len() { return Err(QueryError::Invalid); }
+        if self.batches.is_some() || !self.is_planned || self.next < self.work.len() { return Err(QueryError::Invalid); }
         self.gather.catalog()
     }
 
     /// The answer, once every page was read, and the coarsest tier that is in it.
     pub(crate) fn finish(self) -> Result<(Gathering, Resolution), QueryError> {
-        if !self.is_planned || self.next < self.work.len() { return Err(QueryError::Invalid); }
+        if self.batches.is_some() || !self.is_planned || self.next < self.work.len() { return Err(QueryError::Invalid); }
         let resolution = self.resolution;
         Ok((self.gather.finish()?, resolution))
     }

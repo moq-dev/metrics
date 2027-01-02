@@ -704,3 +704,27 @@ fn records_answers_for_wasm32() {
     }
     parity.write();
 }
+
+#[test]
+fn prepared_globs_match_the_scalar_automaton_for_labels_and_descendants() {
+    for n in 0..625 {
+        let pattern: String = (0..4)
+            .map(|i| ['*', '?', '/', 'a', '🌍'][(n / 5usize.pow(i)) % 5])
+            .collect();
+        for prefix in [0, 59, 60, 61] {
+            let head = "a".repeat(prefix);
+            let source = format!("{head}{pattern}");
+            let glob = metrics_query::Glob::new(&source).unwrap();
+            for tail in ["a", "🌍", "aa", "a/", "🌍/🌍", "a/a/a"] {
+                let value = format!("{head}{tail}");
+                for descendant in [false, true] {
+                    assert_eq!(
+                        glob.matches(&value, descendant),
+                        metrics_query::glob(&source, &value, descendant),
+                        "{source} {value} {descendant}"
+                    );
+                }
+            }
+        }
+    }
+}

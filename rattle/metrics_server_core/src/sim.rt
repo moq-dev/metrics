@@ -87,6 +87,16 @@ impl Server {
     pub fn block_count(&self) -> usize { self.objects.len() }
     pub fn reader_count(&self) -> usize { self.engine.store().reader_count() }
 
+    /// Differential oracle for the in-memory test harness. Use the original
+    /// live queue and a full keyframe at every step on the same store.
+    pub fn reference(&mut self, bytes: &[u8]) -> Result<String, QueryError> {
+        let request = parse(bytes).map_err(|_| QueryError::Invalid)?.ok_or(QueryError::Invalid)?;
+        let Ok((Route::Query, principal)) = route(&request, &self.auth, None)? else { return Err(QueryError::Unauthorized); };
+        let question = Question::new(&Asked::parse(request.body)?, principal.grant(), self.engine.now_ms())?;
+        let frame = history(self.engine.open(&question)?, &mut self.objects)?;
+        crate::answer::reference(&question, frame, &self.engine.seeds())
+    }
+
     /// All bytes of the response to the first request of a connection. Nothing if some of it is still to come.
     pub fn respond(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>, QueryError> {
         let (response, keeps) = match parse(bytes) {

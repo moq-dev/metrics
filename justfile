@@ -197,3 +197,33 @@ bench-promql:
     rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_promql "$out/src/lib.rs" --out-dir "$out"
     rustc --edition=2024 -C opt-level=3 tests/bench/promql.rs --extern "metrics_promql=$out/libmetrics_promql.rlib" -o "$out/bench"
     "$out/bench"
+
+# Frozen native query, from the simulator's flushed blocks through the complete HTTP response.
+bench-range:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=.tmp/bench-range
+    for crate in metrics_wire metrics_server_core; do
+        snek fetch "$crate"
+        snek rs emit "$crate" --out "$out/$crate"
+        if [[ $crate == metrics_server_core ]]; then
+            # Time the proven answer function separately from the store and HTTP wrapper.
+            # Instrument only the disposable Rust benchmark build.
+            dir=$out/$crate
+            line=$(awk '$2 == "metrics_server_core::answer::answer" {print $1}' "$dir/mir.map")
+            [[ $line =~ ^[0-9]+$ ]]
+            awk -v line="$line" '
+                { print }
+                NR == line {
+                    if ($0 !~ /[{]$/) exit 1
+                    print "struct Timer(std::time::Instant);"
+                    print "impl Drop for Timer { fn drop(&mut self) { eprintln!(\"answer + JSON {:?}\", self.0.elapsed()); } }"
+                    print "let _timer = Timer(std::time::Instant::now());"
+                }
+            ' "$dir/mir.rs" > "$dir/timed.rs"
+            mv "$dir/timed.rs" "$dir/mir.rs"
+        fi
+        rustc --edition=2024 -C opt-level=3 --crate-type=lib --crate-name "$crate" "$out/$crate/lib.rs" --out-dir "$out"
+    done
+    rustc --edition=2024 -C opt-level=3 tests/bench/range.rs --extern "metrics_wire=$out/libmetrics_wire.rlib" --extern "metrics_server_core=$out/libmetrics_server_core.rlib" -o "$out/bench"
+    "$out/bench"

@@ -7,7 +7,7 @@ use metrics_live::group::{GroupName, GroupValue};
 use metrics_query::{GroupKey, QueryError, QueryKind};
 use metrics_serve::feed::Backlog;
 use metrics_store::RangeFrame;
-use crate::evaluate::{Kind, Row, evaluate};
+use crate::evaluate::{Kind, Row, Rows, MAX_VISITS, evaluate};
 use crate::question::{Question, method};
 use crate::text::{push, push_bool, push_float, push_hex, push_number, push_text};
 
@@ -156,13 +156,28 @@ fn push_event(out: &mut String, event: &Event) -> Result<(), QueryError> {
 
 /// Evaluates the question over what the store found for its range.
 pub fn answer(question: &Question, frame: RangeFrame, seeds: &SeededState) -> Result<String, QueryError> {
+    if method(&question.plan).is_none() { return render(question, &frame, None); }
+    if (frame.series().len() as u64).saturating_mul(question.steps) > MAX_VISITS { return Err(QueryError::Limit); }
+    if let Some(rows) = crate::columns::numeric(question, &frame)? { return render(question, &frame, Some(rows)); }
+    let mut columns = Backlog::range(frame)?;
+    let rows = evaluate(question, &mut columns, seeds, false)?;
+    render(question, columns.frame(), rows)
+}
+
+pub(crate) fn reference(question: &Question, frame: RangeFrame, seeds: &SeededState) -> Result<String, QueryError> {
     let mut backlog = Backlog::new(frame, seeds.prefix(8, ""))?;
-    let rows = evaluate(question, &mut backlog, seeds)?;
-    let frame = backlog.frame();
+    let rows = evaluate(question, &mut backlog, seeds, true)?;
+    render(question, backlog.frame(), rows)
+}
+
+fn render(question: &Question, frame: &RangeFrame, rows: Option<Rows>) -> Result<String, QueryError> {
     let mut out = String::new();
-    // Larger than any JSON literal appended here. Variable text goes in one character at a
-    // time, so capacity always doubles from a power of two and never passes MAX_ANSWER.
-    out.try_reserve(32).map_err(|_| QueryError::Allocation)?;
+    // Typical millisecond timestamp, punctuation and a short value. Every append still checks the cap.
+    let mut estimate = question.track().len().max(64);
+    if let Some(rows) = &rows {
+        for row in &rows.rows { estimate = estimate.saturating_add(row.points.len().saturating_mul(20)); }
+    }
+    crate::text::reserve(&mut out, estimate)?;
     push(&mut out, "{\"track\":")?;
     push_text(&mut out, question.track())?;
     push(&mut out, ",\"start_ms\":")?;

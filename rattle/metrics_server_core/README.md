@@ -40,7 +40,7 @@ Whatever two readers of HTTP could take for different requests is refused: bodie
 }
 ```
 
-- `track` is the name of the plan as a [MoQ track](../metrics_serve/README.md). It is the same for everyone who asks the same, and has no range in it. The values come from the view that such a track has.
+- `track` is the name of the plan as a [MoQ track](../metrics_serve/README.md). It is the same for everyone who asks the same, and has no range in it. The values follow the same rules as the live track. Numeric sums, averages and counts can slide directly over ordered columns. Plans that need admission, ranking or bucket state use the live evaluator and track changes in visible groups.
 - `resolution_ms` is the width of the coarsest blocks that were read, and 1 for raw ones and the window. Once the raw blocks are gone, only steps of whole minutes or hours have an answer, and a `rate` or `increase` also needs such a window. All else is refused as `resolution_unavailable`.
 - Steps that a rollup could answer have what came before the step, but not what is at that very millisecond. It is in the next step, since a bucket ends right before the next one begins. So an answer is the same before and after its samples are rolled up. All other steps, and the live track, have that millisecond too.
 - `quality` says what may be missing or folded, at the scope where it is. Trouble at scopes that the plan doesn't have isn't in it.
@@ -95,7 +95,7 @@ Every 10 seconds the numbers of `/health` go into the same store as `server.*` a
 | Nothing in `src` panics, runs forever or has undefined behavior, for any settings, credentials, requests and stored data. No failed allocation aborts. | **Proven** by Rattle for the MIR of [src](src). [Allows.antt](specs/Allows.antt) allows nothing but fallible allocations, for named functions. |
 | Only a credential with `subscribe` gets to queries, only one with `push` to ingest, and only the role `system` to `/health`. | **Proven** for `authorize`. That each route asks for the right one is **tested**. |
 | A fresh table was checked less than one second ago by boot time. | **Proven** for `fresh`. |
-| A plan has only scopes of its sender's grant, and an answer with values only counts series of both. | **Proven** in [metrics_query](../metrics_query/README.md) for the plan, and in [metrics_serve](../metrics_serve/README.md) for each series that its view counts. That the store gives no event of another scope is **tested**. |
+| A plan has only scopes of its sender's grant, and an answer with values only counts series of both. | **Proven** in [metrics_query](../metrics_query/README.md) for the plan, and in [metrics_serve](../metrics_serve/README.md) for each series that its view counts, and required by [column admission](src/columns.rt) for each series entering the direct fold. That the store gives no event of another scope is **tested**. |
 | While the clock is in doubt nothing is admitted, and `resume` needs agreement with the old clock or a candidate after at least three readings with retention frozen. | **Proven** for `admit`, `prepare`, `observe`, `is_steady` and `resume`. That all is stored before is **tested**. |
 | Retention requires an open gate and an unfrozen clock. | **Proven** for `retention_time`. The latch stays set across `observe` and `resume`. A two-year wall step and a confirmed two-year pause are **tested** against stored blocks. |
 | Default Landlock policy always handles both TCP rights. | **Proven** for `landlock`. ABI masks and opt-in are **tested** for versions 0–7. |

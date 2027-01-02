@@ -72,10 +72,92 @@ impl PredicateOp {
     }
 }
 
+/// Glob prepared once for a repeated scan. A bit is a reachable prefix
+/// length. After merging adjacent stars, one epsilon step closes the row.
+/// Longer patterns use the scalar row, decoded once as well.
+#[derive(Drop)]
+pub struct Glob {
+    tokens: Vec<char>,
+    stars: u64,
+    any: u64,
+    slash: u64,
+    end: u64,
+    literals: Vec<(char, u64)>,
+}
+
+impl Glob {
+    pub fn new(pattern: &str) -> Result<Glob, QueryError> {
+        let mut out = Glob { tokens: Vec::new(), stars: 0, any: 0, slash: 0, end: 1, literals: Vec::new() };
+        let mut width = 0usize;
+        for ch in pattern.chars() {
+            width = width.saturating_add(1);
+            if width > MAX_TEXT_BYTES { return Err(QueryError::Limit); }
+            if ch == '*' && out.tokens.last() == Some(&'*') { continue; }
+            out.tokens.try_push(ch).map_err(|_| QueryError::Allocation)?;
+            let bit = out.end;
+            out.end = bit << 1;
+            if out.end == 0 { continue; }
+            if ch == '*' { out.stars |= bit; }
+            else if ch == '?' { out.any |= bit; }
+            else {
+                if ch == '/' { out.slash |= bit; }
+                if let Some(at) = out.literals.iter().position(|pair| pair.0 == ch) {
+                    out.literals.get_mut(at).ok_or(QueryError::Invalid)?.1 |= bit;
+                }
+                else { out.literals.try_push((ch, bit)).map_err(|_| QueryError::Allocation)?; }
+            }
+        }
+        Ok(out)
+    }
+
+    /// For descendants the empty path denotes the root, as in
+    /// PredicateOp::matches_descendant. The scalar glob alone tests a
+    /// literal slash boundary and does not implement that scope rule.
+    pub fn matches(&self, value: &str, descendant: bool) -> bool {
+        if descendant && value.is_empty() { return true; }
+        if self.end == 0 { return self.long(value, descendant); }
+        let mut active = 1 | ((self.stars & 1) << 1);
+        for ch in value.chars() {
+            let mut literal = 0u64;
+            for (key, mask) in &self.literals { if *key == ch { literal = *mask; break; } }
+            let next = (active & self.stars) | ((active & (literal | self.any)) << 1);
+            if next == 0 { return false; }
+            active = next | ((next & self.stars) << 1);
+        }
+        if !descendant { return active & self.end != 0; }
+        let before_last = (self.end >> 1).saturating_sub(1);
+        active & (self.stars | ((self.any | self.slash) & before_last)) != 0
+    }
+
+    fn long(&self, value: &str, descendant: bool) -> bool {
+        let mut row = [false; MAX_TEXT_BYTES + 1];
+        row[0] = true;
+        row[1] = self.tokens.first() == Some(&'*');
+        for ch in value.chars() {
+            let mut diagonal = row[0];
+            row[0] = false;
+            let mut left = false;
+            for (token, cell) in self.tokens.iter().zip(row.iter_mut().skip(1)) {
+                let above = *cell;
+                *cell = if *token == '*' { above || left } else { diagonal && (*token == '?' || *token == ch) };
+                left = *cell;
+                diagonal = above;
+            }
+        }
+        if !descendant { return row.get(self.tokens.len()).copied().unwrap_or(false); }
+        for (at, token) in self.tokens.iter().enumerate() {
+            let next = at.saturating_add(1);
+            if *token == '*' && row.get(next).copied().unwrap_or(false) { return true; }
+            if matches!(*token, '/' | '?') && next < self.tokens.len() && row.get(at).copied().unwrap_or(false) { return true; }
+        }
+        false
+    }
+}
+
 // One row of the glob automaton. At column j, the first j pattern characters
 // match the text consumed so far. A star can consume nothing or one more
 // character. '?' consumes one Unicode scalar. No recursion or backtracking.
-fn glob(pattern: &str, value: &str, descendant: bool) -> bool {
+pub fn glob(pattern: &str, value: &str, descendant: bool) -> bool {
     let mut row = [false; MAX_TEXT_BYTES + 1];
     row[0] = true;
     let mut width = 0usize;
@@ -271,16 +353,45 @@ impl AuthorizedPlan {
     }
 }
 
+/// Store pushdown runs the same conjunction on many ring and footer keys.
+/// Own the predicates and their compiled state together to keep them aligned.
+#[derive(Drop)]
+pub struct Predicates { items: Vec<LabelPredicate>, globs: Vec<(usize, Glob)> }
+
+impl Predicates {
+    pub fn new(items: Vec<LabelPredicate>) -> Result<Predicates, QueryError> {
+        let mut globs = Vec::new();
+        for (at, predicate) in items.iter().enumerate() {
+            if let PredicateOp::Glob(pattern) = &predicate.op {
+                globs.try_push((at, Glob::new(pattern)?)).map_err(|_| QueryError::Allocation)?;
+            }
+        }
+        Ok(Predicates { items, globs })
+    }
+
+    pub fn items(&self) -> &[LabelPredicate] { &self.items }
+    pub fn matches(&self, labels: &[(&str, &str)]) -> bool { test_labels(&self.items, labels, &self.globs) }
+}
+
 /// Whether the labels of one series or event meet every predicate. A missing key never does, even for `!=`.
-pub fn matches_labels(predicates: &[LabelPredicate], labels: &[(&str, &str)]) -> bool {
+pub fn matches_labels(predicates: &[LabelPredicate], labels: &[(&str, &str)]) -> bool { test_labels(predicates, labels, &[]) }
+
+fn test_labels(predicates: &[LabelPredicate], labels: &[(&str, &str)], globs: &[(usize, Glob)]) -> bool {
     if labels.len() > MAX_LABELS { return false; }
-    for predicate in predicates {
+    let mut next = 0usize;
+    for (at, predicate) in predicates.iter().enumerate() {
         let mut found = false;
         for (key, value) in labels {
-            if *key == predicate.key.as_str() {
-                if found || !valid_text(value, MAX_TEXT_BYTES) || !predicate.op.matches(value) { return false; }
-                found = true;
+            if *key != predicate.key.as_str() { continue; }
+            if found || !valid_text(value, MAX_TEXT_BYTES) { return false; }
+            match globs.get(next) {
+                Some((index, glob)) if *index == at => {
+                    if !glob.matches(value, false) { return false; }
+                    next = next.saturating_add(1);
+                }
+                _ => if !predicate.op.matches(value) { return false; },
             }
+            found = true;
         }
         if !found { return false; }
     }

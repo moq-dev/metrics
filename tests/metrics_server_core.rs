@@ -205,6 +205,8 @@ fn ask(server: &mut Server, query: &str, start_ms: u64, end_ms: Option<u64>) -> 
         &asked(query, start_ms, end_ms),
     );
     assert_eq!(status, 200, "{query}: {body}");
+    let bytes = request("POST", "/v1/query", "root", &asked(query, start_ms, end_ms));
+    assert_eq!(body, server.reference(&bytes).unwrap(), "{query}");
     assert_eq!(server.reader_count(), 0);
     Json::parse(&body)
 }
@@ -475,6 +477,101 @@ fn every_answer_is_that_of_a_plain_list() {
             assert_eq!(got, want, "{query} from {start} to {end}");
         }
     });
+}
+
+/// Compare every byte with live keyframes, including gaps after an end,
+/// ties in the ranking, and a histogram spanning the block/ring boundary.
+#[test]
+fn range_columns_agree_with_live_membership_and_buckets() {
+    cases("range_columns", 12, |rng| {
+        let mut server = server(SETTINGS);
+        for tick in 0..18 {
+            let ts = NOW + tick * SECOND;
+            assert_eq!(server.observe(ts, tick * SECOND), Gate::Open);
+            let mut frame = Frame::new(tick + 1);
+            for region in ["eu", "us", "ap"] {
+                if tick > 0 && rng.one_in(5) {
+                    frame.put(
+                        ts,
+                        "a",
+                        "hits",
+                        region,
+                        wire::SeriesKind::UntypedEndOfSeries,
+                        None,
+                        wire::SampleValue::EndOfSeries,
+                    );
+                } else {
+                    frame.delta(ts, "a", "hits", region, rng.below(3));
+                }
+                let mut hist = wire::ExpHistogram::new(
+                    wire::Scale::new(3).unwrap(),
+                    wire::BucketLimit::new(160).unwrap(),
+                );
+                hist.observe(wire::Finite::new(rng.below(16) as f64).unwrap(), 1)
+                    .unwrap();
+                frame.put(
+                    ts,
+                    "a",
+                    "delay",
+                    region,
+                    wire::SeriesKind::DeltaHistogram { window_ms: SECOND },
+                    None,
+                    wire::SampleValue::Histogram(hist),
+                );
+            }
+            server.push(7, "", &frame.encode()).unwrap();
+            if tick == 8 {
+                server.flush().unwrap();
+            }
+        }
+        for (metric, fold) in [
+            ("hits", "sum"),
+            ("hits", "sum by (region) | topk(2, value)"),
+            ("delay", "histogram_quantile(0.95) by (region)"),
+        ] {
+            let query =
+                format!("metrics('a', '{metric}') | increase(3s) | {fold} | every 1s | stale 4s");
+            let start = NOW + rng.below(2) * SECOND;
+            ask(&mut server, &query, start, Some(NOW + 18 * SECOND));
+        }
+    });
+}
+
+/// The two unit increments must round together, even across the silent
+/// interval. Rounding the first series before the sum loses one of them.
+#[test]
+fn returning_series_rejoin_long_windows_before_rounding() {
+    let mut server = server(SETTINGS);
+    let big = (1u64 << 53) as f64;
+    for (tick, region, value) in [
+        (0, "eu", big),
+        (1, "eu", 1.0),
+        (3, "us", 1.0),
+        (4, "eu", 0.0),
+    ] {
+        let ts = NOW + tick * SECOND;
+        assert_eq!(server.observe(ts, tick * SECOND), Gate::Open);
+        let mut frame = Frame::new(tick + 1);
+        frame.put(
+            ts,
+            "a",
+            "hits",
+            region,
+            wire::SeriesKind::DeltaCounterFloat { window_ms: SECOND },
+            None,
+            wire::SampleValue::Counter(wire::CounterValue::Float(
+                wire::NonNegativeFinite::new(value).unwrap(),
+            )),
+        );
+        server.push(7, "", &frame.encode()).unwrap();
+        if tick == 1 {
+            server.flush().unwrap();
+        }
+    }
+    let query = "metrics('a', 'hits') | increase(5m) | sum | every 1s | stale 2s";
+    let got = rows(&ask(&mut server, query, NOW, Some(NOW + 5 * SECOND)));
+    assert_eq!(got[&(NOW + 3 * SECOND)][""], Some(1.0));
+    assert_eq!(got[&(NOW + 4 * SECOND)][""], Some(big + 2.0));
 }
 
 #[test]
@@ -1645,35 +1742,40 @@ fn an_answer_without_memory_is_none_and_holds_nothing() {
         server.push(1, "", &frame.encode()).unwrap();
         server
     };
-    let query = "metrics('a', 'hits') | increase(1s) | sum by (region) | every 100ms";
-    let bytes = request(
-        "POST",
-        "/v1/query",
-        "root",
-        &asked(query, NOW, Some(NOW + 200)),
-    );
-    let clean = start().respond(&bytes).unwrap().unwrap();
-    assert_eq!(read(&clean).0, 200);
-    let mut server = start();
-    let before = alloc::allocations();
-    server.respond(&bytes).unwrap();
-    let count = alloc::allocations() - before;
-    assert!(count > 100);
-    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
-        for after in 0..count {
-            let _step = alloc::Step::new("respond", "refused allocation", after);
-            alloc::leaks_nothing(|| {
-                let mut server = start();
-                let (result, refused) = alloc::refuse(after, refusal, || server.respond(&bytes));
-                assert!(refused > 0);
-                if let Ok(answer) = result {
-                    let (status, body) = read(&answer.unwrap());
-                    // Without memory nobody is known, which refuses.
-                    assert!([401, 503].contains(&status), "{status} {body}");
-                }
-                assert_eq!(server.reader_count(), 0);
-                assert!(server.respond(&bytes).unwrap().unwrap() == clean);
-            });
+    for query in [
+        "metrics('a', 'hits') | increase(1s) | sum by (region) | every 100ms",
+        "metrics('a', 'hits') | rate(5m) | sum | every 100ms",
+    ] {
+        let bytes = request(
+            "POST",
+            "/v1/query",
+            "root",
+            &asked(query, NOW, Some(NOW + 200)),
+        );
+        let clean = start().respond(&bytes).unwrap().unwrap();
+        assert_eq!(read(&clean).0, 200);
+        let mut server = start();
+        let before = alloc::allocations();
+        server.respond(&bytes).unwrap();
+        let count = alloc::allocations() - before;
+        assert!(count > 100);
+        for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+            for after in 0..count {
+                let _step = alloc::Step::new("respond", "refused allocation", after);
+                alloc::leaks_nothing(|| {
+                    let mut server = start();
+                    let (result, refused) =
+                        alloc::refuse(after, refusal, || server.respond(&bytes));
+                    assert!(refused > 0);
+                    if let Ok(answer) = result {
+                        let (status, body) = read(&answer.unwrap());
+                        // Without memory nobody is known, which refuses.
+                        assert!([401, 503].contains(&status), "{status} {body}");
+                    }
+                    assert_eq!(server.reader_count(), 0);
+                    assert!(server.respond(&bytes).unwrap().unwrap() == clean);
+                });
+            }
         }
     }
 }

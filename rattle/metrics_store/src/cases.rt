@@ -301,3 +301,78 @@ pub fn same_window(left: &Engine, right: &Engine) -> bool {
     }
     true
 }
+
+fn send_pair(engine: &mut Engine, batch_id: u64) -> Result<(), QueryError> {
+    let ts = NOW_MS.saturating_add(batch_id);
+    let mut batch = Batch::new(RunId::new(9).map_err(of_wire).map_err(of_store)?, batch_id);
+    for scope in ["tenant/b", "tenant/a", "other"] {
+        let sample = MetricSample::new_typed(ts, scope, "hits", Labels::empty(), SeriesKind::DeltaCounterInt { window_ms: 1000 }, None,
+            SampleValue::Counter(CounterValue::Integer(batch_id))).map_err(of_wire).map_err(of_store)?;
+        batch.push_sample(sample).map_err(of_wire).map_err(of_store)?;
+    }
+    let gauge = MetricSample::new_typed(ts, "tenant/a", "hits", Labels::empty(), SeriesKind::GaugeInt, None,
+        SampleValue::Gauge(metrics_wire::GaugeValue::Integer(9))).map_err(of_wire).map_err(of_store)?;
+    batch.push_sample(gauge).map_err(of_wire).map_err(of_store)?;
+    let source = FrameSource::new(7, Grant::root(), PrincipalRole::System, Labels::empty()).encode().map_err(of_store)?;
+    let mut envelope = Envelope::new(&source).map_err(of_store)?;
+    envelope.push_frame(&batch.encode().map_err(of_wire).map_err(of_store)?).map_err(of_store)?;
+    engine.admit(ts, &envelope).map_err(of_store)?;
+    engine.apply(ts, &envelope).map_err(of_store)
+}
+
+fn pages(reader: &mut crate::engine::RangeReader<'_>, objects: &mut MockStore) -> Result<(), QueryError> {
+    for _ in 0..objects.len() {
+        let Some((key, page)) = reader.wants_page() else { break; };
+        let mut input = Fetch::pages(key, page, reader.wants_whole(), reader.page_range()).map_err(of_store)?;
+        input.mock(objects).map_err(of_store)?;
+        reader.supply(input.stored(page).map_err(of_store)?)?;
+    }
+    Ok(())
+}
+
+/// A shared page, a live suffix, an unrelated tenant, and a write after
+/// the cut. The cap fits both kinds of one name, each 64 + 12 + 128.
+pub fn batch_case(limit: u64, points: usize) -> Result<bool, QueryError> {
+    let mut engine = small_engine().map_err(of_store)?;
+    let mut objects = MockStore::new().map_err(of_store)?;
+    let mut journal = Journal::new();
+    send_pair(&mut engine, 1)?;
+    flush(&mut journal, &mut engine, &mut objects, NOW_MS + 1).map_err(of_store)?;
+    send_pair(&mut engine, 2)?;
+    let grant = Grant::parse("tenant").map_err(QueryError::from_core)?;
+    let selector = ScopeSelector::new(ScopeKind::Recursive, "tenant").map_err(QueryError::from_core)?;
+    let scan = RawScan::new(grant, Some(selector), None, Vec::new(), 1, 1, RawOperator::Raw)?;
+    let range = TimeRange::closed(NOW_MS, NOW_MS + 4).ok_or(QueryError::Invalid)?;
+    let mut reader = engine.scan_reader(&scan, range, CompactConfig::new(), NOW_MS + 2)?;
+    reader.restrict(3, points);
+    reader.measure_batches(limit)?;
+    send_pair(&mut engine, 3)?;
+    for key in objects.list(reader.prefix(0).ok_or(QueryError::Invalid)?, None).map_err(of_store)? {
+        reader.offer(key.as_str())?;
+    }
+    reader.offered()?;
+    for _ in 0..objects.len() {
+        let Some(key) = reader.wants_block() else { break; };
+        let mut input = Fetch::tail(key).map_err(of_store)?;
+        input.mock(&mut objects).map_err(of_store)?;
+        reader.add_block_tail(input.bytes(), input.total())?;
+    }
+    if !reader.plan_reads()? { return Ok(false); }
+    pages(&mut reader, &mut objects)?;
+    reader.order_batches("moq_scope")?;
+    for scope in ["tenant/a", "tenant/b"] {
+        if !reader.begin_batch()? { return Ok(false); }
+        pages(&mut reader, &mut objects)?;
+        let frame = reader.take_batch()?;
+        let count = if scope == "tenant/a" { 2 } else { 1 };
+        if frame.series_count() != count { return Ok(false); }
+        let mut counters = 0usize;
+        for index in 0..count {
+            if frame.series_scope(index) != Some(scope) || frame.point_count(index) != Some(2) { return Ok(false); }
+            if frame.point_integer(index, 0) == Some(1) && frame.point_integer(index, 1) == Some(2) { counters = counters.saturating_add(1); }
+            else if frame.point_signed(index, 0) != Some(9) || frame.point_signed(index, 1) != Some(9) { return Ok(false); }
+        }
+        if counters != 1 { return Ok(false); }
+    }
+    Ok(!reader.begin_batch()?)
+}

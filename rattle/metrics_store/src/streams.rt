@@ -6,7 +6,7 @@
 
 use metrics_block::{BlockHash, Resolution};
 use metrics_compact::set::BlockSet;
-use metrics_core::TimeRange;
+use metrics_core::{SeededState, TimeRange};
 use metrics_live::{Engine as LiveEngine, LiveConfig, TailFrame, ViewId};
 use metrics_query::{AuthorizedPlan, QueryError};
 use metrics_ring::{CollectorTime, HashSeed, HotRing};
@@ -56,7 +56,7 @@ struct Stream {
 }
 
 #[derive(Drop)]
-pub(crate) struct Readers { leases: ReaderLeases, live: LiveEngine, streams: Vec<Option<Stream>>, generation: u32 }
+pub(crate) struct Readers { pub(crate) seeds: SeededState, leases: ReaderLeases, live: LiveEngine, streams: Vec<Option<Stream>>, generation: u32 }
 
 fn ask_of<'a>(asked: &'a Asked, live: &'a LiveEngine) -> Result<Ask<'a>, QueryError> {
     Ok(match asked { Asked::Plan(plan) => Ask::Plan(plan), Asked::Scan(scan) => Ask::Scan(scan), Asked::Followed(view) => Ask::Plan(live.plan(*view).ok_or(QueryError::Invalid)?) })
@@ -78,7 +78,7 @@ fn remembered(all: &[(BlockHash, u64)], since_ms: u64) -> Result<Table<u64>, Que
 
 impl Readers {
     pub(crate) fn new(ring: &HotRing, seed: HashSeed) -> Result<Readers, QueryError> {
-        Ok(Readers { leases: ReaderLeases::new(MAX_LEASES)?, live: LiveEngine::new(ring, LiveConfig::new(), seed)?, streams: Vec::new(), generation: 0 })
+        Ok(Readers { seeds: SeededState::new(seed), leases: ReaderLeases::new(MAX_LEASES)?, live: LiveEngine::new(ring, LiveConfig::new(), seed)?, streams: Vec::new(), generation: 0 })
     }
 
     pub(crate) fn leases(&self) -> &ReaderLeases { &self.leases }
@@ -252,7 +252,7 @@ impl Readers {
             if !live.is_due(view) { return Ok(None); }
             stream.waiting = Some(live.tail_frame(view)?);
         }
-        let frame = stream.build(Ask::Plan(live.plan(view).ok_or(QueryError::Invalid)?), now.unix_ms().saturating_sub(window_ms))?;
+        let frame = stream.build(self.seeds, Ask::Plan(live.plan(view).ok_or(QueryError::Invalid)?), now.unix_ms().saturating_sub(window_ms))?;
         stream.waiting = None;
         Ok(frame)
     }
@@ -260,9 +260,9 @@ impl Readers {
 
 impl Stream {
     /// Makes a frame of what waits. Nothing is noted before nothing can fail any more.
-    fn build(&mut self, ask: Ask<'_>, since_ms: u64) -> Result<Option<RangeFrame>, QueryError> {
+    fn build(&mut self, seeds: SeededState, ask: Ask<'_>, since_ms: u64) -> Result<Option<RangeFrame>, QueryError> {
         let Some(tail) = &self.waiting else { return Err(QueryError::Invalid); };
-        let mut gather = Gather::new();
+        let mut gather = Gather::new(seeds);
         gather.take_tail(ask, tail, self.from_ms, &self.delivered)?;
         let Gathering { series, ids, events, quality, seen, last_ms } = gather.finish()?;
         if series.is_empty() && events.is_empty() && quality.is_empty() { return Ok(None); }

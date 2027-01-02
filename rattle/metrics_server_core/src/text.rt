@@ -10,8 +10,20 @@ const MAX_WHOLE: u64 = 1 << 53;
 pub const MAX_ANSWER: usize = 64 << 20;
 
 pub fn push(out: &mut String, text: &str) -> Result<(), QueryError> {
-    if out.len().saturating_add(text.len()) > MAX_ANSWER { return Err(QueryError::Limit); }
+    let end = out.len().saturating_add(text.len());
+    if end > MAX_ANSWER { return Err(QueryError::Limit); }
+    // A long span can skip a doubling. Keep the allocation within MAX_ANSWER too.
+    if text.len() > out.capacity() { reserve(out, end)?; }
     out.try_push_str(text).map_err(|_| QueryError::Allocation)
+}
+
+pub(crate) fn reserve(out: &mut String, needed: usize) -> Result<(), QueryError> {
+    let mut size = MAX_ANSWER;
+    for _ in 0..26 {
+        if size / 2 < needed { break; }
+        size /= 2;
+    }
+    out.try_reserve(size.saturating_sub(out.len())).map_err(|_| QueryError::Allocation)
 }
 
 fn character(out: &mut String, ch: char) -> Result<(), QueryError> {
@@ -24,18 +36,24 @@ pub fn own(text: &str) -> Result<String, QueryError> {
     Ok(out)
 }
 
-pub fn push_number(out: &mut String, value: u64) -> Result<(), QueryError> {
-    let mut place = 10_000_000_000_000_000_000u64;
-    let mut is_leading = true;
-    for _ in 0..20 {
-        let digit = (value / place.max(1) % 10) as u8;
-        if digit != 0 || !is_leading || place <= 1 {
-            is_leading = false;
-            character(out, (b'0' + digit) as char)?;
+const PAIRS: &str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+pub fn push_number(out: &mut String, mut value: u64) -> Result<(), QueryError> {
+    let mut digits = [0u8; 20];
+    let mut start = 20usize;
+    for i in 0usize..10 {
+        let pair = (value % 100) as usize * 2;
+        value /= 100;
+        start = 18 - i * 2;
+        digits[start] = PAIRS.as_bytes()[pair];
+        digits[start + 1] = PAIRS.as_bytes()[pair + 1];
+        if value == 0 {
+            if pair < 20 { start += 1; }
+            break;
         }
-        place /= 10;
     }
-    Ok(())
+    let bytes = digits.get(start..).ok_or(QueryError::Invalid)?;
+    push(out, std::str::from_utf8(bytes).map_err(|_| QueryError::Invalid)?)
 }
 
 pub(crate) fn push_bool(out: &mut String, value: bool) -> Result<(), QueryError> { push(out, if value { "true" } else { "false" }) }
@@ -46,6 +64,15 @@ pub fn push_float(out: &mut String, value: Finite) -> Result<(), QueryError> {
     let size = bits % 0x8000_0000_0000_0000;
     if size == 0 { return push(out, "0"); }
     if size != bits { push(out, "-")?; }
+    // Below 2^53 integral binary64 values print as their exact integer.
+    // Test the fractional bits before doing shortest-decimal conversion.
+    let power = size >> 52;
+    if power >= 1023 && power <= 1075 {
+        let shift = (1075 - power) as u32;
+        let significand = (1u64 << 52) | (size & ((1u64 << 52) - 1));
+        let whole = significand >> shift;
+        if whole << shift == significand { return push_number(out, whole); }
+    }
     let Some((digits, place)) = core::str::print_float::f64_digits(f64::from_bits(size)) else { return Err(QueryError::Overflow); };
     let exponent = (core::str::print_float::ONES as i64).saturating_sub(place as i64);
     // Eighteen zeros are the most that fit a `u64` with a digit before them.
@@ -87,7 +114,13 @@ pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) -> Result<(), QueryError>
 /// A string of JSON, with its quotes.
 pub fn push_text(out: &mut String, text: &str) -> Result<(), QueryError> {
     push(out, "\"")?;
-    for ch in text.chars() {
+    let mut from = 0usize;
+    for (at, ch) in text.char_indices() {
+        let code = ch as u32;
+        // A script that has the answer in it must not end early.
+        if code >= 32 && !matches!(ch, '"' | '\\' | '<') && code != 127 && code != 0x2028 && code != 0x2029 { continue; }
+        push(out, text.get(from..at).ok_or(QueryError::Invalid)?)?;
+        from = at.saturating_add(ch.len_utf8());
         match ch {
             '"' => push(out, "\\\"")?,
             '\\' => push(out, "\\\\")?,
@@ -95,17 +128,12 @@ pub fn push_text(out: &mut String, text: &str) -> Result<(), QueryError> {
             '\r' => push(out, "\\r")?,
             '\t' => push(out, "\\t")?,
             _ => {
-                let code = ch as u32;
-                // A script that has the answer in it must not end early.
-                if code < 32 || ch == '<' || code == 127 || code == 0x2028 || code == 0x2029 {
-                    push(out, "\\u")?;
-                    for digit in [code / 4096, code / 256, code / 16, code] { character(out, hex(digit % 16))?; }
-                } else {
-                    character(out, ch)?;
-                }
+                push(out, "\\u")?;
+                for digit in [code / 4096, code / 256, code / 16, code] { character(out, hex(digit % 16))?; }
             }
         }
     }
+    push(out, text.get(from..).ok_or(QueryError::Invalid)?)?;
     push(out, "\"")
 }
 

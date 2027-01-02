@@ -150,6 +150,15 @@ A host can also call `Engine::range_reader` for a detached one-shot query. It bo
 
 A reader needs staged history sealed into blocks. Once the flush file is complete in memory, reads can proceed even if writing the file or publishing a block fails. The reader holds the overlapping blocks of its partitions and ignores matching names in the object listing. Check `pending_page` before fetching each requested page. If present, decode those bytes with the requested codec and supply the result as usual. Listing and reading older objects still require a working read path.
 
+### Complete series in bounded batches
+
+A detached `Engine::scan_reader` for `RawOperator::Raw` can deliver an answer larger than the gather budget. Keep the original cut and every listed block leased for both passes.
+
+1. Call `restrict` for the query-wide series and point limits and `measure_batches(bytes)` before planning. Supply the requested pages as usual. This pass charges selected points, ends, histogram runs and names. Only names, quality marks and page positions survive.
+2. Call `order_batches(scope_key)` with the projected scope label. Batches follow metric and sorted projected label order. All native kinds of one identity stay together. A single identity that exceeds the available budget fails the query.
+3. While `begin_batch()` returns true, supply its requested pages and consume `take_batch()`. Release that frame before starting the next batch. A shared page can be read again. Within a frame the caller still sorts and coalesces kinds. The first frame includes the scan's quality marks even for an empty result. Union quality across all frames.
+4. Carry work, partial groups and output limits across batches. Fold each series in order at every step to preserve floating-point results. Publish only after the entire scan succeeds. Drop the reader and discard every partial result on any error.
+
 ### Reading an immutable object
 
 A host must get the key from a trusted listing. An [MB04 block](../metrics_block/README.md) binds its directory to that name and every stored page to the directory. The hash does not authenticate the writer. There is no conversion from pre-release MB03. A reader, recovery of a flush file or a compactor encountering that format returns `Corrupt` and leaves the old data in place. Check the format before diagnosing disk damage.

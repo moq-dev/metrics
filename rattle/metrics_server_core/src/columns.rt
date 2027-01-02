@@ -1,0 +1,159 @@
+//! Sliding numeric folds over settled columns. Each increase enters and
+//! leaves an exact accumulator at most once, even across silent intervals.
+
+ghost { from Rattle.metrics_query.specs use boundary_prefix };
+ghost { use Rattle.metrics_core.types as core_types };
+
+use metrics_block::{Chunk, OverflowClass, SeriesKind};
+use metrics_core::{DataQuality, Finite};
+use metrics_live::exact::ExactSum;
+use metrics_live::group::GroupName;
+use metrics_live::route::{Named, Standing, name_of, parts};
+use metrics_live::spec::{Combine, Measure, Spec, number};
+use metrics_query::{AuthorizedPlan, GroupKey, QueryError, QueryKind};
+use metrics_serve::feed::{kind_of, named, standing_of};
+use metrics_store::RangeFrame;
+use crate::evaluate::{MAX_CELLS, MAX_GROUPS, Row, Rows, copy_name, sort};
+use crate::question::Question;
+
+#[derive(Drop)]
+struct Window<'a> { data: &'a Chunk, first: usize, next: usize, end: usize }
+
+fn apply(data: &Chunk, at: usize, sum: &mut ExactSum, minus: bool) -> Result<(), QueryError> {
+    let whole = match data.kind() {
+        SeriesKind::GaugeInt => data.signed(at).ok_or(QueryError::Invalid)? as i128,
+        SeriesKind::CounterInt | SeriesKind::CumulativeInt => data.integer(at).ok_or(QueryError::Invalid)? as i128,
+        _ => {
+            let value = data.real(at).ok_or(QueryError::Invalid)?;
+            if !sum.widen() { return Err(QueryError::Allocation); }
+            if minus { sum.take_float(value); } else { sum.add_float(value); }
+            return Ok(());
+        }
+    };
+    if minus { sum.take_whole(whole); } else { sum.add_whole(whole); }
+    Ok(())
+}
+
+impl Window<'_> {
+    fn advance(&mut self, spec: &Spec, now: u64, sum: &mut ExactSum) -> Result<bool, QueryError> {
+        let times = self.data.timestamps();
+        let old = self.next;
+        for at in old..times.len() {
+            if times.get(at).map_or(true, |time| *time > now) { break; }
+            self.next = at.saturating_add(1);
+        }
+        for at in self.end..self.data.ends().len() {
+            if self.data.ends().get(at).map_or(true, |time| *time > now) { break; }
+            self.end = at.saturating_add(1);
+        }
+        let ended = self.end.checked_sub(1).and_then(|at| self.data.ends().get(at));
+        let active = self.next.checked_sub(1).and_then(|at| times.get(at)).is_some_and(|time|
+            time.saturating_add(spec.stale_ms) > now && ended.map_or(true, |end| *time > *end));
+        if spec.combine == Combine::Count { return Ok(active); }
+        let increase = spec.measure == Measure::Increase;
+        // Remove expired increases before adding new ones. End wins a tie.
+        for at in self.first..self.next {
+            let time = *times.get(at).ok_or(QueryError::Invalid)?;
+            if time.saturating_add(spec.span_ms()) > now && ended.map_or(true, |end| time > *end) { break; }
+            if increase && at < old { apply(self.data, at, sum, true)?; }
+            self.first = at.saturating_add(1);
+        }
+        if increase {
+            for at in old.max(self.first)..self.next { apply(self.data, at, sum, false)?; }
+        } else if active && self.first < self.next {
+            apply(self.data, self.next.saturating_sub(1), sum, false)?;
+            if spec.measure == Measure::Change { apply(self.data, self.first, sum, true)?; }
+        }
+        Ok(active)
+    }
+}
+
+fn fold(question: &Question, spec: &Spec, windows: &mut [Window<'_>], left: &mut u64) -> Result<Vec<(u64, Option<Finite>)>, QueryError> {
+    let mut points = Vec::new();
+    let mut sum = ExactSum::new();
+    // An increase can outlive its series' visibility. Keep these windows
+    // separately so a silent series can return without replaying old points.
+    // A single series needs no separation: no row is emitted while silent.
+    let separate = windows.len() > 1 && spec.measure == Measure::Increase && spec.combine != Combine::Count && spec.span_ms() > spec.stale_ms;
+    let mut totals = Vec::new();
+    if separate {
+        totals.try_reserve_exact(windows.len()).map_err(|_| QueryError::Allocation)?;
+        for _ in 0..windows.len() { totals.try_push(ExactSum::new()).map_err(|_| QueryError::Allocation)?; }
+    }
+    let lag = question.lag_ms();
+    let mut step = question.first_ms;
+    for _ in 0..question.steps {
+        let now = step.saturating_sub(lag);
+        if separate || spec.measure != Measure::Increase { sum = ExactSum::new(); }
+        let mut active = 0u64;
+        if separate {
+            for (window, total) in windows.iter_mut().zip(&mut totals) {
+                if !window.advance(spec, now, total)? { continue; }
+                if !sum.add_sum(total) { return Err(QueryError::Allocation); }
+                active = active.saturating_add(1);
+            }
+        } else {
+            for window in &mut *windows {
+                if window.advance(spec, now, &mut sum)? { active = active.saturating_add(1); }
+            }
+        }
+        if active > 0 {
+            *left = left.checked_sub(1).ok_or(QueryError::Limit)?;
+            let value = if spec.combine == Combine::Count { Finite::new(number(active)) } else { spec.scaled(&sum, active) };
+            points.try_push((step, value)).map_err(|_| QueryError::Allocation)?;
+        }
+        step = step.saturating_add(question.every_ms);
+    }
+    Ok(points)
+}
+
+/// Only a series selected by both the grant and plan can enter the fold.
+fn admit(order: &mut Vec<(GroupName, usize)>, plan: &AuthorizedPlan, keys: &[GroupKey], series: &Named<'_>, at: usize) -> Result<(), QueryError>
+    requires {
+        (boundary_prefix plan.now.plan.scope.prefix.text series.now.scope.now ≡ true)
+        × ((p : _) → plan.now.grant ≡ core_types.scope-Grant.Prefix p → boundary_prefix p.text series.now.scope.now ≡ true)
+    }
+{
+    order.try_push((name_of(series, plan, keys)?, at)).map_err(|_| QueryError::Allocation)
+}
+
+/// Select a fold before reading points. Ordered, bucket and folding plans need
+/// the live table's admission and tie rules. No error retries a different path.
+pub(crate) fn numeric(question: &Question, frame: &RangeFrame) -> Result<Option<Rows>, QueryError> {
+    let plan = &question.plan;
+    let QueryKind::Metrics { rate, aggregate, topk: None, .. } = plan.kind() else { return Ok(None); };
+    let spec = Spec::new(*rate, aggregate, plan.window().staleness_ms);
+    if !matches!(spec.combine, Combine::Sum | Combine::Average | Combine::Count) { return Ok(None); }
+    let parts = parts(plan).ok_or(QueryError::Invalid)?;
+    let mut order = Vec::new();
+    for (at, series) in frame.series().iter().enumerate() {
+        if series.class != OverflowClass::Exact || series.metric.as_str() != parts.name { return Ok(None); }
+        let Some(kind) = kind_of(series.chunk.kind()) else { return Ok(None); };
+        if kind.is_histogram() { return Ok(None); }
+        let who = named(series)?;
+        let Some(Standing::Counted) = standing_of(&who, kind, plan, &parts, &spec)? else { return Ok(None); };
+        admit(&mut order, plan, parts.keys, &who, at)?;
+    }
+    sort(&mut order)?;
+    let mut groups = 0u32;
+    let mut previous = None;
+    for (name, _) in &order {
+        if previous != Some(name) { groups = groups.saturating_add(1); previous = Some(name); }
+    }
+    if groups > MAX_GROUPS { return Ok(None); }
+    let mut left = MAX_CELLS;
+    let mut rows = Vec::new();
+    let mut windows = Vec::new();
+    for (index, (name, at)) in order.iter().enumerate() {
+        let data = &frame.series().get(*at).ok_or(QueryError::Invalid)?.chunk;
+        windows.try_push(Window { data, first: 0, next: 0, end: 0 }).map_err(|_| QueryError::Allocation)?;
+        if order.get(index.saturating_add(1)).is_some_and(|pair| &pair.0 == name) { continue; }
+        let points = fold(question, &spec, windows.as_mut_slice(), &mut left)?;
+        if !points.is_empty() {
+            let row = Row { name: copy_name(name)?, kind: crate::evaluate::kind_of(data.kind()), points };
+            rows.try_push(row).map_err(|_| QueryError::Allocation)?;
+        }
+        windows.clear();
+    }
+    Ok(Some(Rows { rows, quality: DataQuality::EXACT }))
+}

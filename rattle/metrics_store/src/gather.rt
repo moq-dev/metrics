@@ -1,8 +1,9 @@
 //! Puts together what a reader finds: points by their series, and each event once.
 
-use metrics_block::{BlockHash, Chunk, Event, Events, Index, Label, OverflowClass, Series, SeriesKind};
+use metrics_block::{BlockHash, Chunk, Event, Events, Index, Label, OverflowClass, Series, SeriesKind, Values};
 use metrics_compact::{RawSample, Samples};
-use metrics_core::{DataQuality, NonNegativeFinite, Scope, TimeRange};
+use std::collections::BTreeMap;
+use metrics_core::{SeededState, DataQuality, NonNegativeFinite, Scope, TimeRange};
 use metrics_live::route::Place;
 use metrics_live::tail::{TailEvent, TailFrame, TailSeries, TailValue};
 use metrics_query::QueryError;
@@ -26,22 +27,30 @@ const MAX_ITEMS: usize = (MAX_ANSWER_BYTES / ITEM_BYTES) as usize;
 pub(crate) struct Name<'a> { pub(crate) scope: &'a str, pub(crate) class: OverflowClass, pub(crate) metric: &'a str, pub(crate) labels: &'a [(&'a str, &'a str, bool)] }
 
 impl Name<'_> {
-    /// Tells it from every other series, whatever order its labels are in.
-    fn id(&self, kind: SeriesKind) -> Result<BlockHash, QueryError> {
-        let mut labels: Vec<(&str, &str, bool)> = Vec::new();
-        labels.try_extend_from_copies(self.labels).map_err(|_| QueryError::Allocation)?;
-        sort(&mut labels).map_err(of_store)?;
-        let mut out = Vec::new();
-        put_bytes(&mut out, self.scope.as_bytes()).map_err(of_store)?;
-        put_u8(&mut out, self.class as u8).map_err(of_store)?;
-        put_u8(&mut out, kind as u8).map_err(of_store)?;
-        put_bytes(&mut out, self.metric.as_bytes()).map_err(of_store)?;
-        for (key, value, is_folded) in &labels {
-            put_bytes(&mut out, key.as_bytes()).map_err(of_store)?;
-            put_bytes(&mut out, value.as_bytes()).map_err(of_store)?;
-            put_u8(&mut out, *is_folded as u8).map_err(of_store)?;
+    // Block keys are strictly ordered by label key. Tail labels are sorted
+    // at the boundary too, including verified labels added by the host.
+    fn hash(&self, seeds: &SeededState, kind: SeriesKind) -> u64 {
+        let mut hash = seeds.hasher();
+        hash.word(0x676174686572);
+        hash.text(self.scope);
+        hash.word(self.class as u64);
+        hash.word(kind as u64);
+        hash.text(self.metric);
+        for (key, value, folded) in self.labels {
+            hash.text(key);
+            hash.text(value);
+            hash.word(*folded as u64);
         }
-        BlockHash::of(&out).map_err(of_block)
+        hash.finish()
+    }
+
+    fn matches(&self, item: &Gathered, kind: SeriesKind) -> bool {
+        if item.samples.kind() != kind || self.class != item.class || self.metric != item.metric.as_str()
+            || self.scope != item.scope.as_ref().map_or("", |scope| scope.as_str()) || self.labels.len() != item.labels.len() { return false; }
+        for (pair, label) in self.labels.iter().zip(&item.labels) {
+            if *pair != (label.key.as_str(), label.value.as_str(), label.is_folded) { return false; }
+        }
+        true
     }
 
     fn bytes(&self) -> u64 {
@@ -49,6 +58,21 @@ impl Name<'_> {
         for (key, value, _) in self.labels { bytes = bytes.saturating_add(ITEM_BYTES).saturating_add(key.len() as u64).saturating_add(value.len() as u64); }
         bytes
     }
+}
+
+/// Stable public ids belong to finished frames, never to the page lookup loop.
+fn stream_id(scope: Option<&Scope>, class: OverflowClass, metric: &str, labels: &[Label], kind: SeriesKind) -> Result<BlockHash, QueryError> {
+    let mut out = Vec::new();
+    put_bytes(&mut out, scope.map_or("", |scope| scope.as_str()).as_bytes()).map_err(of_store)?;
+    put_u8(&mut out, class as u8).map_err(of_store)?;
+    put_u8(&mut out, kind as u8).map_err(of_store)?;
+    put_bytes(&mut out, metric.as_bytes()).map_err(of_store)?;
+    for label in labels {
+        put_bytes(&mut out, label.key.as_bytes()).map_err(of_store)?;
+        put_bytes(&mut out, label.value.as_bytes()).map_err(of_store)?;
+        put_u8(&mut out, label.is_folded as u8).map_err(of_store)?;
+    }
+    BlockHash::of(&out).map_err(of_block)
 }
 
 /// What makes an event itself. Its time and text don't, and a restarted emitter has another run.
@@ -78,12 +102,95 @@ fn charge(bytes: &mut u64, more: u64) -> Result<(), QueryError> {
     if *bytes > MAX_ANSWER_BYTES { Err(QueryError::Limit) } else { Ok(()) }
 }
 
+/// Append ordered scalar samples directly to the frame's columns. Only
+/// out-of-order writes, simultaneous values and buckets need compaction's
+/// stable merge. A Chunk here owns typed vectors, with no page encoding.
 #[derive(Drop)]
-struct Gathered { scope: Option<Scope>, class: OverflowClass, metric: String, labels: Vec<Label>, samples: Samples }
+enum Collected {
+    Ordered { kind: SeriesKind, times: Vec<u64>, starts: Vec<Option<u64>>, resets: Vec<u64>, values: Values, ends: Vec<u64> },
+    Merge(Samples),
+}
+
+impl Collected {
+    fn new(kind: SeriesKind) -> Collected {
+        let values = match kind {
+            SeriesKind::CounterInt | SeriesKind::CumulativeInt => Values::Integers(Vec::new()),
+            SeriesKind::CounterFloat | SeriesKind::CumulativeFloat => Values::Positives(Vec::new()),
+            SeriesKind::GaugeInt => Values::Signed(Vec::new()),
+            SeriesKind::GaugeFloat => Values::Reals(Vec::new()),
+            _ => return Collected::Merge(Samples::new(kind)),
+        };
+        Collected::Ordered { kind, times: Vec::new(), starts: Vec::new(), resets: Vec::new(), values, ends: Vec::new() }
+    }
+
+    fn kind(&self) -> SeriesKind {
+        match self { Collected::Ordered { kind, .. } => *kind, Collected::Merge(samples) => samples.kind() }
+    }
+
+    fn finish(self) -> Result<(Option<Chunk>, bool), QueryError> {
+        match self {
+            Collected::Merge(samples) => samples.chunk(None).map_err(of_compact),
+            Collected::Ordered { kind, times, starts, resets, values, ends } => {
+                if times.is_empty() && ends.is_empty() { return Ok((None, true)); }
+                Ok((Some(Chunk::new(kind, times, starts, resets, values, ends, None).map_err(of_block)?), true))
+            }
+        }
+    }
+
+    fn merge(&mut self) -> Result<&mut Samples, QueryError> {
+        if let Collected::Ordered { kind, .. } = self {
+            let empty = Collected::Merge(Samples::new(*kind));
+            let (columns, _) = std::mem::replace(self, empty).finish()?;
+            let Collected::Merge(samples) = self else { return Err(QueryError::Invalid); };
+            if let Some(chunk) = columns {
+                for (at, time) in chunk.timestamps().iter().enumerate() {
+                    let (_, sample) = sample_of(&chunk, at, *time)?.ok_or(QueryError::Invalid)?;
+                    samples.push(*time, chunk.start_ms(at), chunk.reset_count(at).unwrap_or(0), sample).map_err(of_compact)?;
+                }
+                for end in chunk.ends() { samples.end(*end).map_err(of_compact)?; }
+            }
+        }
+        let Collected::Merge(samples) = self else { return Err(QueryError::Invalid); };
+        Ok(samples)
+    }
+
+    fn push(&mut self, time: u64, start: Option<u64>, count: u64, sample: RawSample) -> Result<(), QueryError> {
+        if let Collected::Ordered { times, starts, resets, values, kind, .. } = self {
+            if times.last().map_or(true, |last| *last < time) {
+                if !kind.is_gauge() { starts.try_push(start).map_err(|_| QueryError::Allocation)?; }
+                if count != 0 || !resets.is_empty() {
+                    if resets.is_empty() { resets.try_resize(times.len(), 0).map_err(|_| QueryError::Allocation)?; }
+                    resets.try_push(count).map_err(|_| QueryError::Allocation)?;
+                }
+                times.try_push(time).map_err(|_| QueryError::Allocation)?;
+                return match (values, sample) {
+                    (Values::Integers(out), RawSample::Integer(n)) => out.try_push(n).map_err(|_| QueryError::Allocation),
+                    (Values::Positives(out), RawSample::Float(n)) => out.try_push(n).map_err(|_| QueryError::Allocation),
+                    (Values::Signed(out), RawSample::Signed(n)) => out.try_push(n).map_err(|_| QueryError::Allocation),
+                    (Values::Reals(out), RawSample::Real(n)) => out.try_push(n).map_err(|_| QueryError::Allocation),
+                    _ => Err(QueryError::Invalid),
+                };
+            }
+        }
+        self.merge()?.push(time, start, count, sample).map_err(of_compact)
+    }
+
+    fn end(&mut self, time: u64) -> Result<(), QueryError> {
+        if let Collected::Ordered { ends, .. } = self {
+            if ends.last().map_or(true, |last| *last < time) { return ends.try_push(time).map_err(|_| QueryError::Allocation); }
+        }
+        self.merge()?.end(time).map_err(of_compact)
+    }
+}
+
+#[derive(Drop)]
+struct Gathered { payload: u64, name_bytes: u64, previous: Option<usize>, scope: Option<Scope>, class: OverflowClass, metric: String, labels: Vec<Label>, samples: Collected }
 
 #[derive(Drop)]
 pub(crate) struct Gather {
-    series: Table<Gathered>,
+    seeds: SeededState,
+    heads: BTreeMap<u64, usize>,
+    series: Vec<Gathered>,
     events: Vec<Event>,
     /// The events that were counted or taken, or that a rollup has, and when each was.
     seen: Table<u64>,
@@ -115,7 +222,7 @@ pub(crate) struct Gathering {
 }
 
 impl Gather {
-    pub(crate) fn new() -> Gather { Gather { series: Table::new(), events: Vec::new(), seen: Table::new(), marks: Table::new(), bytes: 0, max_series: MAX_ITEMS, points_left: MAX_ITEMS, last_ms: None } }
+    pub(crate) fn new(seeds: SeededState) -> Gather { Gather { seeds, heads: BTreeMap::new(), series: Vec::new(), events: Vec::new(), seen: Table::new(), marks: Table::new(), bytes: 0, max_series: MAX_ITEMS, points_left: MAX_ITEMS, last_ms: None } }
 
     pub(crate) fn restrict(&mut self, series: usize, points: usize) {
         self.max_series = self.max_series.min(series);
@@ -135,29 +242,124 @@ impl Gather {
 
     fn see(&mut self, ts_ms: u64) { self.last_ms = Some(self.last_ms.map_or(ts_ms, |last_ms| last_ms.max(ts_ms))); }
 
-    fn add_series(&mut self, name: &Name<'_>, kind: SeriesKind) -> Result<BlockHash, QueryError> {
-        let id = name.id(kind)?;
-        if self.series.has(id) { return Ok(id); }
+    fn add_series(&mut self, name: &Name<'_>, kind: SeriesKind) -> Result<usize, QueryError> {
+        let hash = name.hash(&self.seeds, kind);
+        let previous = self.heads.get(&hash).copied();
+        let mut place = previous;
+        for _ in 0..self.series.len() {
+            let Some(at) = place else { break; };
+            let item = self.series.get(at).ok_or(QueryError::Invalid)?;
+            if name.matches(item, kind) { return Ok(at); }
+            place = item.previous;
+        }
         if self.series.len() >= self.max_series { return Err(QueryError::Limit); }
         self.charge(name.bytes())?;
-        let fresh = Gathered {
-            scope: scope_of(name.scope)?, class: name.class, metric: copy_text(name.metric).map_err(of_store)?, labels: copy_labels(name.labels)?, samples: Samples::new(kind),
+        let id = self.series.len();
+        let fresh = Gathered { previous, payload: 0, name_bytes: name.bytes(),
+            scope: scope_of(name.scope)?, class: name.class, metric: copy_text(name.metric).map_err(of_store)?, labels: copy_labels(name.labels)?, samples: Collected::new(kind),
         };
-        self.series.insert(id, fresh).map_err(of_store)?;
+        self.series.try_push(fresh).map_err(|_| QueryError::Allocation)?;
+        if let Some(head) = self.heads.get_mut(&hash) { *head = id; }
+        else { self.heads.try_put(hash, id).map_err(|_| QueryError::Allocation)?; }
         Ok(id)
     }
 
-    fn push(&mut self, id: BlockHash, ts_ms: u64, start_ms: Option<u64>, resets: u64, sample: RawSample) -> Result<(), QueryError> {
+    fn push(&mut self, id: usize, ts_ms: u64, start_ms: Option<u64>, resets: u64, sample: RawSample) -> Result<(), QueryError> {
         let more = match &sample { RawSample::Histogram(value) => metrics_ring::adapter::heap_bytes(value), _ => 0 };
         self.charge(ITEM_BYTES.saturating_add(more))?;
         self.see(ts_ms);
-        self.series.get_mut(id).ok_or(QueryError::Invalid)?.samples.push(ts_ms, start_ms, resets, sample).map_err(of_compact)
+        self.series.get_mut(id).ok_or(QueryError::Invalid)?.samples.push(ts_ms, start_ms, resets, sample)
     }
 
-    fn end(&mut self, id: BlockHash, ts_ms: u64) -> Result<(), QueryError> {
+    fn end(&mut self, id: usize, ts_ms: u64) -> Result<(), QueryError> {
         self.charge(ITEM_BYTES)?;
         self.see(ts_ms);
-        self.series.get_mut(id).ok_or(QueryError::Invalid)?.samples.end(ts_ms).map_err(of_compact)
+        self.series.get_mut(id).ok_or(QueryError::Invalid)?.samples.end(ts_ms)
+    }
+
+    /// Count exactly the points that take_chunk would retain, including the
+    /// run charge of each histogram. Refuse before allocating the schedule.
+    pub(crate) fn measure(&mut self, name: &Name<'_>, chunk: &Chunk, range: &TimeRange, page: usize, at: usize, batches: &mut crate::batches::Batches) -> Result<(), QueryError> {
+        let mut bytes = 0u64;
+        for (point, time) in chunk.timestamps().iter().enumerate() {
+            if !range.contains(*time) { continue; }
+            self.points_left = self.points_left.checked_sub(1).ok_or(QueryError::Limit)?;
+            bytes = bytes.saturating_add(ITEM_BYTES);
+            if matches!(chunk.kind(), SeriesKind::Histogram | SeriesKind::CumulativeHistogram) {
+                let histogram = chunk.histogram(point).map_err(of_block)?.ok_or(QueryError::Invalid)?;
+                bytes = bytes.saturating_add(metrics_ring::adapter::heap_bytes(&histogram));
+            }
+        }
+        for time in chunk.ends() {
+            if !range.contains(*time) { continue; }
+            self.points_left = self.points_left.checked_sub(1).ok_or(QueryError::Limit)?;
+            bytes = bytes.saturating_add(ITEM_BYTES);
+        }
+        if bytes == 0 { return Ok(()); }
+        let id = self.add_series(name, chunk.kind())?;
+        let item = self.series.get_mut(id).ok_or(QueryError::Invalid)?;
+        item.payload = item.payload.saturating_add(bytes);
+        if item.payload > batches.limit { return Err(QueryError::Limit); }
+        // Vec growth and the stable sort's spare space are bounded by this
+        // charge for each three-word entry.
+        self.charge(ITEM_BYTES)?;
+        batches.chunks.try_push((id, page, at)).map_err(|_| QueryError::Allocation)
+    }
+
+    /// Project the scope into key order for the caller. Never split a name
+    /// across batches, even if it has several native kinds. The caller sorts
+    /// and coalesces kinds within each batch as for a single frame.
+    pub(crate) fn partition(&mut self, limit: u64, scope_key: &str) -> Result<Vec<usize>, QueryError> {
+        let limit = limit.min(MAX_ANSWER_BYTES.saturating_sub(self.bytes));
+        let mut order = Vec::new();
+        let mut batches = Vec::new();
+        batches.try_resize(self.series.len(), 0usize).map_err(|_| QueryError::Allocation)?;
+        let mut held = self.bytes;
+        for (at, item) in self.series.iter().enumerate() {
+            let scope = item.scope.as_ref().map_or("", |scope| scope.as_str());
+            let mut labels = Vec::new();
+            charge(&mut held, ITEM_BYTES.saturating_mul((item.labels.len() as u64).saturating_add(3)))?;
+            labels.try_reserve_exact(item.labels.len().saturating_add(1)).map_err(|_| QueryError::Allocation)?;
+            for label in &item.labels {
+                labels.try_push((label.key.as_str(), label.value.as_str(), label.is_folded)).map_err(|_| QueryError::Allocation)?;
+            }
+            let at_scope = labels.partition_point(|pair| pair.0 < scope_key);
+            labels.try_insert(at_scope, (scope_key, scope, false)).map_err(|_| QueryError::Allocation)?;
+            order.try_push(((item.metric.as_str(), labels, item.class, scope), at)).map_err(|_| QueryError::Allocation)?;
+        }
+        sort(&mut order).map_err(of_store)?;
+        let mut batch = 0usize;
+        let mut used = 0u64;
+        let mut group = 0u64;
+        let mut start = 0usize;
+        for (pos, (key, id)) in order.iter().enumerate() {
+            let item = self.series.get(*id).ok_or(QueryError::Invalid)?;
+            group = group.saturating_add(item.payload).saturating_add(item.name_bytes);
+            if group > limit { return Err(QueryError::Limit); }
+            let end = pos.saturating_add(1);
+            if order.get(end).is_some_and(|next| &next.0 == key) { continue; }
+            if used.saturating_add(group) > limit {
+                batch = batch.saturating_add(1);
+                used = 0;
+            }
+            used = used.saturating_add(group);
+            for (_, member) in order.get(start..end).ok_or(QueryError::Invalid)? {
+                *batches.get_mut(*member).ok_or(QueryError::Invalid)? = batch;
+            }
+            start = end;
+            group = 0;
+        }
+        // Retain the query-wide marks for the first frame. The payload pass
+        // recharges all names and points on top of its live schedule.
+        self.points_left = MAX_ITEMS;
+        self.series = Vec::new();
+        self.heads = BTreeMap::new();
+        Ok(batches)
+    }
+
+    pub(crate) fn take_batch(&mut self) -> Result<Gathering, QueryError> {
+        let next = Gather::new(self.seeds);
+        std::mem::replace(self, next).finish()
     }
 
     /// Takes the samples of a chunk that are in the range. A gauge that was rolled up counts as its last sample, at the
@@ -233,6 +435,7 @@ impl Gather {
     fn take_tail_series(&mut self, series: &TailSeries, from_ms: u64) -> Result<(), QueryError> {
         let mut labels = Vec::new();
         for label in &series.labels { labels.try_push((label.key.as_str(), label.value.as_str(), label.is_folded)).map_err(|_| QueryError::Allocation)?; }
+        sort(&mut labels).map_err(of_store)?;
         let class = match series.class {
             SeriesClass::Exact => OverflowClass::Exact,
             SeriesClass::Overflow(metrics_ring::OverflowClass::Detail) => OverflowClass::OverflowDetail,
@@ -265,6 +468,7 @@ impl Gather {
         if delivered.has(id) || !self.is_new(id, event.timestamp_ms())? { return Ok(()); }
         let mut labels = Vec::new();
         for label in event.labels().pairs() { labels.try_push((label.key(), label.value(), false)).map_err(|_| QueryError::Allocation)?; }
+        sort(&mut labels).map_err(of_store)?;
         let mut fields = Vec::new();
         for field in event.fields() { fields.try_push((field.key(), field.value())).map_err(|_| QueryError::Allocation)?; }
         self.take_event(ask, Found {
@@ -294,7 +498,7 @@ impl Gather {
 
     pub(crate) fn catalog(self) -> Result<Catalog, QueryError> {
         let mut series = Vec::new();
-        for (_, item) in self.series.into_items() {
+        for item in self.series {
             series.try_push(Identity { kind: item.samples.kind(), scope: item.scope, class: item.class, metric: item.metric, labels: item.labels }).map_err(|_| QueryError::Allocation)?;
         }
         let mut quality = DataQuality::EXACT;
@@ -307,9 +511,9 @@ impl Gather {
         let Gather { series: all, events, seen, mut marks, last_ms, .. } = self;
         let mut series = Vec::new();
         let mut ids = Vec::new();
-        for (series_id, one) in all.into_items() {
-            let Gathered { scope, class, metric, labels, samples } = one;
-            let (chunk, fits) = samples.chunk(None).map_err(of_compact)?;
+        for one in all {
+            let Gathered { scope, class, metric, labels, samples, .. } = one;
+            let (chunk, fits) = samples.finish()?;
             if !fits {
                 let text = scope.as_ref().map_or("", |scope| scope.as_str());
                 let id = BlockHash::of(text.as_bytes()).map_err(of_block)?;
@@ -317,6 +521,7 @@ impl Gather {
                 else { marks.insert(id, (copy_text(text).map_err(of_store)?, DataQuality::CARDINALITY_SHED)).map_err(of_store)?; }
             }
             let Some(chunk) = chunk else { continue; };
+            let series_id = stream_id(scope.as_ref(), class, &metric, &labels, chunk.kind())?;
             series.try_push(Series { scope, class, metric, labels, chunk }).map_err(|_| QueryError::Allocation)?;
             ids.try_push(series_id).map_err(|_| QueryError::Allocation)?;
         }

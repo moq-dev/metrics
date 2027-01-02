@@ -18,10 +18,10 @@ use crate::question::{Question, method};
 use crate::text::own;
 
 /// The most groups of an answer. The rest are in one whose keys are all folded.
-const MAX_GROUPS: u32 = 10_000;
+pub(crate) const MAX_GROUPS: u32 = 10_000;
 /// How many values an answer may have over all steps, and how often it may look at a series.
-const MAX_CELLS: u64 = 2_000_000;
-const MAX_VISITS: u64 = 200_000_000;
+pub(crate) const MAX_CELLS: u64 = 2_000_000;
+pub(crate) const MAX_VISITS: u64 = 200_000_000;
 
 /// What the series of a group are.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -39,7 +39,7 @@ pub fn sort<T: Ord>(items: &mut Vec<T>) -> Result<(), QueryError> {
     Ok(())
 }
 
-fn kind_of(kind: SeriesKind) -> Kind {
+pub(crate) fn kind_of(kind: SeriesKind) -> Kind {
     match kind {
         SeriesKind::EventCount => Kind::Events,
         SeriesKind::Histogram | SeriesKind::CumulativeHistogram => Kind::Histogram,
@@ -127,7 +127,7 @@ impl Sheet {
     }
 }
 
-fn copy_name(name: &GroupName) -> Result<GroupName, QueryError> {
+pub(crate) fn copy_name(name: &GroupName) -> Result<GroupName, QueryError> {
     let mut copy = GroupName::new();
     for value in &name.values { copy.push(match value { GroupValue::Exact(text) => GroupValue::Exact(own(text.as_str())?), GroupValue::Folded => GroupValue::Folded })?; }
     Ok(copy)
@@ -144,11 +144,12 @@ fn config() -> ServeConfig {
 }
 
 /// Nothing for a plan that lists events.
-pub(crate) fn evaluate(question: &Question, backlog: &mut Backlog, seeds: &SeededState) -> Result<Option<Rows>, QueryError> {
+pub(crate) fn evaluate(question: &Question, backlog: &mut Backlog, seeds: &SeededState, reference: bool) -> Result<Option<Rows>, QueryError> {
     let plan = &question.plan;
     let Some(method) = method(plan) else { return Ok(None); };
     if (backlog.frame().series().len() as u64).saturating_mul(question.steps) > MAX_VISITS { return Err(QueryError::Limit); }
     let kinds = Kinds::new(plan, method.keys, backlog.frame())?;
+    let mut visible = Vec::new();
     let mut sheet = Sheet { open: Vec::new(), done: Vec::new(), cells: 0 };
     let mut quality = DataQuality::EXACT;
     let is_count = matches!(plan.kind(), QueryKind::Events { .. });
@@ -158,15 +159,27 @@ pub(crate) fn evaluate(question: &Question, backlog: &mut Backlog, seeds: &Seede
     let mut view = View::new(copy_plan(plan)?, *seeds, &config(), step_ms.saturating_sub(lag_ms))?;
     for _ in 0..question.steps.saturating_add(if is_count { 1 } else { 0 }) {
         let now_ms = step_ms.saturating_sub(lag_ms);
+        if !reference { sort(backlog.due(now_ms)?)?; }
         view.feed(backlog, now_ms, now_ms)?;
         view.advance(now_ms)?;
         view.settle(true)?;
-        let draft = view.draft(true)?;
+        let draft = view.draft(reference)?;
+        if reference { visible.clear(); }
+        for id in draft.removed() {
+            *visible.get_mut(*id as usize).ok_or(QueryError::Invalid)? = false;
+        }
+        for id in draft.rows() {
+            let at = *id as usize;
+            if at >= visible.len() { visible.try_resize(at.saturating_add(1), false).map_err(|_| QueryError::Allocation)?; }
+            *visible.get_mut(at).ok_or(QueryError::Invalid)? = true;
+        }
         if step_ms >= question.first_ms {
             quality = quality.union(view.quality(true));
-            for id in draft.rows() {
-                let Some((name, value)) = view.row(*id) else { return Err(QueryError::Invalid); };
-                sheet.put(&kinds, *id, name, step_ms, value)?;
+            for (id, shown) in visible.iter().enumerate() {
+                if !*shown { continue; }
+                let id = u32::try_from(id).map_err(|_| QueryError::Limit)?;
+                let Some((name, value)) = view.row(id) else { return Err(QueryError::Invalid); };
+                sheet.put(&kinds, id, name, step_ms, value)?;
             }
         }
         view.commit(draft);

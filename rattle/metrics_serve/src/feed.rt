@@ -12,7 +12,7 @@ use metrics_core::NonNegativeFinite;
 use metrics_live::order::Order;
 use metrics_live::route::{self, Named, Parts, Standing};
 use metrics_live::spec::Spec;
-use metrics_query::{AuthorizedPlan, QueryError};
+use metrics_query::{AuthorizedPlan, QueryError, QueryKind};
 use metrics_ring::{SeriesClass, StreamKind};
 use metrics_ring::series::PointValue;
 use metrics_sketch::ExpHistogram;
@@ -84,8 +84,17 @@ pub fn event_of(event: &metrics_block::Event, plan: &AuthorizedPlan) -> Result<O
     }
     ensures selected { (taken : _) → result ≡ Ok (Some taken) → boundary_prefix plan.now.plan.scope.prefix.text taken.scope.text ≡ true }
 {
+    let QueryKind::Events { kind, .. } = plan.kind() else { return Ok(None); };
+    if kind.as_deref().is_some_and(|kind| kind != event.kind.as_str()) || !plan.matches_scope(&event.scope, false) { return Ok(None); }
+    let mut pairs = Vec::new();
+    for label in &event.labels {
+        if !label.is_folded { pairs.try_push((label.key.as_str(), label.value.as_str())).map_err(|_| QueryError::Allocation)?; }
+    }
+    if !plan.matches_labels(&pairs) { return Ok(None); }
     let taken = copy(event)?;
-    if metrics_live::events::matches(plan, &taken)? { Ok(Some(taken)) } else { Ok(None) }
+    // Prove confinement on the actual object leaving this boundary.
+    if !plan.matches_scope(taken.scope(), false) { return Err(QueryError::Invalid); }
+    Ok(Some(taken))
 }
 
 fn copy(event: &metrics_block::Event) -> Result<Event, QueryError> {
@@ -131,16 +140,39 @@ pub struct Backlog {
     frame: RangeFrame,
     places: Vec<Place>,
     /// Each series that has something left, by the time of that.
-    order: Order<(u64, u32), ()>,
+    order: Option<Order<(u64, u32), ()>>,
+    due: Vec<(u64, u32)>,
+    next: usize,
     event: usize,
 }
 
 impl Backlog {
     pub fn new(frame: RangeFrame, seed: u64) -> Result<Backlog, QueryError> {
-        let mut backlog = Backlog { frame, places: Vec::new(), order: Order::new(seed), event: 0 };
+        let mut backlog = Backlog { frame, places: Vec::new(), order: Some(Order::new(seed)), due: Vec::new(), next: 0, event: 0 };
         backlog.places.try_resize(backlog.frame.series().len(), Place { point: 0, end: 0 }).map_err(|_| QueryError::Allocation)?;
         for series in 0..backlog.frame.series_count() { backlog.wait(series)?; }
         Ok(backlog)
+    }
+
+    /// A bounded range already knows every step. The host sorts only
+    /// the due columns by (first time, series) before each feed. This is
+    /// the same order as the live queue, including admission and top-k ties.
+    pub fn range(frame: RangeFrame) -> Result<Backlog, QueryError> {
+        let mut places = Vec::new();
+        places.try_resize(frame.series().len(), Place { point: 0, end: 0 }).map_err(|_| QueryError::Allocation)?;
+        Ok(Backlog { frame, places, order: None, due: Vec::new(), next: 0, event: 0 })
+    }
+
+    pub fn due(&mut self, now: u64) -> Result<&mut Vec<(u64, u32)>, QueryError> {
+        if self.order.is_some() || self.next != self.due.len() { return Err(QueryError::Invalid); }
+        self.next = 0;
+        self.due.clear();
+        for id in 0..self.frame.series_count() {
+            if let Some((time, _)) = self.peek(id) {
+                if time <= now { self.due.try_push((time, id)).map_err(|_| QueryError::Allocation)?; }
+            }
+        }
+        Ok(&mut self.due)
     }
 
     pub fn frame(&self) -> &RangeFrame { &self.frame }
@@ -158,22 +190,30 @@ impl Backlog {
 
     /// Lets a series wait for what it has left, at first and once all of it up to some time was taken.
     pub fn wait(&mut self, series: u32) -> Result<(), QueryError> {
+        if self.order.is_none() { return Ok(()); }
         let Some((at_ms, _)) = self.peek(series) else { return Ok(()); };
-        if self.order.insert((at_ms, series), ()) { Ok(()) } else { Err(QueryError::Allocation) }
+        if self.order.as_mut().ok_or(QueryError::Invalid)?.insert((at_ms, series), ()) { Ok(()) } else { Err(QueryError::Allocation) }
     }
 
     /// The time of the first point, end or event that is left.
     pub fn next_ms(&self) -> Option<u64> {
-        let point = self.order.after(None).and_then(|first| self.order.at(first)).map(|first| (first.0).0);
+        let order = self.order.as_ref()?;
+        let point = order.after(None).and_then(|first| order.at(first)).map(|first| (first.0).0);
         let event = self.frame.events().get(self.event).map(|event| event.ts_ms);
         match (point, event) { (Some(point), Some(event)) => Some(point.min(event)), (Some(only), None) | (None, Some(only)) => Some(only), (None, None) => None }
     }
 
     /// Goes to the next series that has something up to a time.
     pub fn next_series(&mut self, until_ms: u64) -> Option<u32> {
-        let (at_ms, series) = *self.order.at(self.order.after(None)?)?.0;
+        let Some(order) = &mut self.order else {
+            let (time, id) = *self.due.get(self.next)?;
+            if time > until_ms { return None; }
+            self.next = self.next.saturating_add(1);
+            return Some(id);
+        };
+        let (at_ms, series) = *order.at(order.after(None)?)?.0;
         if at_ms > until_ms { return None; }
-        self.order.remove(&(at_ms, series));
+        order.remove(&(at_ms, series));
         Some(series)
     }
 

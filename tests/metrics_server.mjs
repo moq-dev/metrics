@@ -15,6 +15,7 @@ import { CERTS, HOME, LEVELS, LOAD, answer, ask, call, clean, credentials, fresh
 import { dashboard, encodeFrames, lossMarks, wideHistogram } from "./metrics_server/promql.mjs";
 import { storage } from "./metrics_server/storage.mjs";
 
+import { fixture, rawFrame } from "./metrics_server/zstd.mjs";
 import { isolation } from "./metrics_server/isolation.mjs";
 
 before(prepare);
@@ -426,13 +427,37 @@ describe("moq-metrics", { concurrency: true }, () => {
 		// beyond the decoded cap is rejected before wire decoding.
 		const frameB = Buffer.from(frame);
 		frameB[21] += 1;
-		const compressedBody = execFileSync("zstd", ["--quiet", "--stdout"], { input: frameB });
-		const compressed = await push(server, compressedBody, "operator", { "content-encoding": "zstd", "x-moq-emitter-id": "worker-zstd" });
+		const send = (bytes, token = "operator") => push(server, bytes, token, { "content-encoding": "zstd", "x-moq-emitter-id": "worker-zstd" });
+		const stream = fixture("stream");
+		const compressed = await send(stream);
 		assert.equal(compressed.status, 200, compressed.text);
 		assert.ok(compressed.body.accepted_samples > 0);
-		const bomb = execFileSync("zstd", ["--quiet", "--stdout"], { input: Buffer.alloc(1 * 2 ** 20 + 1) });
-		const expanded = await push(server, bomb, "operator", { "content-encoding": "zstd", "x-moq-emitter-id": "bomb" });
-		assert.equal(expanded.status, 413);
+		// All encodings carry the very same envelope, including across frame boundaries.
+		for (const body of [fixture("batch"), Buffer.concat([rawFrame(frameB.subarray(0, 80)), rawFrame(frameB.subarray(80))])]) {
+			const replay = await send(body);
+			assert.equal(replay.status, 200, replay.text);
+			assert.equal(replay.body.duplicate, true);
+		}
+		assert.equal((await send(stream, "writer")).status, 403);
+		const corrupt = Buffer.from(stream);
+		corrupt[corrupt.length - 1] ^= 1;
+		assert.equal((await send(corrupt, "reader")).status, 403);
+		const dictionary = Buffer.concat([stream.subarray(0, 4), Buffer.of(5, stream[5], 1), stream.subarray(6)]);
+		for (const body of [corrupt, dictionary, stream.subarray(0, -1), Buffer.concat([stream, Buffer.of(0)])]) {
+			const bad = await send(body);
+			assert.equal(bad.status, 400, bad.text);
+			assert.equal(bad.body.error, "invalid_zstd");
+		}
+		const wide = rawFrame(frameB);
+		wide[5] = 144; // 256 MiB, above snek_zstd's 128 MiB window.
+		// A two-byte raw block in a frame declaring one byte. The shared decoder
+		// reports the same limit error for exceeding the frame size or the route cap.
+		const understated = Buffer.from("28b52ffd8038010000001100000102", "hex");
+		for (const body of [wide, understated, fixture("bomb"), Buffer.concat(Array(5).fill(fixture("multi-block")))]) {
+			const expanded = await send(body);
+			assert.equal(expanded.status, 413, expanded.text);
+			assert.equal(expanded.body.error, "decoded_body_too_large");
+		}
 
 		// Authorization happens on the head. The anonymous peer sends no body at all,
 		// yet receives its refusal for a body larger than the query cap.
@@ -569,8 +594,9 @@ describe("moq-metrics", { concurrency: true }, () => {
 		const crowd = Array.from({ length: 300 }, () => connectPlain({ host: "127.0.0.1", port: server.port }).on("error", () => {}).on("close", () => left++).resume());
 		await until("the crowd", () => left >= 240);
 		// Compaction may take some of them away meanwhile.
-		const blocks = () => ["soak0", "soak1"].flatMap((tenant) => readdirSync(join(data, "blocks", tenant, "raw")).filter((name) => name.endsWith(".blk")));
-		await until("the first flush", () => existsSync(join(data, "blocks/soak1/raw")));
+		const directories = ["soak0", "soak1"].map((tenant) => join(data, "blocks", tenant, "raw"));
+		const blocks = () => directories.flatMap((dir) => readdirSync(dir).filter((name) => name.endsWith(".blk")));
+		await until("the first flush of both tenants", () => directories.every(existsSync));
 		const seen = new Set(blocks());
 		const before = seen.size;
 		await until("three more flushes", () => blocks().forEach((name) => seen.add(name)) ?? seen.size > before + 6);

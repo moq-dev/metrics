@@ -2,8 +2,6 @@
 use super::*;
 use metrics_block as b;
 
-use crate::zstd;
-
 #[test]
 fn suffix_clamps_but_exact_reads_never_return_short() {
     let key = "tenant/raw/test";
@@ -141,9 +139,10 @@ fn series_block(
 
 fn compressed_raw(builder: b::BlockBuilder) -> (String, Vec<u8>) {
     let draft = builder.build().unwrap();
+    let mut encoder = b::ZstdEncoder::new();
     let pages = (0..)
         .map_while(|at| draft.page(at))
-        .map(|p| zstd::compress(p, 3).unwrap())
+        .map(|p| encoder.compress(p, 3).unwrap())
         .collect();
     named_raw(draft.seal_stored(pages).unwrap())
 }

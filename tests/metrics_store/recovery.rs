@@ -811,7 +811,7 @@ fn contents(world: &World) -> (Vec<String>, Vec<((u64, u64), Vec<String>, Vec<Ve
             .collect();
         let pages = (0..index.page_count())
             .map(|i| {
-                zstd::decompress(
+                metrics_block::decompress(
                     index.stored(i, bytes).unwrap(),
                     index.page(i).unwrap().raw_len,
                 )

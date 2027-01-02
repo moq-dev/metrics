@@ -9,7 +9,7 @@ Non-goals: porting `tests/metrics_store.rs` (tracked separately in [Port metrics
 ## Plan
 
 - **Port `tests/metrics_block.rs` and `tests/metrics_compact.rs` to native Rattle:**
-  - Migrate all 28 `metrics_block` tests (using pure-Rattle Zstandard from `m5/pure-rattle-zstd.md` with zero C/Rust FFI) and all 30 `metrics_compact` tests onto the native Rattle `alloc`/`fuzz`/`Parity` harness.
+  - Migrate all 28 `metrics_block` tests (using pure-Rattle Zstandard from `metrics_block` with zero C/Rust FFI) and all 30 `metrics_compact` tests onto the native Rattle `alloc`/`fuzz`/`Parity` harness.
   - Delete `tests/metrics_block.rs` and `tests/metrics_compact.rs`.
   - Update `[tests.test-block]` and `[tests.test-compact]` path lists in `quest.toml`.
 - **Verification:**
@@ -19,7 +19,6 @@ Non-goals: porting `tests/metrics_store.rs` (tracked separately in [Port metrics
 ## Required
 
 - [Build native Rattle test harness and port core, sketch, wire, query, and sdk suites](/quest/m5/native-rattle-test-harness.md) - provides the shared native-Rattle `alloc`/`fuzz`/`Parity` harness and `just test-crate` runner
-- [Replace libzstd Rust and C FFI with pure-Rattle RFC 8878 Zstandard](/quest/m5/pure-rattle-zstd.md) - removes `rattle/metrics_block/ffi/zstd.rs` so `metrics_block` tests run pure native Rattle with zero FFI
 
 ## Related
 

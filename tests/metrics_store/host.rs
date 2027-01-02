@@ -1,6 +1,5 @@
 //! Test host for generated metrics_store. The journal and recovery choose and order all durable operations.
 
-use super::zstd;
 use crate::world::{ObjectStoreError, World};
 use metrics_store::{Action, Fetch, Rewrite};
 use metrics_store::{
@@ -83,13 +82,14 @@ pub struct Compacted {
     pub stranded: usize,
 }
 
-const ZSTD_LEVEL: i32 = 3;
+const ZSTD_LEVEL: u8 = 3;
 
 pub struct StoreDriver {
     engine: Engine,
     objects: World,
     cache: BlockCache,
     journal: Journal,
+    encoder: metrics_block::ZstdEncoder,
     last_error: Option<DriverError>,
 }
 
@@ -124,6 +124,7 @@ impl StoreDriver {
             objects,
             cache: BlockCache::seeded(cache_budget, key1)?,
             journal: Journal::new(),
+            encoder: metrics_block::ZstdEncoder::new(),
             last_error: None,
         };
         driver.recover(now_ms)?;
@@ -309,9 +310,10 @@ impl StoreDriver {
             match self.journal.next(&mut self.engine, now_ms)? {
                 Persist::Idle => return Ok(false),
                 Persist::Compress => {
-                    let stored =
-                        zstd::compress(self.engine.page().ok_or(StoreError::Invalid)?, ZSTD_LEVEL)
-                            .ok_or(DriverError::Compression)?;
+                    let stored = self
+                        .encoder
+                        .compress(self.engine.page().ok_or(StoreError::Invalid)?, ZSTD_LEVEL)
+                        .map_err(|_| DriverError::Compression)?;
                     self.engine.supply(stored)?;
                     continue;
                 }
@@ -432,7 +434,9 @@ impl StoreDriver {
                 Action::Compress => {
                     let page = compactor.page().ok_or(StoreError::Invalid)?;
                     compactor.supply(
-                        zstd::compress(page, ZSTD_LEVEL).ok_or(DriverError::Compression)?,
+                        self.encoder
+                            .compress(page, ZSTD_LEVEL)
+                            .map_err(|_| DriverError::Compression)?,
                     )?;
                 }
                 Action::Publish => {
@@ -683,6 +687,8 @@ fn decode_page(codec: Codec, stored: &[u8], raw_len: u32) -> Result<Vec<u8>, Dri
             raw.extend_from_slice(stored);
             Ok(raw)
         }
-        Codec::Zstd => zstd::decompress(stored, raw_len).ok_or(DriverError::Compression),
+        Codec::Zstd => {
+            metrics_block::decompress(stored, raw_len).map_err(|_| DriverError::Compression)
+        }
     }
 }

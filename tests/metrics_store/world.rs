@@ -19,7 +19,6 @@ impl std::fmt::Display for ObjectStoreError {
         }
     }
 }
-use crate::zstd;
 use metrics_block as block;
 use metrics_store as store;
 use metrics_wire as wire;
@@ -680,7 +679,7 @@ impl Stored {
         );
         let index = block::Index::open(bytes, bytes.len() as u64).unwrap();
         let raw = |page: usize| {
-            zstd::decompress(
+            metrics_block::decompress(
                 index.stored(page, bytes).unwrap(),
                 index.page(page).unwrap().raw_len,
             )

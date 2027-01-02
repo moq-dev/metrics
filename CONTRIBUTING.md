@@ -24,7 +24,7 @@ Supported gate platforms are `linux/x86_64`, `linux/aarch64`, and `macos/aarch64
 
 ### Offline SDK tests
 
-Nix prepares the SDK dependencies from `js/metrics/package-lock.json`, and Quest fetches the committed MIR in the `sdk-mir` setup step. For a standalone run, enter `nix develop` and run `snek fetch metrics_sdk` once per MIR revision before going offline. Then run `quest gate just test-crate metrics_sdk metrics_sdk`. The bundle test needs only loopback. Each run builds under `.tmp/crates/metrics_sdk/` and removes its directory on exit.
+Nix prepares the SDK dependencies from `js/metrics/package-lock.json`, and Quest fetches the committed MIR and pinned external sources in the `sdk-mir` setup step. For a standalone run, enter `nix develop` and run `snek fetch --sources metrics_sdk` once per MIR revision before going offline. Then run `quest gate just test-crate metrics_sdk metrics_sdk`. The bundle test needs only loopback. Each run builds under `.tmp/crates/metrics_sdk/` and removes its directory on exit.
 
 After a lockfile change, update `npmDepsHash` in `flake.nix` with the hash from `nix develop .#check --command prefetch-npm-deps js/metrics/package-lock.json`. The check shell works even when the old hash no longer matches.
 

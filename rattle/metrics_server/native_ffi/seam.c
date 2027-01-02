@@ -20,6 +20,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <zstd.h>
+#include <zstd_errors.h>
 
 // Rattle's landlock_create_ruleset wrapper only admits flags == 0. VERSION takes no
 // descriptor or user buffer. No Landlock support (including a disabled LSM) fails closed.
@@ -373,7 +374,7 @@ int64_t metrics_zstd_compress(const uint8_t *from, size_t from_len, uint8_t *out
 	return ZSTD_isError(given) || given > len || given > INT64_MAX ? FAILED : (int64_t)given;
 }
 
-// Decompresses all of the bytes to the start of the buffer. Gives how many bytes that made, or `FAILED`.
+// Returns the decoded length, -3 if the destination is too small, or FAILED on other errors.
 int64_t metrics_zstd_decompress(const uint8_t *from, size_t from_len, uint8_t *out, size_t len) {
 	if (pthread_once(&zstd_once, zstd_start) != 0 || !zstd_ready) return FAILED;
 	ZSTD_DCtx *ctx = pthread_getspecific(decoder);
@@ -386,5 +387,6 @@ int64_t metrics_zstd_decompress(const uint8_t *from, size_t from_len, uint8_t *o
 		}
 	}
 	size_t given = ZSTD_decompressDCtx(ctx, out, len, from, from_len);
-	return ZSTD_isError(given) || given > len || given > INT64_MAX ? FAILED : (int64_t)given;
+	if (ZSTD_isError(given)) return ZSTD_getErrorCode(given) == ZSTD_error_dstSize_tooSmall ? -3 : FAILED;
+	return given > len || given > INT64_MAX ? FAILED : (int64_t)given;
 }

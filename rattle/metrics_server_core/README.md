@@ -9,11 +9,12 @@ HTTP/1.1. The native query API uses JSON both ways. Its errors are `{"error": "<
 | Route | Needs | |
 | --- | --- | --- |
 | `POST /v1/query` | `subscribe` | A question about a range |
+| `POST /v1/ingest` | `push` | Native `metrics_wire` v4 frames, optionally bounded `zstd` |
 | `GET` or `POST` on [Prometheus read endpoints](../metrics_server/README.md#prometheus-reads) | `subscribe` | URL or form parameters, Prometheus JSON responses |
 | `GET /health` | role `system` | The state of the server and its counts |
 | `POST /api/v1/write`, `/api/v1/import/prometheus`, `/v1/metrics` | `push` | Nothing is here yet, so the answer is 501 |
 
-Whatever two readers of HTTP could take for different requests is refused: bodies in chunks, two lengths, two hosts, two credentials, or names with odd characters. A request has at most 16 KiB before its body, with the empty line, and 128 KiB in it.
+Whatever two readers of HTTP could take for different requests is refused: bodies in chunks, two lengths, two hosts, two credentials, or names with odd characters. A request has at most 16 KiB before its body, with the empty line, 128 KiB for query bodies, and 1 MiB for a native ingest frame.
 
 ### A question
 
@@ -98,7 +99,7 @@ Every 10 seconds the numbers of `/health` go into the same store as `server.*` a
 | While the clock is in doubt nothing is admitted, and `resume` needs agreement with the old clock or a candidate after at least three readings with retention frozen. | **Proven** for `admit`, `prepare`, `observe`, `is_steady` and `resume`. That all is stored before is **tested**. |
 | Retention requires an open gate and an unfrozen clock. | **Proven** for `retention_time`. The latch stays set across `observe` and `resume`. A two-year wall step and a confirmed two-year pause are **tested** against stored blocks. |
 | Default Landlock policy always handles both TCP rights. | **Proven** for `landlock`. ABI masks and opt-in are **tested** for versions 0–7. |
-| A request never has more bytes than came, and whoever waits for the rest of one has less than 144 KiB of it. | **Proven** for `parse`. |
+| A request never has more bytes than came, and whoever waits for the rest of one has less than 1 MiB plus 16 KiB of it. | **Proven** for `parse`. |
 | Answers are those of a plain list of all samples, over blocks and the window, for each rate, aggregate, grouping and `topk`. | **Tested** in Rust with random samples. No theorem says it. |
 | A folded group never merges with one that a peer named `__other__`. | **Tested**. |
 | If samples were shed, the answer has `cardinality_shed` at the scope that lost them, and isn't exact. | **Tested**. |

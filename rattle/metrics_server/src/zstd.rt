@@ -22,3 +22,18 @@ pub fn decompress(stored: &[u8], raw_len: usize) -> Result<Vec<u8>, Fault> {
     if len != raw_len { return Err(Fault::Disk(INVALID)); }
     Ok(out)
 }
+
+#[derive(Clone, Copy, Eq, PartialEq, Drop)]
+pub enum DecodeError { Allocation, Invalid, Limit }
+
+/// Decompresses into a fixed cap without trusting a size carried by the peer.
+/// The returned vector is exactly the number of bytes zstd produced.
+pub fn decompress_bounded(stored: &[u8], max_bytes: usize) -> Result<Vec<u8>, DecodeError> {
+    let mut out = zeros(max_bytes).map_err(|_| DecodeError::Allocation)?;
+    let raw = foreign::decompress(stored, out.as_mut_slice());
+    if raw == -3 { return Err(DecodeError::Limit); }
+    let len = usize::try_from(raw).map_err(|_| DecodeError::Invalid)?;
+    if len > max_bytes { return Err(DecodeError::Limit); }
+    out.truncate(len);
+    Ok(out)
+}

@@ -7,7 +7,7 @@ use metrics_block::{BlockHash, Codec, Index, SeriesKind as BlockKind};
 use metrics_compact::set::BlockSet;
 use metrics_core::{Scope, TimeRange};
 use metrics_query::{AuthorizedPlan, QueryError};
-use metrics_ring::{BackpressureReason, CollectorTime, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, RingInitError, SealToken, SeriesKey, StreamKind};
+use metrics_ring::{BackpressureReason, CollectorTime, CommitSummary, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, RingInitError, SealToken, SeriesKey, StreamKind};
 use metrics_ring::table::Window;
 use metrics_ring::identity::Stamped;
 use metrics_wire::SamplePointValue;
@@ -134,8 +134,41 @@ struct Append {
     refused: Refused,
     emitter: Option<EmitterWatermark>,
     request: Option<(u128, u64)>,
+    summary: CommitSummary,
     /// Exclusive ends in Window::samples and Window::events. None for a repeated frame.
     ends: Vec<Option<(usize, usize)>>,
+}
+
+fn blank_summary() -> CommitSummary {
+    CommitSummary {
+        stored: 0,
+        folded: 0,
+        events_stored: 0,
+        dropped_cardinality: 0,
+        dropped_late: 0,
+        dropped_future: 0,
+        dropped_kind: 0,
+        dropped_range: 0,
+        dropped_bytes: 0,
+        unmatched_ends: 0,
+        dropped_events_duplicate: 0,
+        dropped_events_limit: 0,
+    }
+}
+
+fn add_summary(total: &mut CommitSummary, next: CommitSummary) {
+    total.stored = total.stored.saturating_add(next.stored);
+    total.folded = total.folded.saturating_add(next.folded);
+    total.events_stored = total.events_stored.saturating_add(next.events_stored);
+    total.dropped_cardinality = total.dropped_cardinality.saturating_add(next.dropped_cardinality);
+    total.dropped_late = total.dropped_late.saturating_add(next.dropped_late);
+    total.dropped_future = total.dropped_future.saturating_add(next.dropped_future);
+    total.dropped_kind = total.dropped_kind.saturating_add(next.dropped_kind);
+    total.dropped_range = total.dropped_range.saturating_add(next.dropped_range);
+    total.dropped_bytes = total.dropped_bytes.saturating_add(next.dropped_bytes);
+    total.unmatched_ends = total.unmatched_ends.saturating_add(next.unmatched_ends);
+    total.dropped_events_duplicate = total.dropped_events_duplicate.saturating_add(next.dropped_events_duplicate);
+    total.dropped_events_limit = total.dropped_events_limit.saturating_add(next.dropped_events_limit);
 }
 
 #[derive(Drop)]
@@ -307,8 +340,9 @@ impl Engine {
 
     /// All refusals precede the write. Allocation failure publishing the durable
     /// result halts the engine until restart.
-    pub fn commit_append(&mut self) -> Result<(), StoreError> {
+    pub fn commit_append(&mut self) -> Result<CommitSummary, StoreError> {
         let append = self.append.take().ok_or(StoreError::Invalid)?;
+        let summary = append.summary;
         if append.now_ms == self.marked_ms {
             if let Some(boundary) = &mut self.boundary {
                 let result = boundary.record(&self.window);
@@ -328,13 +362,13 @@ impl Engine {
         let result = self.publish(append);
         self.halt(result).map_err(|_| StoreError::Ambiguous)?;
         if self.has_log() { self.logged = self.logged.saturating_add(1); }
-        Ok(())
+        Ok(summary)
     }
 
     /// In-memory hosts have no intervening write.
     pub fn apply(&mut self, now_ms: u64, envelope: &Envelope) -> Result<(), StoreError> {
         self.prepare(now_ms, envelope)?;
-        self.commit_append()
+        self.commit_append().map(|_| ())
     }
 
     fn publish(&mut self, append: Append) -> Result<(), StoreError> {
@@ -357,6 +391,7 @@ impl Engine {
         let mut staged = Staged::new();
         let mut refused = Refused::new();
         let mut ends = Vec::new();
+        let mut summary = blank_summary();
         let id = envelope.source.emitter_id();
         // Admission saw this snapshot. A fresh run can displace a previous run before its retry.
         let before = self.dedup.emitter(id);
@@ -369,8 +404,9 @@ impl Engine {
                 continue;
             }
             let import = Import { source: &envelope.source, batch, now_ms, window_ms: self.window_ms };
-            if import.has_any_history() {
-                stage(self.window.get(), &mut self.coverage, &self.staged, &mut staged, import)?;
+            let mixed = import.has_any_history();
+            if mixed {
+                stage(self.window.get(), &mut self.coverage, &self.staged, &mut staged, import, &mut summary)?;
                 staged.charge(bytes.len());
             }
             self.catch_up(import)?;
@@ -378,11 +414,13 @@ impl Engine {
             let events = self.window.events().len();
             let outcome = self.window.apply(&envelope.ring_source, batch);
             match outcome {
-                IngestOutcome::Committed(summary) => {
-                    if summary.dropped_cardinality != 0 || summary.dropped_events_limit != 0 {
+                IngestOutcome::Committed(committed) => {
+                    if committed.dropped_cardinality != 0 || committed.dropped_events_limit != 0 {
                         refused.collect(&self.window, batch, samples, events)?;
                     }
-                }
+                    if mixed { import.count_live(&self.window, (samples, events), committed, &mut summary)?; }
+                    else { add_summary(&mut summary, committed); }
+                },
                 IngestOutcome::Unauthorized => return Err(StoreError::Unauthorized),
                 IngestOutcome::Duplicate => return Err(StoreError::Duplicate),
                 IngestOutcome::Stale => return Err(StoreError::Stale),
@@ -405,7 +443,7 @@ impl Engine {
             self.note_full(&mut taken, import)?;
             ends.try_push(Some((self.window.samples().len(), self.window.events().len()))).map_err(|_| StoreError::Allocation)?;
         }
-        Ok(Append { before: status, now_ms, taken, staged, refused, emitter, request: envelope.request, ends })
+        Ok(Append { before: status, now_ms, taken, staged, refused, emitter, request: envelope.request, summary, ends })
     }
 
     fn find(&self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Option<SeriesKey> {

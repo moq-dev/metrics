@@ -5,7 +5,7 @@
 
 use metrics_core::{Grant, PrincipalRole};
 use metrics_query::QueryError;
-use metrics_server_core::auth::{AuthTable, fresh};
+use metrics_server_core::auth::{AuthTable, REVOCATION_MS, fresh};
 use metrics_server_core::health;
 use metrics_server_core::http::{self, Request, Response, Route};
 use std::sync::{Leveled, Mutex};
@@ -28,6 +28,7 @@ const REQUEST_MICROS: u64 = 10_000_000;
 const IDLE_MICROS: u64 = 60_000_000;
 const SECOND: u64 = 1_000_000;
 
+/// Credentials are replaced as a whole so readers never observe a partial policy.
 #[derive(Drop)]
 pub struct Credentials { pub table: AuthTable, pub revision: u64, pub checked_ms: u64 }
 
@@ -64,7 +65,7 @@ impl Shared {
 }
 
 #[derive(Drop)]
-enum Action { Reply(Response), Health, Query(Grant, PrincipalRole, bool) }
+enum Action { Reply(Response), Health, Query(Grant, PrincipalRole, bool), Ingest(Grant, PrincipalRole, u64) }
 
 /// Copy only the grant and role. No reference to a credential escapes the lock.
 #[total]
@@ -76,6 +77,34 @@ fn authorize(auth: &AuthTable, request: &Request<'_>, certificate: Option<&[u8; 
             Grant::Root => Grant::Root,
             Grant::Prefix(scope) => Grant::parse(scope.as_str()).map_err(QueryError::from_core)?,
         }, principal.role(), route == Route::Prometheus)),
+        Route::Ingest => Ok(Action::Ingest(match principal.grant() {
+            Grant::Root => Grant::Root,
+            Grant::Prefix(scope) => Grant::parse(scope.as_str()).map_err(QueryError::from_core)?,
+        }, principal.role(), principal.id())),
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn ingest(shared: &Shared, body: &[u8], encoding: metrics_server_core::http::Encoding, content_type: Option<&str>, emitter: Option<&str>, grant: Grant, role: PrincipalRole, principal_id: u64, now_ms: u64) -> Result<Response, Errno> {
+    let decoded = match encoding {
+        metrics_server_core::http::Encoding::Identity => None,
+        metrics_server_core::http::Encoding::Zstd => Some(match crate::zstd::decompress_bounded(body, metrics_server_core::http::MAX_INGEST_DECODED) {
+            Ok(bytes) => bytes,
+            Err(crate::zstd::DecodeError::Allocation) => return http::ingest_error(metrics_server_core::http::IngestError::Allocation).map_err(|_| NO_MEMORY),
+            Err(crate::zstd::DecodeError::Limit) => return http::ingest_error(metrics_server_core::http::IngestError::TooLarge).map_err(|_| NO_MEMORY),
+            Err(crate::zstd::DecodeError::Invalid) => return Response::error(400, "invalid_zstd").map_err(|_| NO_MEMORY),
+        }),
+    };
+    let frame = decoded.as_deref().unwrap_or(body);
+    let prepared = match http::prepare_ingest(frame, content_type, emitter, grant, role, principal_id, now_ms) {
+        Ok(prepared) => prepared,
+        Err(error) => return http::ingest_error(error).map_err(|_| NO_MEMORY),
+    };
+    match shared.store.push(&prepared.envelope, prepared.samples) {
+        Ok(summary) => http::ingest_accepted(summary).map_err(|_| NO_MEMORY),
+        Err(metrics_server_core::Refusal::Duplicate) => http::ingest_duplicate().map_err(|_| NO_MEMORY),
+        Err(refusal) => http::ingest_refusal_response(refusal).map_err(|_| NO_MEMORY),
     }
 }
 
@@ -112,6 +141,13 @@ struct Connection {
     is_ending: bool,
     /// Whether the peer asked something already. Until then it isn't idle.
     has_answered: bool,
+    /// Header classification and the declared body size, learned before body buffering.
+    head_len: usize,
+    body_len: usize,
+    ingest_reserved: usize,
+    /// Body bytes still to discard after a head-first refusal. They are read before TLS closes so the peer sees the response.
+    discard: usize,
+    classified: bool,
     watch: Watch,
     until: u64,
     drain_by: u64,
@@ -141,7 +177,8 @@ impl Connection {
         let number = foreign::open();
         if number == u64::MAX { return None; }
         Some(Connection {
-            socket, session: Session { number }, heard: Vec::new(), said: Vec::new(), sent: 0, is_deaf: false, is_ending: false, has_answered: false, watch: Watch::Reads,
+            socket, session: Session { number }, heard: Vec::new(), said: Vec::new(), sent: 0, is_deaf: false, is_ending: false, has_answered: false,
+            head_len: 0, body_len: 0, ingest_reserved: 0, discard: 0, classified: false, watch: Watch::Reads,
             reply: None, keeps: false, waiting: false, permit: None, reserved: 0, drain_by: 0, until: now.saturating_add(REQUEST_MICROS),
         })
     }
@@ -178,16 +215,38 @@ impl Connection {
     }
 
     /// Takes what TLS has from the peer, up to its end or an error.
-    fn hear(&mut self, now: u64) -> Result<(), Errno> {
+    fn hear(&mut self, now: u64) -> Result<bool, Errno> {
         let mut chunk = [0; CHUNK];
-        while self.heard.len() <= http::MAX_REQUEST {
-            let count = foreign::read(self.session.number, &mut chunk);
-            if count == foreign::WAITS { return Ok(()); }
-            let Ok(count) = usize::try_from(count) else { self.is_deaf = true; return Ok(()); };
+        let limit = if self.head_len == 0 { http::MAX_HEAD } else { self.head_len.saturating_add(self.body_len) };
+        while self.heard.len() < limit {
+            let room = limit.saturating_sub(self.heard.len()).min(CHUNK);
+            let count = foreign::read(self.session.number, chunk.as_mut_slice().get_mut(..room).unwrap_or(&mut []));
+            if count == foreign::WAITS { return Ok(true); }
+            let Ok(count) = usize::try_from(count) else { self.is_deaf = true; return Ok(true); };
             if self.heard.is_empty() { self.until = now.saturating_add(REQUEST_MICROS); }
             self.heard.try_extend_from_copies(chunk.get(..count).unwrap_or(&[])).map_err(|_| NO_MEMORY)?;
         }
-        Ok(())
+        Ok(false)
+    }
+
+    fn discard_peer(&mut self) -> Result<bool, Errno> {
+        let mut chunk = [0; CHUNK];
+        let room = self.discard.min(CHUNK);
+        let count = foreign::read(self.session.number, chunk.as_mut_slice().get_mut(..room).unwrap_or(&mut []));
+        if count == foreign::WAITS { return Ok(true); }
+        let Ok(count) = usize::try_from(count) else { self.is_deaf = true; return Ok(true); };
+        self.discard = self.discard.saturating_sub(count);
+        Ok(false)
+    }
+
+    fn refuse_head(&mut self, head_len: usize, body_len: usize) {
+        let buffered = self.heard.len().saturating_sub(head_len).min(body_len);
+        self.heard.clear();
+        self.discard = body_len.saturating_sub(buffered);
+        self.head_len = 0;
+        self.body_len = 0;
+        self.classified = true;
+        self.keeps = false;
     }
 
     fn begin(&mut self, response: Response) -> Result<(), Errno> {
@@ -214,9 +273,13 @@ impl Connection {
         self.reply = None;
         self.permit = None;
         if self.reserved != 0 { shared.pool.release(self.reserved); self.reserved = 0; }
-        if !self.keeps { foreign::finish(self.session.number); self.is_ending = true; }
+        if self.ingest_reserved != 0 { shared.pool.release_ingest(self.ingest_reserved); self.ingest_reserved = 0; }
+        if !self.keeps && self.discard == 0 { foreign::finish(self.session.number); self.is_ending = true; }
         self.has_answered = true;
-        self.until = micros().saturating_add(if self.heard.is_empty() { IDLE_MICROS } else { REQUEST_MICROS });
+        self.head_len = 0;
+        self.body_len = 0;
+        self.classified = false;
+        self.until = micros().saturating_add(if self.discard != 0 || !self.heard.is_empty() { REQUEST_MICROS } else { IDLE_MICROS });
         Ok(())
     }
 
@@ -226,13 +289,92 @@ impl Connection {
     fn answer(&mut self, shared: &Shared, peer: Peer) -> Result<bool, Errno> {
         let mut digest = [0; 32];
         let certificate = if foreign::peer(self.session.number, &mut digest) == 32 { Some(&digest) } else { None };
+        if !self.classified {
+            let head = match http::parse_head(self.heard.as_slice()) {
+                Ok(None) => return Ok(false),
+                Ok(Some(head)) => head,
+                Err(status) => {
+                    if let Some((head_len, body_len)) = http::declared_body(self.heard.as_slice()) {
+                        self.refuse_head(head_len, body_len);
+                    } else {
+                        self.heard.clear();
+                        self.is_deaf = true;
+                    }
+                    self.keeps = false;
+                    self.begin(Response::error(status, http::code_of(status)).map_err(|_| NO_MEMORY)?)?;
+                    return Ok(true);
+                }
+            };
+            // Head-first admission must fail closed too. Otherwise a revoked principal
+            // can receive a 403 from route_head before the stale-policy response runs.
+            let stale = {
+                let auth = shared.auth.lock();
+                let checked = auth.checked_ms;
+                auth.unlock();
+                !fresh(checked, crate::sys::clocks()?.1)
+            };
+            if stale {
+                let head_len = head.len;
+                let body_len = head.length;
+                let prom = head.path.starts_with("/api/v1/");
+                self.refuse_head(head_len, body_len);
+                self.begin(metrics_server_core::http::failure(prom, 503, "credentials_stale").map_err(|_| NO_MEMORY)?)?;
+                return Ok(true);
+            }
+            let found = {
+                let auth = shared.auth.lock();
+                match http::route_head(&head, &auth.table, certificate) {
+                    Ok(Ok((route, _))) => Ok(Ok(route)),
+                    Ok(Err(response)) => Ok(Err(response)),
+                    Err(error) => Err(error),
+                }
+            };
+            let found = found.map_err(|_| NO_MEMORY)?;
+            let route = match found {
+                Ok(route) => route,
+                Err(response) => {
+                    self.refuse_head(head.len, head.length);
+                    self.begin(response)?;
+                    return Ok(true);
+                }
+            };
+            if route == Route::Ingest && !matches!(head.content_type, Some(value) if value.eq_ignore_ascii_case("application/x-moq-metrics-v4") || value.eq_ignore_ascii_case("application/octet-stream")) {
+                self.refuse_head(head.len, head.length);
+                self.begin(Response::error(415, "unsupported_media_type").map_err(|_| NO_MEMORY)?)?;
+                return Ok(true);
+            }
+            if route == Route::Ingest && !shared.pool.reserve_ingest(head.length) {
+                self.refuse_head(head.len, head.length);
+                self.begin(Response::error(503, "ingest_busy").map_err(|_| NO_MEMORY)?)?;
+                return Ok(true);
+            }
+            self.head_len = head.len;
+            self.body_len = head.length;
+            self.ingest_reserved = if route == Route::Ingest { head.length } else { 0 };
+            self.classified = true;
+        }
+        if self.heard.len() < self.head_len.saturating_add(self.body_len) { return Ok(false); }
         let (response, len, keeps) = match http::parse(self.heard.as_slice()) {
             Ok(None) => return Ok(false),
-            Ok(Some(request)) => (respond(shared, peer, &request, certificate, &mut self.permit)?, request.len, request.keeps),
-            Err(status) => (Some(Response::error(status, http::code_of(status)).map_err(|_| NO_MEMORY)?), self.heard.len(), false),
+            Ok(Some(request)) => {
+                let response = respond(shared, peer, &request, certificate, &mut self.permit)?;
+                if response.is_none() && self.ingest_reserved != 0 { self.ingest_reserved = 0; }
+                else if self.ingest_reserved != 0 { shared.pool.release_ingest(self.ingest_reserved); self.ingest_reserved = 0; }
+                (response, request.len, request.keeps)
+            },
+            Err(status) => {
+                if self.ingest_reserved != 0 { shared.pool.release_ingest(self.ingest_reserved); self.ingest_reserved = 0; }
+                (Some(Response::error(status, http::code_of(status)).map_err(|_| NO_MEMORY)?), self.heard.len(), false)
+            },
         };
         self.keeps = keeps;
+        let shrink = self.body_len > http::MAX_BODY;
         self.heard.drain(..len.min(self.heard.len()));
+        if shrink {
+            let mut fresh = Vec::new();
+            fresh.try_extend_from_copies(self.heard.as_slice()).map_err(|_| NO_MEMORY)?;
+            self.heard = fresh;
+        }
         if let Some(response) = response { self.begin(response)?; } else { self.waiting = true; }
         Ok(true)
     }
@@ -266,9 +408,26 @@ impl Connection {
             }
             if self.waiting { return Ok(Fate::Waits); }
             if self.reply.is_some() { self.say(shared)?; continue; }
-            if !self.is_deaf { self.hear(now)?; }
+            if self.discard != 0 {
+                let needs_socket = self.discard_peer()?;
+                if self.discard == 0 {
+                    foreign::finish(self.session.number);
+                    self.is_ending = true;
+                    continue;
+                }
+                if !needs_socket { continue; }
+                if self.is_deaf { return Ok(Fate::Ends); }
+                match net::read(&self.socket, &mut chunk)? {
+                    None => return Ok(Fate::Waits),
+                    Some(0) => return Ok(Fate::Ends),
+                    Some(count) => if foreign::feed(self.session.number, chunk.get(..count).unwrap_or(&[])) < 0 { return Ok(Fate::Ends); },
+                }
+                continue;
+            }
+            let needs_socket = if self.is_deaf { true } else { self.hear(now)? };
             self.drain()?;
             if !self.said.is_empty() || self.answer(shared, peer)? { continue; }
+            if self.classified && self.heard.len() < self.head_len.saturating_add(self.body_len) && !needs_socket { continue; }
             if self.is_deaf { return Ok(Fate::Ends); }
             match net::read(&self.socket, &mut chunk)? {
                 None => return Ok(Fate::Waits),
@@ -316,9 +475,14 @@ fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Opti
                 start.saturating_add(ms.saturating_mul(1000).min(REQUEST_MICROS)));
             *permit = Some(Permit { revision, prom, deadline });
             let body = if prom { &[] } else { request.body };
-            if shared.pool.submit(peer, revision, grant, role, params, deadline, body)? { return Ok(None); }
+            if shared.pool.submit(peer, revision, grant, role, params, deadline, None, body)? { return Ok(None); }
             http::failure(prom, 503, "query_busy").map_err(|_| NO_MEMORY)?
         }
+        Action::Ingest(grant, role, principal_id) => {
+            *permit = Some(Permit { revision, prom: false, deadline: u64::MAX });
+            if shared.pool.submit(peer, revision, grant, role, None, u64::MAX, Some((request.encoding, principal_id, request.emitter, request.content_type)), request.body)? { return Ok(None); }
+            Response::error(503, "ingest_busy").map_err(|_| NO_MEMORY)?
+        },
     };
     Ok(Some(response))
 }
@@ -360,7 +524,7 @@ pub fn work(shared: &Shared, listener: Descriptor, sessions: usize, number: usiz
     let mut swept = micros();
     let mut revision = shared.revision();
     loop {
-        let wait = worker.earliest.saturating_sub(micros()).div_ceil(1000).min(metrics_server_core::auth::REVOCATION_MS / 2);
+        let wait = worker.earliest.saturating_sub(micros()).div_ceil(1000).min(REVOCATION_MS / 2);
         worker.poll.wait(if again.is_empty() { wait as u32 } else { 0 }, &mut tokens)?;
         let now = micros();
         let going = std::mem::take(&mut again);
@@ -472,8 +636,10 @@ impl Worker<'_> {
         }
         if fate == Fate::Ends {
             let reserved = connection.reserved;
+            let ingest_reserved = connection.ingest_reserved;
             *place = None;
             if reserved != 0 { self.shared.pool.release(reserved); }
+            if ingest_reserved != 0 { self.shared.pool.release_ingest(ingest_reserved); }
         }
         fate == Fate::Goes
     }
@@ -487,8 +653,10 @@ impl Worker<'_> {
                 // Queueing and evaluation are server time. Delivery starts a fresh peer deadline.
                 if !connection.waiting && (connection.until < now || (connection.reserved != 0 && connection.drain_by < now)) {
                     let reserved = connection.reserved;
+                    let ingest_reserved = connection.ingest_reserved;
                     *place = None;
                     if reserved != 0 { self.shared.pool.release(reserved); }
+                    if ingest_reserved != 0 { self.shared.pool.release_ingest(ingest_reserved); }
                 }
             }
         }

@@ -4,9 +4,10 @@
 
 use metrics_core::{Grant, PrincipalRole};
 use metrics_query::QueryError;
-use metrics_server_core::http::{MAX_BODY, Response, failure};
+use metrics_server_core::http::{Encoding, MAX_BODY, Response, failure};
 use metrics_server_core::text::MAX_ANSWER;
 use metrics_server_core::prom::Parameters;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Leveled, Mutex};
 
 use crate::fault::Fault;
@@ -17,13 +18,18 @@ use crate::sys::{Errno, INVALID, NO_MEMORY};
 /// while half the budget drains. Bound queued request copies separately to one maximum answer.
 const BUDGET: usize = 256 << 20;
 const REQUESTS: usize = MAX_ANSWER / MAX_BODY;
+/// Aggregate compressed ingest bodies. A slow peer therefore cannot reserve one maximum body for every open connection.
+pub const INGEST_BODY_BUDGET: usize = 16 << 20;
 pub const READERS: usize = BUDGET / MAX_ANSWER / 2;
 
 #[derive(Copy, Clone, Drop)]
 pub struct Peer { pub worker: usize, pub at: usize, pub session: u64 }
 
 #[derive(Drop)]
-struct Job { peer: Peer, revision: u64, grant: Grant, role: PrincipalRole, params: Option<Parameters>, deadline: u64, body: Vec<u8> }
+enum Kind { Query, Ingest { encoding: Encoding, content_type: Option<String>, emitter: Option<String>, principal_id: u64 } }
+
+#[derive(Drop)]
+struct Job { peer: Peer, revision: u64, grant: Grant, role: PrincipalRole, params: Option<Parameters>, deadline: u64, body: Vec<u8>, kind: Kind }
 
 #[derive(Drop)]
 pub struct Done { pub peer: Peer, pub charge: usize, pub response: Result<Response, QueryError> }
@@ -35,6 +41,7 @@ struct Queue {
     /// Waiting, running or waiting for delivery. Each gets space for a completion.
     outstanding: usize,
     running: usize,
+    ingest_running: usize,
     /// Actual body capacities in the completion queue and on socket workers.
     retained: usize,
     stopped: bool,
@@ -43,6 +50,7 @@ struct Queue {
 pub struct Pool {
     queue: Mutex<Queue, Leveled>,
     changed: Condvar,
+    ingest_reserved: AtomicU64,
     ghost level: { queue ≡ specs.at 0 },
 }
 
@@ -58,26 +66,52 @@ fn position(done: &[Done], worker: usize) -> usize {
     done.iter().position(|item| item.peer.worker == worker).unwrap_or(usize::MAX)
 }
 
+#[total]
+fn runnable(waiting: &[Job], ingest_running: usize, held: usize) -> usize {
+    waiting.iter().position(|job| match &job.kind {
+        Kind::Ingest { .. } => ingest_running == 0,
+        Kind::Query => held.saturating_add(MAX_ANSWER) <= BUDGET,
+    }).unwrap_or(usize::MAX)
+}
+
 impl Pool {
     pub fn new() -> Pool {
-        let queue = Queue { waiting: Vec::new(), done: Vec::new(), outstanding: 0, running: 0, retained: 0, stopped: false };
-        Pool { queue: Mutex::with_level(queue), changed: Condvar::new() }
+        let queue = Queue { waiting: Vec::new(), done: Vec::new(), outstanding: 0, running: 0, ingest_running: 0, retained: 0, stopped: false };
+        Pool { queue: Mutex::with_level(queue), changed: Condvar::new(), ingest_reserved: AtomicU64::new(0) }
     }
 
     /// Small requests may queue behind running jobs. Shed load if even a single reader
     /// cannot start until a peer releases memory, or the request queue is full.
     #[partial]
     #[unconfined]
-    pub fn submit(&self, peer: Peer, revision: u64, grant: Grant, role: PrincipalRole, params: Option<Parameters>, deadline: u64, body: &[u8]) -> Result<bool, Errno> {
+    pub fn submit(&self, peer: Peer, revision: u64, grant: Grant, role: PrincipalRole, params: Option<Parameters>, deadline: u64, ingest: Option<(Encoding, u64, Option<&str>, Option<&str>)>, body: &[u8]) -> Result<bool, Errno> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(body.len()).map_err(|_| NO_MEMORY)?;
         bytes.try_extend_from_copies(body).map_err(|_| NO_MEMORY)?;
+        let kind = if let Some((encoding, principal_id, emitter, content_type)) = ingest {
+            let content_type = if let Some(value) = content_type {
+                let mut copy = String::new();
+                copy.try_push_str(value).map_err(|_| NO_MEMORY)?;
+                Some(copy)
+            } else { None };
+            let emitter = if let Some(value) = emitter {
+                let mut copy = String::new();
+                copy.try_push_str(value).map_err(|_| NO_MEMORY)?;
+                Some(copy)
+            } else { None };
+            Kind::Ingest { encoding, content_type, emitter, principal_id }
+        } else { Kind::Query };
+        let is_ingest = matches!(&kind, Kind::Ingest { .. });
         let mut queue = self.queue.lock();
         let room = queue.outstanding.saturating_add(1).saturating_sub(queue.done.len());
-        let result = if queue.stopped || queue.outstanding >= REQUESTS || queue.retained > BUDGET - MAX_ANSWER { Ok(false) }
+        let result = if queue.stopped || queue.outstanding >= REQUESTS || (!is_ingest && queue.retained > BUDGET - MAX_ANSWER) { Ok(false) }
         else if queue.done.try_reserve(room).is_err() { Err(NO_MEMORY) }
-        else if queue.waiting.try_push(Job { peer, revision, grant, role, params, deadline, body: bytes }).is_err() { Err(NO_MEMORY) }
-        else { queue.outstanding = queue.outstanding.saturating_add(1); Ok(true) };
+        else {
+            let job = Job { peer, revision, grant, role, params, deadline, body: bytes, kind };
+            let pushed = queue.waiting.try_push(job);
+            if pushed.is_err() { Err(NO_MEMORY) } else { queue.outstanding = queue.outstanding.saturating_add(1); Ok(true) }
+        }
+        ;
         queue.unlock();
         self.changed.notify_one();
         result
@@ -90,11 +124,14 @@ impl Pool {
             let mut queue = self.queue.lock();
             let stopped = queue.stopped;
             let held = queue.retained.saturating_add(queue.running.saturating_mul(MAX_ANSWER));
-            let job = if stopped || queue.waiting.is_empty() || held > BUDGET - MAX_ANSWER { None }
-            else {
-                queue.running = queue.running.saturating_add(1);
-                Some(queue.waiting.remove(0))
-            };
+            let at = runnable(queue.waiting.as_slice(), queue.ingest_running, held);
+            let job = if stopped { None }
+            else if at < queue.waiting.len() {
+                let job = queue.waiting.remove(at);
+                if matches!(&job.kind, Kind::Ingest { .. }) { queue.ingest_running = queue.ingest_running.saturating_add(1); }
+                else { queue.running = queue.running.saturating_add(1); }
+                Some(job)
+            } else { None };
             let changed = self.changed.listen();
             queue.unlock();
             if stopped || job.is_some() { return job; }
@@ -132,29 +169,74 @@ impl Pool {
         queue.unlock();
         self.changed.notify_all();
     }
+
+    /// Reserves declared ingest body capacity before the connection reads it.
+    /// The reservation is aggregate across all socket workers.
+    #[partial]
+    #[unconfined]
+    pub fn reserve_ingest(&self, bytes: usize) -> bool {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        loop {
+            let old = self.ingest_reserved.load(Ordering::Acquire);
+            if bytes > (INGEST_BODY_BUDGET as u64).saturating_sub(old) { return false; }
+            let new = old.saturating_add(bytes);
+            if self.ingest_reserved.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).is_ok() { return true; }
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn release_ingest(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        loop {
+            let old = self.ingest_reserved.load(Ordering::Acquire);
+            let new = old.saturating_sub(bytes);
+            if self.ingest_reserved.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).is_ok() { break; }
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn current(shared: &Shared, revision: u64) -> bool {
+    shared.revision() == Some(revision)
 }
 
 #[partial]
 #[unconfined]
 pub fn run(shared: &Shared) -> Result<(), Errno> {
     let pool = &shared.pool;
-    while let Some(Job { peer, revision, grant, role, params, deadline, body }) = pool.next() {
+    while let Some(Job { peer, revision, grant, role, params, deadline, body, kind }) = pool.next() {
         let prom = params.is_some();
+        let is_ingest = matches!(&kind, Kind::Ingest { .. });
         // Reload invalidates even a grant that was valid at submission. Check on both sides
         // of the snapshot, since the writer or a disk read can stall during authorization.
-        let response = if shared.revision() != Some(revision) { failure(prom, 503, "credentials_changed") }
-        else { match shared.store.answer(peer.session, params.as_ref(), deadline, body.as_slice(), &grant, role) {
-            _ if shared.revision() != Some(revision) => failure(prom, 503, "credentials_changed"),
-            Err(Fault::Timeout) => failure(prom, 503, "timeout"),
-            Ok(Some(body)) => Ok(Response::new(200, body)),
-            Ok(None) => failure(prom, 503, "clock_not_confirmed"),
-            Err(Fault::Query(error)) => Response::refused(error, prom),
-            Err(fault) => { shared.store.note(fault); failure(prom, 503, "store_unavailable") }
+        let response = if !current(shared, revision) {
+            if is_ingest { Response::error(503, "credentials_changed") } else { failure(prom, 503, "credentials_changed") }
+        } else { match kind {
+            Kind::Query => match shared.store.answer(peer.session, params.as_ref(), deadline, body.as_slice(), &grant, role) {
+                _ if !current(shared, revision) => failure(prom, 503, "credentials_changed"),
+                Err(Fault::Timeout) => failure(prom, 503, "timeout"),
+                Ok(Some(body)) => Ok(Response::new(200, body)),
+                Ok(None) => failure(prom, 503, "clock_not_confirmed"),
+                Err(Fault::Query(error)) => Response::refused(error, prom),
+                Err(fault) => { shared.store.note(fault); failure(prom, 503, "store_unavailable") }
+            },
+            Kind::Ingest { encoding, content_type, emitter, principal_id } => {
+                let result = crate::serve::ingest(shared, body.as_slice(), encoding, content_type.as_deref(), emitter.as_deref(), grant, role, principal_id, shared.store.health().0.now_ms);
+                match result {
+                    Ok(response) if current(shared, revision) => Ok(response),
+                    Ok(_) => Response::error(503, "credentials_changed"),
+                    Err(_) => Response::error(503, "store_unavailable"),
+                }
+            }
         } };
+        if is_ingest { pool.release_ingest(body.len()); }
         // Exchange the full reservation for the live allocation before admitting more work.
         let charge = match &response { Ok(reply) => reply.body.capacity(), Err(_) => 0 };
         let mut queue = pool.queue.lock();
-        queue.running = queue.running.saturating_sub(1);
+        if is_ingest { queue.ingest_running = queue.ingest_running.saturating_sub(1); }
+        else { queue.running = queue.running.saturating_sub(1); }
         queue.retained = queue.retained.saturating_add(charge);
         let result = queue.done.try_push(Done { peer, response, charge });
         queue.unlock();

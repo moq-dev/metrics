@@ -1,7 +1,6 @@
 // The native `moq-metrics` as its operators and peers see it: a process, its files, its signals and its TLS port.
 //
-// `soak` is the only source of samples until the relay ingest is mounted. Each of its samples is a function of a series and
-// a tick, so everything that an answer should have is computed here again, from nothing that the server says.
+// Each soak sample is a function of a series and a tick. Ingest tests send native frames over TLS.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
@@ -13,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { connect } from "node:tls";
 import { CERTS, HOME, LEVELS, LOAD, answer, ask, call, clean, credentials, fresh, growth, health, identity, load, populated, prepare, read, refuses, run, sha256, start, stop, ticks, until } from "./metrics_server/host.mjs";
 
-import { dashboard, lossMarks, wideHistogram } from "./metrics_server/promql.mjs";
+import { dashboard, encodeFrames, lossMarks, wideHistogram } from "./metrics_server/promql.mjs";
 import { storage } from "./metrics_server/storage.mjs";
 
 before(prepare);
@@ -198,6 +197,9 @@ describe("moq-metrics", { concurrency: true }, () => {
 		const count = (heard) => heard.split("HTTP/1.1 200 OK").length - 1;
 		assert.equal(count(await talk([...last], { pause: 1 })), 1, "one byte at a time");
 		assert.equal(count(await talk([get().repeat(50) + last])), 51, "many at once");
+		// The first TLS read is capped at the header budget. The rest must still be
+		// drained from OpenSSL when it already buffered the body.
+		assert.equal((await call(server, "GET", "/health", { token: "operator", body: "x".repeat(20_000) })).status, 200);
 		assert.match(await talk([`GET / HTTP/1.1\r\nx: ${"y".repeat(20_000)}`]), /^HTTP\/1.1 431 /);
 		assert.match(await talk(["GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"]), /^HTTP\/1.1 501 /);
 		assert.ok(!(await talk([last], { plain: true })).includes("HTTP/"), "without TLS");
@@ -299,6 +301,193 @@ describe("moq-metrics", { concurrency: true }, () => {
 			renameSync(file + ".saved", file);
 		}
 		await stop(server);
+	});
+
+	test("native ingest preserves exponential histograms and ends a gauge before it goes stale", async () => {
+		const server = await start("serve", fresh("data"));
+		const time = Math.floor((await health(server)).now_ms / 1000) * 1000;
+		const frames = await encodeFrames(time, (add, sdk, histogram) => {
+			// Scale -1 gives the middle observation a (1, 4] bucket with geometric midpoint 2.
+			add("soak0/api", "duration", {}, "DeltaHistogram", () => histogram(Float64Array.of(0.5, 1.5, 8), -1), [2]);
+			add("soak0/api", "load", {}, "GaugeInt", (_, i) => i === 0 ?
+				sdk.BatchValue.make("GaugeInt", { _0: 7n }) : sdk.BatchValue.make("EndOfSeries", {}), [2, 1]);
+		});
+		for (const { frame, samples } of frames) {
+			const reply = await call(server, "POST", "/v1/ingest", { token: "writer", body: frame,
+				headers: { "content-type": "application/octet-stream", "x-moq-emitter-id": "api" } });
+			assert.equal(reply.status, 200, reply.text);
+			assert.equal(reply.body.accepted_samples, samples);
+			assert.equal(reply.body.dropped_samples, 0);
+		}
+		const read = (metric, op) => answer(server, `metrics('soak0/**', '${metric}') | ${op} | every 1s | stale 30s`, time - 2000, time + 1);
+		const duration = await read("duration", "increase(5s) | histogram_quantile(0.5)");
+		assert.equal(duration.series[0].kind, "histogram");
+		assert.deepEqual(duration.series[0].points, [[time - 2000, 2], [time - 1000, 2], [time, 2]]);
+		const load = await read("load", "raw | sum");
+		assert.equal(load.series[0].kind, "gauge");
+		assert.deepEqual(load.series[0].points, [[time - 2000, 7]]);
+		await stop(server);
+	});
+
+	test("an atomic ingest too large for an empty ring asks the sender to split it", async () => {
+		const sizing = await start("serve", fresh("data"));
+		const { ring_bytes } = await health(sizing);
+		await stop(sizing);
+		// Leave room for the initial four points, but no growth of the pinned series.
+		const server = await start("serve", fresh("data"), "--ring-bytes", String(ring_bytes + 512));
+		const time = (await health(server)).now_ms;
+		const push = async (ages) => {
+			const [{ frame }] = await encodeFrames(time, (add, sdk) => {
+				add("soak0/api", "requests", {}, "DeltaCounterInt", () => sdk.BatchValue.make("CounterInt", { _0: 1n }), ages);
+			});
+			return call(server, "POST", "/v1/ingest", { token: "writer", body: frame,
+				headers: { "content-type": "application/octet-stream", "x-moq-emitter-id": "api" } });
+		};
+		const refused = await push([4, 3, 2, 1, 0]);
+		assert.equal(refused.status, 413, refused.text);
+		assert.deepEqual(refused.body, { error: "envelope_too_large" });
+		const split = await push([4, 3, 2, 1]);
+		assert.equal(split.status, 200, split.text);
+		assert.equal(split.body.accepted_samples, 4);
+		await stop(server);
+	});
+
+	test("native ingest is authenticated, deduplicated, and bounds slow bodies", async () => {
+		const data = fresh("data");
+		const retention = ["--workers", "1", "--raw-ms", "2000000000000", "--minute-ms", "3000000000000", "--hour-ms", "4000000000000"];
+		const server = await start("serve", data, ...retention);
+		// Use the SDK fixture so the TLS path exercises a real sample, while the second
+		// push verifies the store's durable request deduplication.
+		const frame = Buffer.from(readFileSync(new URL("./fixtures/metrics_sdk_batch.hex", import.meta.url), "utf8").trim(), "hex");
+		const headers = { "content-type": "application/x-moq-metrics-v4", "x-moq-emitter-id": "worker-a" };
+		const push = (on, body = frame, token = "operator", extra = {}) => call(on, "POST", "/v1/ingest", { token, body, headers: { ...headers, ...extra } });
+		const accepted = await push(server);
+		assert.equal(accepted.status, 200);
+		assert.ok(accepted.body.accepted_samples > 0);
+		assert.ok(accepted.body.accepted_events > 0);
+		const duplicate = await push(server);
+		assert.equal(duplicate.status, 200);
+		assert.equal(duplicate.body.duplicate, true);
+		const denied = await call(server, "POST", "/v1/ingest", { token: "reader", body: frame, headers });
+		assert.equal(denied.status, 403);
+		const crossTenant = await push(server, frame, "writer");
+		assert.equal(crossTenant.status, 403);
+
+		// The fixture has Delta series. They require an explicit emitter identity.
+		const missingEmitter = await call(server, "POST", "/v1/ingest", { token: "operator", body: frame, headers: { "content-type": headers["content-type"] } });
+		assert.equal(missingEmitter.status, 400);
+
+		// Keep the wire shape valid while changing the dictionary scope and metric name
+		// to exercise both tenant and reserved-name authorization over TLS.
+		const reserved = Buffer.from(frame);
+		Buffer.from("soak0/servicex").copy(reserved, 24);
+		Buffer.from("moq.foo0").copy(reserved, 39);
+		const reservedResponse = await push(server, reserved, "writer");
+		assert.equal(reservedResponse.status, 403);
+
+		// A compressed frame is admitted after bounded decoding. A frame that expands
+		// beyond the decoded cap is rejected before wire decoding.
+		const frameB = Buffer.from(frame);
+		frameB[21] += 1;
+		const compressedBody = execFileSync("zstd", ["--quiet", "--stdout"], { input: frameB });
+		const compressed = await push(server, compressedBody, "operator", { "content-encoding": "zstd", "x-moq-emitter-id": "worker-zstd" });
+		assert.equal(compressed.status, 200, compressed.text);
+		assert.ok(compressed.body.accepted_samples > 0);
+		const bomb = execFileSync("zstd", ["--quiet", "--stdout"], { input: Buffer.alloc(1 * 2 ** 20 + 1) });
+		const expanded = await push(server, bomb, "operator", { "content-encoding": "zstd", "x-moq-emitter-id": "bomb" });
+		assert.equal(expanded.status, 413);
+
+		// Authorization happens on the head. The anonymous peer sends no body at all,
+		// yet receives its refusal for a body larger than the query cap.
+		const headOnly = await new Promise((done, fail) => {
+			const socket = connect({ host: "127.0.0.1", port: server.port, ca: read("root.pem"), servername: "localhost" });
+			socket.once("error", fail);
+			socket.once("secureConnect", () => socket.write("POST /v1/ingest HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-moq-metrics-v4\r\nContent-Length: 131073\r\n\r\n"));
+			socket.once("data", (part) => { done(part.toString()); socket.destroy(); });
+		});
+		assert.match(headOnly, /^HTTP\/1\.1 401 /);
+
+		// Round-trip the native frame through the query endpoint, including a metric
+		// and an event. Distinct Delta emitters use distinct request frames and retry
+		// their exact bytes without double counting.
+		const requests = await answer(server, "metrics('tenant/service/**', 'requests') | increase(1s) | sum", 0, 2_000);
+		assert.ok(requests.series.length > 0);
+		const events = await answer(server, "events('tenant/service/**')", 0, 2_000);
+		assert.ok(events.events.some((event) => event.kind === "requests"));
+		const requestTotal = (body) => body.series.flatMap((series) => series.points).reduce((sum, point) => sum + point[1], 0);
+		const beforeWorkerB = requestTotal(requests);
+		const workerB = await push(server, frame, "operator", { "x-moq-emitter-id": "worker-b" });
+		assert.equal(workerB.status, 200);
+		assert.ok(workerB.body.accepted_samples > 0);
+		assert.equal(workerB.body.duplicate, undefined);
+		const afterWorkerB = await answer(server, "metrics('tenant/service/**', 'requests') | increase(1s) | sum", 0, 2_000);
+		assert.ok(requestTotal(afterWorkerB) > beforeWorkerB);
+		const workerBDuplicate = await push(server, frame, "operator", { "x-moq-emitter-id": "worker-b" });
+		assert.equal(workerBDuplicate.body.duplicate, true);
+		const afterWorkerBRetry = await answer(server, "metrics('tenant/service/**', 'requests') | increase(1s) | sum", 0, 2_000);
+		assert.equal(requestTotal(afterWorkerBRetry), requestTotal(afterWorkerB));
+
+		// A previously seen batch id from the same emitter is stale even when the
+		// request digest is different. Keep the varint framing valid while advancing
+		// the emitter past the store's stale window.
+		const withBatchId = (source, batchId) => {
+			const encoded = [];
+			do {
+				let byte = batchId & 0x7f;
+				batchId >>>= 7;
+				if (batchId !== 0) byte |= 0x80;
+				encoded.push(byte);
+			} while (batchId !== 0);
+			return Buffer.concat([source.subarray(0, 21), Buffer.from(encoded), source.subarray(22)]);
+		};
+		for (let batchId = 5; batchId <= 132; batchId++) {
+			const advanced = await push(server, withBatchId(frame, batchId), "operator", { "x-moq-emitter-id": "worker-a" });
+			assert.equal(advanced.status, 200, advanced.text);
+		}
+		const staleFrame = withBatchId(frame, 0);
+		const stale = await push(server, staleFrame, "operator", { "x-moq-emitter-id": "worker-a" });
+		assert.equal(stale.status, 409, stale.text);
+
+		const bodyLength = 1 * 2 ** 20;
+		const head = `POST /v1/ingest HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer operator\r\nContent-Type: application/x-moq-metrics-v4\r\nX-Moq-Emitter-Id: slow\r\nContent-Length: ${bodyLength}\r\n\r\n`;
+		const slow = async () => {
+			const socket = connect({ host: "127.0.0.1", port: server.port, ca: read("root.pem"), servername: "localhost" });
+			await once(socket, "secureConnect");
+			socket.write(`${head}x`);
+			return socket;
+		};
+		const sockets = await Promise.all(Array.from({ length: 16 }, slow));
+		// Let the single worker classify all sixteen complete headers before asking for the seventeenth.
+		await call(server, "GET", "/health", { token: "operator" });
+		const refused = await new Promise((done, fail) => {
+			let text = "";
+			const socket = connect({ host: "127.0.0.1", port: server.port, ca: read("root.pem"), servername: "localhost" });
+			socket.on("error", fail);
+			socket.on("data", (part) => (text += part.toString()));
+			socket.on("close", () => done(text));
+			socket.once("secureConnect", () => socket.end(`${head}x`));
+		});
+		assert.match(refused, /^HTTP\/1\.1 503 /);
+		for (const socket of sockets) socket.destroy();
+
+		// Emitter-table pressure is reported as bounded backpressure, with no
+		// second HTTP deduplication structure involved.
+		const limited = await start("serve", fresh("limited"), "--max-emitters", "1", ...retention);
+		const firstEmitter = await push(limited, frame, "operator", { "x-moq-emitter-id": "limited-a" });
+		assert.equal(firstEmitter.status, 200, firstEmitter.text);
+		const secondEmitter = await push(limited, frame, "operator", { "x-moq-emitter-id": "limited-b" });
+		assert.equal(secondEmitter.status, 429, secondEmitter.text);
+		await stop(limited);
+
+		// A committed request survives a crash and remains a durable duplicate after
+		// restart, without a second deduplication layer in the HTTP server.
+		server.child.kill("SIGKILL");
+		await server.ended;
+		const restarted = await start("serve", data, ...retention);
+		const afterCrash = await push(restarted);
+		assert.equal(afterCrash.status, 200);
+		assert.equal(afterCrash.body.duplicate, true);
+		await stop(restarted);
 	});
 
 	test("slow TLS readers share a byte budget and give it back", async () => {

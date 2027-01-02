@@ -16,7 +16,7 @@ async function finish(server, source) {
 	assert.equal((await server.ended).signal, "SIGKILL");
 }
 
-export async function sampleFrames(data, time, populate, batch = 1024) {
+export async function encodeFrames(time, populate) {
 	const api = await load();
 	const { metrics_sdk: sdk, metrics_wire: wire, types } = api;
 	const text = (s) => api.copy(new TextEncoder().encode(s));
@@ -28,7 +28,6 @@ export async function sampleFrames(data, time, populate, batch = 1024) {
 		return fields[0];
 	};
 	const frames = [];
-	const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
 	const add = (scope, name, pairs, kind, value, ages = [2, 1, 0]) => api.arena(() => {
 		const events = kind === "Event" ? [sdk.BatchEvent.make({
 			seq: 1n, timestamp_ms: BigInt(time), labels: labels({}), fields: labels({}),
@@ -39,12 +38,18 @@ export async function sampleFrames(data, time, populate, batch = 1024) {
 		}));
 		const frame = api.copyBytes(ok(sdk.encode_batch(1n, BigInt(frames.length + 1), text(scope), text(name), labels(pairs),
 			types.Vec_metrics_sdk_api_BatchSample.make(samples), types.Vec_metrics_sdk_api_BatchEvent.make(events))));
-		frames.push(Buffer.concat([u32(frame.length), frame, u32(samples.length)]));
+		frames.push({ frame, samples: samples.length });
 	});
 	const histogram = (values, scale) => sdk.BatchValue.make("Histogram", {
 		_0: ok(sdk.sketch_histogram(api.copy(new Uint8Array(values.buffer)), scale, 160)),
 	});
 	populate(add, sdk, histogram);
+	return frames;
+}
+
+export async function sampleFrames(data, time, populate, batch = 1024) {
+	const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+	const frames = (await encodeFrames(time, populate)).map(({ frame, samples }) => Buffer.concat([u32(frame.length), frame, u32(samples)]));
 	mkdirSync(data, { recursive: true });
 	const records = [];
 	for (let i = 0; i < frames.length; i += batch) {

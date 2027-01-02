@@ -4,19 +4,47 @@
 //! versions, bodies in chunks, lines that go on, and names or lengths that come twice.
 
 use metrics_query::QueryError;
+use metrics_block::BlockHash;
+use metrics_core::{Grant, PrincipalRole};
+use metrics_ring::CommitSummary;
+use metrics_store::{Envelope, FrameSource, StoreError};
+use metrics_wire::{Batch, Labels, SeriesKind, WireError};
+use metrics_wire::model::MAX_FRAME_BYTES;
 use crate::auth::{Action, AuthTable, Denied, Principal};
+use crate::engine::Refusal;
 use crate::text::{own, push, push_number, push_text, read_number};
 
 /// The most bytes of a request before its body, with the empty line, and how many headers it may have.
 pub const MAX_HEAD: usize = 16 << 10;
 const MAX_HEADERS: usize = 64;
-/// A query has at most 16 KiB, of which an escape may take several for each.
+/// The body cap for a query. Ingest has a separate compressed cap below.
 pub const MAX_BODY: usize = 128 << 10;
+/// The largest compressed native ingest body held by one request.
+pub const MAX_INGEST_BODY: usize = MAX_FRAME_BYTES;
+/// The largest native ingest body after bounded decompression.
+pub const MAX_INGEST_DECODED: usize = MAX_FRAME_BYTES;
 /// The most bytes of one request, so more never have to be kept.
-pub const MAX_REQUEST: usize = MAX_HEAD + MAX_BODY;
+pub const MAX_REQUEST: usize = MAX_HEAD + MAX_INGEST_BODY;
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum Method { Get, Post }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Encoding { Identity, Zstd }
+
+/// The request line and headers, available before the body is read.
+#[derive(Copy, Clone, Drop)]
+pub struct Head<'a> {
+    pub method: Method,
+    pub path: &'a str,
+    pub token: Option<&'a str>,
+    pub length: usize,
+    pub encoding: Encoding,
+    pub content_type: Option<&'a str>,
+    pub emitter: Option<&'a str>,
+    pub keeps: bool,
+    pub len: usize,
+}
 
 /// One request in the bytes of its connection.
 #[derive(Copy, Clone, Drop)]
@@ -24,6 +52,9 @@ pub struct Request<'a> {
     pub method: Method,
     pub path: &'a str,
     pub token: Option<&'a str>,
+    pub encoding: Encoding,
+    pub content_type: Option<&'a str>,
+    pub emitter: Option<&'a str>,
     pub body: &'a [u8],
     /// Whether another one may follow it.
     pub keeps: bool,
@@ -49,10 +80,19 @@ fn head_len(bytes: &[u8]) -> Option<usize> {
 fn trim(value: &str) -> &str { value.trim_matches(|ch: char| ch == ' ' || ch == '\t') }
 
 #[derive(Copy, Clone, Drop)]
-struct Headers<'a> { token: Option<&'a str>, length: Option<usize>, has_host: bool, closes: bool }
+struct Headers<'a> {
+    token: Option<&'a str>,
+    length: Option<usize>,
+    encoding: Encoding,
+    has_encoding: bool,
+    content_type: Option<&'a str>,
+    emitter: Option<&'a str>,
+    has_host: bool,
+    closes: bool,
+}
 
 fn headers<'a>(head: &'a str) -> Result<Headers<'a>, u16> {
-    let mut found = Headers { token: None, length: None, has_host: false, closes: false };
+    let mut found = Headers { token: None, length: None, encoding: Encoding::Identity, has_encoding: false, content_type: None, emitter: None, has_host: false, closes: false };
     let mut count = 0usize;
     for line in head.split("\r\n") {
         if line.is_empty() { continue; }
@@ -68,12 +108,22 @@ fn headers<'a>(head: &'a str) -> Result<Headers<'a>, u16> {
         } else if name.eq_ignore_ascii_case("content-length") {
             if found.length.is_some() { return Err(400); }
             let Some(length) = read_number(value) else { return Err(400); };
-            if length > MAX_BODY as u64 { return Err(413); }
+            if length > MAX_INGEST_BODY as u64 { return Err(413); }
             found.length = Some(length as usize);
         } else if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("upgrade") {
             return Err(501);
         } else if name.eq_ignore_ascii_case("content-encoding") {
-            return Err(415);
+            if found.has_encoding { return Err(400); }
+            found.has_encoding = true;
+            found.encoding = if value.eq_ignore_ascii_case("identity") { Encoding::Identity }
+                else if value.eq_ignore_ascii_case("zstd") { Encoding::Zstd }
+                else { return Err(415); };
+        } else if name.eq_ignore_ascii_case("content-type") {
+            if found.content_type.is_some() { return Err(400); }
+            found.content_type = Some(value);
+        } else if name.eq_ignore_ascii_case("x-moq-emitter-id") {
+            if found.emitter.is_some() || value.is_empty() || value.len() > 128 { return Err(400); }
+            found.emitter = Some(value);
         } else if name.eq_ignore_ascii_case("expect") {
             return Err(417);
         } else if name.eq_ignore_ascii_case("connection") {
@@ -89,30 +139,68 @@ fn headers<'a>(head: &'a str) -> Result<Headers<'a>, u16> {
     Ok(found)
 }
 
-/// The first request of the bytes. Nothing if some of it is still to come, and the status that refuses it if it can't be
-/// one, after which nobody knows where the next one starts.
-pub fn parse(bytes: &[u8]) -> Result<Option<Request<'_>>, u16>
-    ensures { (request : _) → result ≡ Ok (Some request) → request.len ≤ length bytes.now }
-    ensures bounded { result ≡ Ok None → length bytes.now < 147456 }
-{
-    let Some(head) = head_len(bytes) else { return if bytes.len() >= MAX_HEAD { Err(431) } else { Ok(None) }; };
-    let Some(text) = bytes.get(..head).and_then(|head| std::str::from_utf8(head).ok()) else { return Err(400); };
+fn request_line<'a>(text: &'a str) -> Result<(Method, &'a str, Headers<'a>), u16> {
     let Some((line, rest)) = text.split_once("\r\n") else { return Err(400); };
     let mut words = line.split(' ');
     let (Some(method), Some(path), Some(version), None) = (words.next(), words.next(), words.next(), words.next()) else { return Err(400); };
     if version != "HTTP/1.1" { return Err(505); }
     let method = match method { "GET" => Method::Get, "POST" => Method::Post, _ => return Err(405) };
     if !path.starts_with('/') { return Err(400); }
-    let found = headers(rest)?;
+    Ok((method, path, headers(rest)?))
+}
+
+fn route_body_limit(path: &str) -> usize { if path == "/v1/ingest" { MAX_INGEST_BODY } else { MAX_BODY } }
+
+/// Parses only the request line and headers. This is deliberately usable before a body is buffered.
+pub fn parse_head(bytes: &[u8]) -> Result<Option<Head<'_>>, u16>
+    ensures { (request : _) → result ≡ Ok (Some request) → request.len ≤ length bytes.now }
+    ensures bounded { result ≡ Ok None → length bytes.now < types.http-MAX_HEAD }
+{
+    let Some(head) = head_len(bytes) else { return if bytes.len() >= MAX_HEAD { Err(431) } else { Ok(None) }; };
+    let Some(text) = bytes.get(..head).and_then(|head| std::str::from_utf8(head).ok()) else { return Err(400); };
+    let (method, path, found) = request_line(text)?;
     let length = match (method, found.length) { (Method::Post, None) => return Err(411), (_, length) => length.unwrap_or(0) };
-    let end = head.saturating_add(length);
+    if length > route_body_limit(path) { return Err(413); }
+    Ok(Some(Head { method, path, token: found.token, length, encoding: found.encoding, content_type: found.content_type, emitter: found.emitter, keeps: !found.closes, len: head }))
+}
+
+/// Recovers a complete head's declared body length after a head-level refusal so the native
+/// worker can drain the body before closing the TLS session. Invalid or incomplete heads have
+/// no known boundary and return `None`.
+pub fn declared_body(bytes: &[u8]) -> Option<(usize, usize)> {
+    let head = head_len(bytes)?;
+    let text = std::str::from_utf8(bytes.get(..head)?).ok()?;
+    let mut length = 0usize;
+    let mut seen = false;
+    for line in text.split("\r\n").skip(1) {
+        if line.is_empty() { continue; }
+        let Some((name, value)) = line.split_once(':') else { return None; };
+        if name.eq_ignore_ascii_case("content-length") {
+            if seen { return None; }
+            let value = trim(value);
+            let parsed = read_number(value)?;
+            length = usize::try_from(parsed).unwrap_or(usize::MAX);
+            seen = true;
+        }
+    }
+    Some((head, if seen { length } else { 0 }))
+}
+
+/// The first request of the bytes. Nothing if some of it is still to come, and the status that refuses it if it can't be
+/// one, after which nobody knows where the next one starts.
+pub fn parse(bytes: &[u8]) -> Result<Option<Request<'_>>, u16>
+    ensures { (request : _) → result ≡ Ok (Some request) → request.len ≤ length bytes.now }
+    ensures bounded { result ≡ Ok None → length bytes.now < types.http-MAX_REQUEST }
+{
+    let Some(found) = parse_head(bytes)? else { return Ok(None); };
+    let end = found.len.saturating_add(found.length);
     // Whoever waits for more has less than a whole request, so what it keeps is bounded.
-    let Some(body) = bytes.get(head..end) else { return if bytes.len() >= MAX_REQUEST { Err(413) } else { Ok(None) }; };
-    Ok(Some(Request { method, path, token: found.token, body, keeps: !found.closes, len: end }))
+    let Some(body) = bytes.get(found.len..end) else { return if bytes.len() >= MAX_REQUEST { Err(413) } else { Ok(None) }; };
+    Ok(Some(Request { method: found.method, path: found.path, token: found.token, encoding: found.encoding, content_type: found.content_type, emitter: found.emitter, body, keeps: found.keeps, len: end }))
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub enum Route { Health, Query, Prometheus }
+pub enum Route { Health, Query, Ingest, Prometheus }
 
 fn denied(denied: Denied, prom: bool) -> Result<Response, QueryError> {
     let (status, code) = match denied {
@@ -129,25 +217,38 @@ pub fn failure(prom: bool, status: u16, code: &str) -> Result<Response, QueryErr
 
 /// Finds the route of a request, for somebody who may have it. The paths of push are there so that nobody without `push`
 /// gets another answer than that, but nothing is mounted at them yet.
-pub fn route<'a>(request: &Request<'_>, table: &'a AuthTable, certificate: Option<&[u8; 32]>) -> Result<Result<(Route, &'a Principal), Response>, QueryError> {
-    let prom = request.path.starts_with("/api/v1/");
-    let (action, method, route) = match request.path {
+fn route_path<'a>(method: Method, path: &str, token: Option<&str>, table: &'a AuthTable, certificate: Option<&[u8; 32]>) -> Result<Result<(Route, &'a Principal), Response>, QueryError> {
+    let prom = path.starts_with("/api/v1/");
+    let (action, expected, route) = match path {
         "/health" => (Action::Health, Method::Get, Some(Route::Health)),
         "/v1/query" => (Action::Query, Method::Post, Some(Route::Query)),
-        path if crate::prom::endpoint(path).is_some() => (Action::Query, request.method, Some(Route::Prometheus)),
+        "/v1/ingest" => (Action::Push, Method::Post, Some(Route::Ingest)),
+        path if crate::prom::endpoint(path).is_some() => (Action::Query, method, Some(Route::Prometheus)),
         "/api/v1/write" | "/api/v1/import/prometheus" | "/v1/metrics" => (Action::Push, Method::Post, None),
         _ => {
             // Only somebody who is known learns what isn't here.
-            return Ok(Err(match table.identify(request.token, certificate) { Ok(_) => failure(prom, 404, "not_found")?, Err(reason) => denied(reason, prom)? }));
+            return Ok(Err(match table.identify(token, certificate) { Ok(_) => failure(prom, 404, "not_found")?, Err(reason) => denied(reason, prom)? }));
         }
     };
-    let principal = match table.authorize(request.token, certificate, action) { Ok(principal) => principal, Err(reason) => return Ok(Err(denied(reason, prom)?)) };
-    if route == Some(Route::Prometheus) {
+    let principal = match table.authorize(token, certificate, action) { Ok(principal) => principal, Err(reason) => return Ok(Err(denied(reason, prom)?)) };
+    if method != expected { return Ok(Err(failure(prom, 405, "method_not_allowed")?)); }
+    Ok(match route { Some(route) => Ok((route, principal)), None => Err(failure(prom, 501, "not_mounted")?) })
+}
+
+pub fn route_head<'a>(head: &Head<'_>, table: &'a AuthTable, certificate: Option<&[u8; 32]>) -> Result<Result<(Route, &'a Principal), Response>, QueryError> {
+    route_path(head.method, head.path, head.token, table, certificate)
+}
+
+pub fn route<'a>(request: &Request<'_>, table: &'a AuthTable, certificate: Option<&[u8; 32]>) -> Result<Result<(Route, &'a Principal), Response>, QueryError> {
+    let found = route_path(request.method, request.path, request.token, table, certificate)?;
+    if let Ok((route, _)) = &found {
+        if request.encoding == Encoding::Zstd && *route != Route::Ingest { return Ok(Err(Response::error(415, "unsupported_encoding")?)); }
+    }
+    if let Ok((Route::Prometheus, _)) = &found {
         if request.method == Method::Get && !request.body.is_empty() { return Ok(Err(crate::prom::error(400, "unexpected_body")?)); }
         if request.path.len().saturating_add(request.body.len()) > MAX_BODY { return Ok(Err(crate::prom::error(413, "body_too_large")?)); }
     }
-    if request.method != method { return Ok(Err(Response::error(405, "method_not_allowed")?)); }
-    Ok(match route { Some(route) => Ok((route, principal)), None => Err(Response::error(501, "not_mounted")?) })
+    Ok(found)
 }
 
 impl Response {
@@ -205,6 +306,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        409 => "Conflict",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
@@ -213,6 +315,7 @@ fn reason(status: u16) -> &'static str {
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
         417 => "Expectation Failed",
+        429 => "Too Many Requests",
         422 => "Unprocessable Content",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
@@ -225,4 +328,149 @@ fn reason(status: u16) -> &'static str {
 /// The code that goes with a status that `parse` gives.
 pub fn code_of(status: u16) -> &'static str {
     match status { 401 => "unauthenticated", 405 => "method_not_allowed", 411 => "length_required", 413 => "body_too_large", 415 => "unsupported_encoding", 431 => "head_too_large", 501 => "not_implemented", 505 => "version_not_supported", _ => "invalid_request" }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum IngestError {
+    UnsupportedMediaType,
+    EmitterRequired,
+    TooLarge,
+    EnvelopeTooLarge,
+    InvalidWire,
+    Allocation,
+    Invalid,
+}
+
+#[derive(Drop)]
+pub struct PreparedIngest { pub envelope: Envelope, pub samples: u64 }
+
+fn ingest_has_delta(batch: &Batch) -> bool {
+    for group in batch.groups() {
+        if matches!(group.kind(), SeriesKind::DeltaCounterInt { .. } | SeriesKind::DeltaCounterFloat { .. } | SeriesKind::DeltaHistogram { .. }) { return true; }
+    }
+    false
+}
+
+pub fn ingest_content_type(value: Option<&str>) -> Result<(), IngestError> {
+    let Some(value) = value else { return Err(IngestError::UnsupportedMediaType); };
+    if value.eq_ignore_ascii_case("application/x-moq-metrics-v4") || value.eq_ignore_ascii_case("application/octet-stream") { Ok(()) }
+    else { Err(IngestError::UnsupportedMediaType) }
+}
+
+fn ingest_store(error: StoreError) -> IngestError {
+    match error {
+        StoreError::Allocation => IngestError::Allocation,
+        StoreError::Limit => IngestError::EnvelopeTooLarge,
+        _ => IngestError::Invalid,
+    }
+}
+
+fn ingest_identity(principal_id: u64, emitter: Option<&str>) -> Result<u64, IngestError> {
+    let mut bytes = Vec::new();
+    bytes.try_extend_from_slice(b"moq-metrics-ingest-v4-emitter").map_err(|_| IngestError::Allocation)?;
+    bytes.try_extend_from_slice(&principal_id.to_be_bytes()).map_err(|_| IngestError::Allocation)?;
+    if let Some(emitter) = emitter {
+        bytes.try_push(1).map_err(|_| IngestError::Allocation)?;
+        bytes.try_extend_from_slice(&(emitter.len() as u64).to_be_bytes()).map_err(|_| IngestError::Allocation)?;
+        bytes.try_extend_from_slice(emitter.as_bytes()).map_err(|_| IngestError::Allocation)?;
+    } else { bytes.try_push(0).map_err(|_| IngestError::Allocation)?; }
+    Ok((BlockHash::of(bytes.as_slice()).map_err(|_| IngestError::Allocation)?.low % 0x1_0000_0000_0000_0000) as u64)
+}
+
+fn ingest_request_id(principal_id: u64, emitter: Option<&str>, frame: &[u8]) -> Result<u128, IngestError> {
+    let mut bytes = Vec::new();
+    bytes.try_extend_from_slice(b"moq-metrics-ingest-v4-emitter").map_err(|_| IngestError::Allocation)?;
+    bytes.try_extend_from_slice(&principal_id.to_be_bytes()).map_err(|_| IngestError::Allocation)?;
+    if let Some(emitter) = emitter {
+        bytes.try_push(1).map_err(|_| IngestError::Allocation)?;
+        bytes.try_extend_from_slice(&(emitter.len() as u64).to_be_bytes()).map_err(|_| IngestError::Allocation)?;
+        bytes.try_extend_from_slice(emitter.as_bytes()).map_err(|_| IngestError::Allocation)?;
+    } else { bytes.try_push(0).map_err(|_| IngestError::Allocation)?; }
+    bytes.try_extend_from_slice(&(frame.len() as u64).to_be_bytes()).map_err(|_| IngestError::Allocation)?;
+    bytes.try_extend_from_slice(frame).map_err(|_| IngestError::Allocation)?;
+    let digest = BlockHash::of(bytes.as_slice()).map_err(|_| IngestError::Allocation)?;
+    Ok(digest.high ^ digest.low)
+}
+
+/// Validates one already-decoded frame and builds the exact envelope submitted
+/// by both the simulator and native server.
+pub fn prepare_ingest(frame: &[u8], content: Option<&str>, emitter: Option<&str>, grant: Grant, role: PrincipalRole, principal_id: u64, now_ms: u64) -> Result<PreparedIngest, IngestError> {
+    ingest_content_type(content)?;
+    let batch = match Batch::decode(frame) {
+        Ok(batch) => batch,
+        Err(WireError::Allocation) => return Err(IngestError::Allocation),
+        Err(WireError::Limit) => return Err(IngestError::TooLarge),
+        Err(_) => return Err(IngestError::InvalidWire),
+    };
+    if ingest_has_delta(&batch) && emitter.is_none() { return Err(IngestError::EmitterRequired); }
+    let emitter_id = ingest_identity(principal_id, emitter)?;
+    let source = FrameSource::new(emitter_id, grant, role, Labels::empty()).encode().map_err(ingest_store)?;
+    let mut envelope = Envelope::new(source.as_slice()).map_err(ingest_store)?;
+    envelope.push_frame(frame).map_err(ingest_store)?;
+    envelope.set_request(ingest_request_id(principal_id, emitter, frame)?, now_ms.saturating_add(metrics_store::REQUEST_WINDOW_MS));
+    Ok(PreparedIngest { envelope, samples: batch.sample_count() as u64 })
+}
+
+pub fn ingest_error(error: IngestError) -> Result<Response, QueryError> {
+    let (status, code) = match error {
+        IngestError::UnsupportedMediaType => (415, "unsupported_media_type"),
+        IngestError::EmitterRequired => (400, "emitter_id_required"),
+        IngestError::TooLarge => (413, "decoded_body_too_large"),
+        IngestError::EnvelopeTooLarge => (413, "envelope_too_large"),
+        IngestError::InvalidWire => (400, "invalid_metrics_wire"),
+        IngestError::Allocation => (503, "out_of_memory"),
+        IngestError::Invalid => (400, "invalid_ingest"),
+    };
+    Response::error(status, code)
+}
+
+pub fn ingest_accepted(summary: CommitSummary) -> Result<Response, QueryError> {
+    let mut body = String::new();
+    push(&mut body, "{\"accepted_samples\":")?;
+    push_number(&mut body, summary.stored.saturating_add(summary.folded) as u64)?;
+    push(&mut body, ",\"accepted_events\":")?;
+    push_number(&mut body, summary.events_stored as u64)?;
+    push(&mut body, ",\"dropped_samples\":")?;
+    push_number(&mut body, summary.dropped() as u64)?;
+    push(&mut body, ",\"dropped_events\":")?;
+    push_number(&mut body, summary.dropped_events() as u64)?;
+    push(&mut body, ",\"drops\":{\"cardinality\":")?;
+    push_number(&mut body, summary.dropped_cardinality as u64)?;
+    push(&mut body, ",\"late\":")?;
+    push_number(&mut body, summary.dropped_late as u64)?;
+    push(&mut body, ",\"future\":")?;
+    push_number(&mut body, summary.dropped_future as u64)?;
+    push(&mut body, ",\"kind\":")?;
+    push_number(&mut body, summary.dropped_kind as u64)?;
+    push(&mut body, ",\"range\":")?;
+    push_number(&mut body, summary.dropped_range as u64)?;
+    push(&mut body, ",\"bytes\":")?;
+    push_number(&mut body, summary.dropped_bytes as u64)?;
+    push(&mut body, ",\"unmatched_ends\":")?;
+    push_number(&mut body, summary.unmatched_ends as u64)?;
+    push(&mut body, ",\"duplicate_events\":")?;
+    push_number(&mut body, summary.dropped_events_duplicate as u64)?;
+    push(&mut body, ",\"event_limit\":")?;
+    push_number(&mut body, summary.dropped_events_limit as u64)?;
+    push(&mut body, "}}")?;
+    Ok(Response::new(200, body))
+}
+
+pub fn ingest_duplicate() -> Result<Response, QueryError> {
+    Ok(Response::new(200, own("{\"duplicate\":true,\"accepted_samples\":0,\"accepted_events\":0,\"dropped_samples\":0,\"dropped_events\":0}")?))
+}
+
+pub fn ingest_refusal_response(refusal: Refusal) -> Result<Response, QueryError> {
+    let (status, code) = match refusal {
+        Refusal::Unauthorized => (403, "forbidden"),
+        Refusal::Duplicate => (200, "duplicate"),
+        Refusal::Stale => (409, "stale"),
+        Refusal::Backpressure => (429, "backpressure"),
+        Refusal::ClockJump => (503, "clock_not_confirmed"),
+        Refusal::Halted => (503, "store_unavailable"),
+        Refusal::Allocation => (503, "out_of_memory"),
+        Refusal::Limit => (413, "envelope_too_large"),
+        Refusal::Invalid => (400, "invalid_ingest"),
+    };
+    Response::error(status, code)
 }

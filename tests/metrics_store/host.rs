@@ -266,7 +266,7 @@ impl StoreDriver {
             }
         }
         match self.engine.commit_append() {
-            Ok(()) => AppendOutcome::Committed,
+            Ok(_) => AppendOutcome::Committed,
             Err(error) => {
                 self.last_error = Some(error.into());
                 AppendOutcome::Ambiguous

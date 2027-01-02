@@ -5,6 +5,7 @@
 //! stored and `resume` accepts the new time.
 
 use metrics_core::{DataQuality, Grant, HashSeed, PrincipalRole, SeededState};
+use metrics_ring::CommitSummary;
 use metrics_query::QueryError;
 use metrics_store::{CompactConfig, Envelope, FrameSource, RangeFrame, StoreConfig, StoreError};
 use metrics_wire::{Batch, Labels, WireError};
@@ -27,6 +28,8 @@ pub enum Refusal {
     /// Only a restart helps.
     Halted,
     Allocation,
+    /// This envelope cannot fit even after a flush. Split it before resending.
+    Limit,
     Invalid,
 }
 
@@ -82,6 +85,7 @@ pub(crate) fn refusal(error: StoreError) -> Refusal {
         StoreError::ClockJump => Refusal::ClockJump,
         StoreError::Ambiguous => Refusal::Halted,
         StoreError::Allocation => Refusal::Allocation,
+        StoreError::Limit => Refusal::Limit,
         _ => Refusal::Invalid,
     }
 }
@@ -241,11 +245,11 @@ impl Engine {
 
     pub fn abort_append(&mut self) { self.store.abort_append(); }
 
-    pub fn commit_append(&mut self, samples: u64) -> Result<(), Refusal> {
-        self.store.commit_append().map_err(refusal)?;
+    pub fn commit_append(&mut self, samples: u64) -> Result<CommitSummary, Refusal> {
+        let summary = self.store.commit_append().map_err(refusal)?;
         self.totals.batches = self.totals.batches.saturating_add(1);
         self.totals.samples = self.totals.samples.saturating_add(samples);
-        Ok(())
+        Ok(summary)
     }
 
     /// Cut a snapshot before listing. The host pins its files until this reader is dropped.

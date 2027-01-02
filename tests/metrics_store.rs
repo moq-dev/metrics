@@ -1815,6 +1815,165 @@ fn history_needs_no_room_in_the_window() {
     assert_eq!((counted(true), counted(false)), (500 * 150, live * 150));
 }
 
+/// A fifth point must grow this series past the available bytes while all
+/// four slots are pinned. Another series might still fit.
+#[test]
+fn mixed_history_and_live_capacity_is_atomic() {
+    let mut engine = Engine::new(recovery::bounded(512), 1, 2, NOW).unwrap();
+    let source = system(1);
+    let mut full = Envelope::new(&source).unwrap();
+    let mut frame = Frame::new(1, 1);
+    for at in 1..=4 {
+        frame = frame.delta(NOW + at, "a", "live", at);
+    }
+    full.push_frame(&frame.encode()).unwrap();
+    engine.apply(NOW, &full).unwrap();
+    assert!(!engine.needs_flush(NOW));
+
+    let mut mixed = Envelope::new(&source).unwrap();
+    mixed
+        .push_frame(
+            &Frame::new(1, 2)
+                .delta(LONG_AGO, "a", "history", 7)
+                .delta(NOW + 5, "a", "live", 5)
+                .encode(),
+        )
+        .unwrap();
+    mixed.set_request(42, NOW + MINUTE);
+    assert_eq!(engine.prepare(NOW, &mixed), Err(StoreError::Backpressure));
+    assert!(engine.needs_flush(NOW));
+    assert!(!engine.has_unread(), "refusal left history staged");
+    assert_eq!(engine.logged(), 1);
+    let mut blocks = append::blocks(&mut engine);
+    assert_eq!(Stored::read(&blocks).total("history"), 0);
+
+    // Neither the batch ID nor the request digest was consumed on refusal.
+    engine.apply(NOW + SECOND, &mixed).unwrap();
+    assert_eq!(
+        engine.prepare(NOW + SECOND, &mixed),
+        Err(StoreError::Duplicate)
+    );
+    blocks.extend(append::blocks(&mut engine));
+    let stored = Stored::read(&blocks);
+    assert_eq!(stored.total("history"), 7);
+    assert_eq!(stored.total("live"), 15);
+}
+
+#[test]
+fn mixed_summary_matches_the_published_blocks() {
+    let mut config = small(LOGGED);
+    config.max_series_per_scope = 1;
+    let mut engine = Engine::new(config, 1, 2, NOW).unwrap();
+    let mut mixed = Envelope::new(&system(1)).unwrap();
+    // The first frame establishes both the ordered series and the two event IDs.
+    // The second frame must count only its own slice of the write trace.
+    mixed
+        .push_frame(
+            &Frame::new(1, 1)
+                .gauge(NOW, "a", "load", 9)
+                .event(1, LONG_AGO, "a", "joined")
+                .event(2, NOW, "a", "joined")
+                .encode(),
+        )
+        .unwrap();
+    mixed
+        .push_frame(
+            &Frame::new(1, 2)
+                .delta(LONG_AGO, "a", "history", 7)
+                .gauge(NOW - 1, "a", "load", 4)
+                .gauge(NOW, "a", "other", 8)
+                .event(1, LONG_AGO, "a", "joined")
+                .event(2, NOW, "a", "joined")
+                .event(3, LONG_AGO + 1, "a", "joined")
+                .event(4, NOW + 1, "a", "joined")
+                .event(5, NOW + HOUR, "a", "joined")
+                .encode(),
+        )
+        .unwrap();
+    engine.prepare(NOW, &mixed).unwrap();
+    let summary = engine.commit_append().unwrap();
+    let stored = Stored::read(&append::blocks(&mut engine));
+    assert_eq!(stored.total("history"), 7);
+    assert_eq!(stored.of("load").next().unwrap().signed, [9]);
+    assert_eq!(stored.of("other").count(), 0);
+    assert_eq!(
+        stored.chunks.iter().map(|c| c.times.len()).sum::<usize>(),
+        2
+    );
+    let mut events: Vec<_> = stored.events.keys().map(|event| event.5).collect();
+    events.sort_unstable();
+    assert_eq!(events, [1, 2, 3, 4]);
+    assert!(stored.events.values().all(|n| *n == 1));
+    assert_eq!(
+        summary,
+        CommitSummary {
+            stored: 2,
+            folded: 0,
+            events_stored: 4,
+            dropped_cardinality: 1,
+            dropped_late: 1,
+            dropped_future: 0,
+            dropped_kind: 0,
+            dropped_range: 0,
+            dropped_bytes: 0,
+            unmatched_ends: 0,
+            dropped_events_duplicate: 2,
+            dropped_events_limit: 1,
+        }
+    );
+}
+
+#[test]
+fn history_counts_inputs_once_across_anchor_corrections_and_end_markers() {
+    let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+    let mut prior = Envelope::new(&system(1)).unwrap();
+    prior
+        .push_frame(
+            &Frame::new(1, 1)
+                .total(LONG_AGO + 10, "a", "requests", 10, None)
+                .gauge(LONG_AGO, "a", "requests", 1)
+                .encode(),
+        )
+        .unwrap();
+    engine.apply(NOW, &prior).unwrap();
+    let mut next = Envelope::new(&system(1)).unwrap();
+    let mut frame = Frame::new(1, 2)
+        .total(LONG_AGO, "a", "requests", 3, None)
+        .total(LONG_AGO + 10, "a", "requests", 10, None)
+        .total(LONG_AGO + 20, "a", "requests", 11, None);
+    for name in ["requests", "unknown"] {
+        frame = frame.sample(
+            LONG_AGO + 30,
+            "a",
+            name,
+            &[],
+            wire::SeriesKind::UntypedEndOfSeries,
+            None,
+            wire::SampleValue::EndOfSeries,
+        );
+    }
+    next.push_frame(&frame.encode()).unwrap();
+    engine.prepare(NOW, &next).unwrap();
+    let summary = engine.commit_append().unwrap();
+    // Two new snapshots and one end. The correction at the old baseline is
+    // derived, the repeated snapshot is covered, and the other end has no match.
+    assert_eq!(
+        (summary.stored, summary.dropped_late, summary.unmatched_ends),
+        (3, 1, 1)
+    );
+    let stored = Stored::read(&append::blocks(&mut engine));
+    assert_eq!(stored.total("requests"), 8);
+    assert_eq!(
+        stored
+            .of("requests")
+            .flat_map(|c| &c.ends)
+            .copied()
+            .collect::<Vec<_>>(),
+        [LONG_AGO + 30; 2]
+    );
+    assert_eq!(stored.of("unknown").count(), 0);
+}
+
 #[test]
 fn published_blocks_survive_a_missing_checkpoint() {
     let world = World::default();

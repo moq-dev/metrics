@@ -3,7 +3,10 @@
 use metrics_block::{BlockHash, Event};
 use metrics_compact::RawSample;
 use metrics_core::DataQuality;
-use metrics_ring::{HotRing, SeriesKey, StreamKind};
+use metrics_ring::{CommitSummary, HotRing, SeriesKey, StreamKind};
+use metrics_ring::event::EventResult;
+use metrics_ring::table::Window;
+use metrics_ring::write::{Dropped, Outcome};
 use metrics_wire::{Batch, CounterValue, GaugeValue, SamplePoint, SamplePointValue};
 use metrics_wire::model::SeriesGroup;
 use crate::codec::{copy_text, of_block, put_bytes, put_u128, put_u64};
@@ -44,6 +47,50 @@ impl<'a> Import<'a> {
         false
     }
 
+    /// A mixed frame has two destinations. Only live items contribute ring
+    /// outcomes. The write trace is in application order, with wire coordinates
+    /// for samples and one result per event in wire order.
+    pub(crate) fn count_live(&self, window: &Window, from: (usize, usize), live: CommitSummary, summary: &mut CommitSummary) -> Result<(), StoreError> {
+        let samples = window.samples().get(from.0..).ok_or(StoreError::Invalid)?;
+        let events = window.events().get(from.1..).ok_or(StoreError::Invalid)?;
+        if samples.len() != self.batch.sample_count() as usize || events.len() != self.batch.events().len() { return Err(StoreError::Invalid); }
+        // The ring never stores history. Keep its distinction between folded and exact writes.
+        summary.stored = summary.stored.saturating_add(live.stored);
+        summary.folded = summary.folded.saturating_add(live.folded);
+        for item in samples {
+            let group = self.batch.groups().get(item.group).ok_or(StoreError::Invalid)?;
+            let point = group.points().get(item.point).ok_or(StoreError::Invalid)?;
+            if self.is_history(point.timestamp_ms()) {
+                if !matches!(&item.outcome, Outcome::Dropped(_)) { return Err(StoreError::Invalid); }
+                continue;
+            }
+            let Outcome::Dropped(reason) = &item.outcome else { continue; };
+            let counter = match reason {
+                Dropped::Outside => &mut summary.dropped_future,
+                Dropped::Late => &mut summary.dropped_late,
+                Dropped::Kind => &mut summary.dropped_kind,
+                Dropped::Range => &mut summary.dropped_range,
+                Dropped::Cardinality => &mut summary.dropped_cardinality,
+                Dropped::Bytes => &mut summary.dropped_bytes,
+                Dropped::UnmatchedEnd => &mut summary.unmatched_ends,
+            };
+            *counter = counter.saturating_add(1);
+        }
+        for (result, event) in events.iter().zip(self.batch.events()) {
+            if self.is_history(event.timestamp_ms()) {
+                if matches!(result, EventResult::Kept) { return Err(StoreError::Invalid); }
+                continue;
+            }
+            let counter = match result {
+                EventResult::Kept => &mut summary.events_stored,
+                EventResult::Duplicate => &mut summary.dropped_events_duplicate,
+                EventResult::Outside | EventResult::Dropped(_, _) => &mut summary.dropped_events_limit,
+            };
+            *counter = counter.saturating_add(1);
+        }
+        Ok(())
+    }
+
     pub(crate) fn stream(&self, group: &'a SeriesGroup, kind: StreamKind) -> Result<Stream<'a>, StoreError> {
         let labels = self.source.stamp(group.labels());
         Ok(Stream { id: series_id(kind, group.scope().as_str(), group.name(), labels)?, kind, scope: group.scope(), name: group.name(), labels })
@@ -71,13 +118,14 @@ struct Work<'a> {
 }
 
 /// Stages all history of a batch, and moves on what is counted.
-pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, staged: &mut Staged, import: Import<'_>) -> Result<(), StoreError> {
+pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, staged: &mut Staged, import: Import<'_>, summary: &mut CommitSummary) -> Result<(), StoreError> {
+    let mut snapshots = 0u32;
     let batch = import_digest(import.source.emitter_id(), import.batch.run_id(), import.batch.batch_id())?;
     let mut works: Table<Work<'_>> = Table::new();
     let mut incoming = Vec::new();
     for group in import.batch.groups() {
         if !import.has_history(group) { continue; }
-        let Some(kind) = StreamKind::from_series_kind(group.kind()) else { stage_ends(ring, previous, staged, import, batch, group)?; continue; };
+        let Some(kind) = StreamKind::from_series_kind(group.kind()) else { stage_ends(ring, previous, staged, import, batch, group, summary)?; continue; };
         let stream = import.stream(group, kind)?;
         if kind.is_cumulative() && !works.has(stream.id) {
             if let Some(key) = ring.find_series(stream.scope, stream.name, stream.labels, kind) {
@@ -90,29 +138,41 @@ pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, 
         for at in 0..group.points().len() {
             let Some(point) = group.points().get(at) else { break; };
             if !import.is_history(point.timestamp_ms()) { continue; }
-            if matches!(point.value(), SamplePointValue::EndOfSeries) { staged.end(&stream, batch, point.timestamp_ms())?; }
-            else if !kind.is_cumulative() { stage_sample(staged, &stream, batch, point, group.kind())?; }
-            else { gather(coverage, staged, &stream, batch, counted, point, &mut incoming)?; }
+            if matches!(point.value(), SamplePointValue::EndOfSeries) {
+                staged.end(&stream, batch, point.timestamp_ms())?;
+            } else if kind.is_cumulative() {
+                snapshots = snapshots.saturating_add(1);
+                gather(coverage, staged, &stream, batch, counted, point, &mut incoming)?;
+                continue;
+            } else if !stage_sample(staged, &stream, batch, point, group.kind())? {
+                summary.dropped_range = summary.dropped_range.saturating_add(1);
+                continue;
+            }
+            summary.stored = summary.stored.saturating_add(1);
         }
     }
-    stage_increases(coverage, staged, batch, &works, incoming)?;
-    stage_events(previous, staged, import, batch)
+    let added = stage_increases(coverage, staged, batch, &works, incoming)?;
+    summary.stored = summary.stored.saturating_add(added);
+    // A covered, conflicting or forgotten snapshot made no new contribution.
+    summary.dropped_late = summary.dropped_late.saturating_add(snapshots.checked_sub(added).ok_or(StoreError::Invalid)?);
+    stage_events(previous, staged, import, batch, summary)
 }
 
 /// Samples that count for themselves.
-fn stage_sample(staged: &mut Staged, stream: &Stream<'_>, batch: BlockHash, point: SamplePoint<'_>, kind: metrics_wire::SeriesKind) -> Result<(), StoreError> {
+fn stage_sample(staged: &mut Staged, stream: &Stream<'_>, batch: BlockHash, point: SamplePoint<'_>, kind: metrics_wire::SeriesKind) -> Result<bool, StoreError> {
     let sample = match point.value() {
         SamplePointValue::Counter(CounterValue::Integer(value)) => RawSample::Integer(value),
         SamplePointValue::Counter(CounterValue::Float(value)) => RawSample::Float(value),
         SamplePointValue::Gauge(GaugeValue::Integer(value)) => RawSample::Signed(value),
         SamplePointValue::Gauge(GaugeValue::Float(value)) => RawSample::Real(value),
-        value => match SnapshotValue::of_point(value)? { Some(value) => value.into_sample(), None => return Ok(()) },
+        value => match SnapshotValue::of_point(value)? { Some(value) => value.into_sample(), None => return Err(StoreError::Invalid) },
     };
     staged.push(stream, batch, point.timestamp_ms(), metrics_ring::series::delta_start(kind, point.timestamp_ms()), 0, sample)
 }
 
 /// An end that names no kind is one of each stream that is known by the rest of its names.
-fn stage_ends(ring: &HotRing, previous: &Staged, staged: &mut Staged, import: Import<'_>, batch: BlockHash, group: &SeriesGroup) -> Result<(), StoreError> {
+fn stage_ends(ring: &HotRing, previous: &Staged, staged: &mut Staged, import: Import<'_>, batch: BlockHash, group: &SeriesGroup, summary: &mut CommitSummary) -> Result<(), StoreError> {
+    let mut matched = false;
     for kind in KINDS {
         let stream = import.stream(group, kind)?;
         if ring.find_series(stream.scope, stream.name, stream.labels, kind).is_none() && !staged.has(&stream)? && !previous.has(&stream)? { continue; }
@@ -121,6 +181,12 @@ fn stage_ends(ring: &HotRing, previous: &Staged, staged: &mut Staged, import: Im
             let is_end = matches!(point.value(), SamplePointValue::EndOfSeries);
             if is_end && import.is_history(point.timestamp_ms()) { staged.end(&stream, batch, point.timestamp_ms())?; }
         }
+        matched = true;
+    }
+    // A single untyped marker may close several streams.
+    let counter = if matched { &mut summary.stored } else { &mut summary.unmatched_ends };
+    for at in 0..group.points().len() {
+        if group.points().get(at).map_or(false, |point| import.is_history(point.timestamp_ms())) { *counter = counter.saturating_add(1); }
     }
     Ok(())
 }
@@ -142,8 +208,9 @@ fn anchored(series: BlockHash, anchor: &Anchor) -> Result<Snapshot, StoreError> 
     Ok(Snapshot { series, ts_ms: anchor.ts_ms, start_ms: anchor.start_ms, value: anchor.value.copy()?, is_opening: false })
 }
 
-fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, works: &Table<Work<'_>>, incoming: Vec<Snapshot>) -> Result<(), StoreError> {
-    if incoming.is_empty() { return Ok(()); }
+fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, works: &Table<Work<'_>>, incoming: Vec<Snapshot>) -> Result<u32, StoreError> {
+    if incoming.is_empty() { return Ok(0); }
+    let mut added = 0u32;
     let mut table = SnapshotTable::new();
     table.ingest_batch(incoming)?;
     // Take all anchors before widening one span can evict another.
@@ -155,15 +222,16 @@ fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHas
     for (id, series) in all {
         let Some(work) = works.get(id) else { return Err(StoreError::Invalid); };
         if let Some(ts_ms) = series.conflict_ms { staged.mark(work.stream.scope.as_str(), batch, ts_ms, DataQuality::LATE_OR_LAGGED)?; }
-        stage_series(coverage, staged, batch, work, series)?;
+        added = added.saturating_add(stage_series(coverage, staged, batch, work, series)?);
     }
-    Ok(())
+    Ok(added)
 }
 
 /// Stages what a stream counted outside of its span, and widens that.
-fn stage_series(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, work: &Work<'_>, series: SnapshotSeries) -> Result<(), StoreError> {
+fn stage_series(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, work: &Work<'_>, series: SnapshotSeries) -> Result<u32, StoreError> {
+    let mut added = 0u32;
     let stream = &work.stream;
-    let (Some(first), Some((last, last_start_ms))) = (series.first(), series.last()) else { return Ok(()); };
+    let (Some(first), Some((last, last_start_ms))) = (series.first(), series.last()) else { return Ok(0); };
     let last = Anchor { ended: false, ts_ms: last.ts_ms, start_ms: last_start_ms, value: last.value.copy()? };
     // The first snapshot of a lifetime that is new has all since its start.
     let opened_ms = if first.is_opening { first.start_ms } else { None };
@@ -174,10 +242,15 @@ fn stage_series(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, 
     let reaches_back = work.counted.map_or(true, |(counted, _)| first.ts_ms < counted);
     if reaches_back && opened_ms.is_none() {
         // Like the baseline of a live stream, which adds nothing.
-        staged.push(stream, batch, first.ts_ms, first.start_ms, 0, first.value.zero()?.into_sample())?;
+        if staged.push(stream, batch, first.ts_ms, first.start_ms, 0, first.value.zero()?.into_sample())? { added = 1; }
     }
     for increase in series.into_increases() {
-        staged.push(stream, batch, increase.ts_ms, increase.start_ms, increase.resets, increase.value.into_sample())?;
+        // Reaching back can also write a correction at a prior anchor. That
+        // row was derived from the old span, not another incoming snapshot.
+        let input = work.counted.map_or(true, |(first, last)| increase.ts_ms < first || increase.ts_ms > last);
+        if staged.push(stream, batch, increase.ts_ms, increase.start_ms, increase.resets, increase.value.into_sample())? && input {
+            added = added.saturating_add(1);
+        }
     }
     let latest = match coverage.get(stream.id) {
         // What came before the first adds up to it.
@@ -185,7 +258,8 @@ fn stage_series(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, 
         _ => last.copy()?,
     };
     staged.note_latest(stream, latest)?;
-    coverage.cover(stream.id, first, last)
+    coverage.cover(stream.id, first, last)?;
+    Ok(added)
 }
 
 /// The ring numbers events independently per scope and emitter run.
@@ -198,7 +272,7 @@ pub(crate) fn event_id(scope: &str, emitter: u64, run: u128, seq: u64) -> Result
     BlockHash::of(&text).map_err(of_block)
 }
 
-fn stage_events(previous: &Staged, staged: &mut Staged, import: Import<'_>, batch: BlockHash) -> Result<(), StoreError> {
+fn stage_events(previous: &Staged, staged: &mut Staged, import: Import<'_>, batch: BlockHash, summary: &mut CommitSummary) -> Result<(), StoreError> {
     let emitter = import.source.emitter_id();
     let run = import.batch.run_id();
     for event in import.batch.events() {
@@ -206,10 +280,12 @@ fn stage_events(previous: &Staged, staged: &mut Staged, import: Import<'_>, batc
         let id = event_id(event.scope().as_str(), emitter, run, event.seq())?;
         let mut fields = Vec::new();
         for field in event.fields() { fields.try_push((copy_text(field.key())?, copy_text(field.value())?)).map_err(|_| StoreError::Allocation)?; }
-        staged.event(previous, batch, id, Event {
+        let kept = staged.event(previous, batch, id, Event {
             scope: copy_scope(event.scope())?, kind: copy_text(event.kind())?, ts_ms: event.timestamp_ms(), emitter, run, seq: event.seq(),
             labels: block_labels(import.source.stamp(event.labels()))?, fields,
         })?;
+        let counter = if kept { &mut summary.events_stored } else { &mut summary.dropped_events_duplicate };
+        *counter = counter.saturating_add(1);
     }
     Ok(())
 }

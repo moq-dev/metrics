@@ -199,9 +199,13 @@ impl Staged {
     }
 
     /// Adds a sample. One that no block can hold is left out, and marked.
-    pub(crate) fn push(&mut self, stream: &Stream<'_>, batch: BlockHash, ts_ms: u64, start_ms: Option<u64>, resets: u64, sample: RawSample) -> Result<(), StoreError> {
-        if !is_storable(&sample) { return self.mark(stream.scope.as_str(), batch, ts_ms, DataQuality::LATE_OR_LAGGED); }
-        self.series(stream, batch, ts_ms)?.rows.try_push(Row::Sample(ts_ms, start_ms, resets, sample)).map_err(|_| StoreError::Allocation)
+    pub(crate) fn push(&mut self, stream: &Stream<'_>, batch: BlockHash, ts_ms: u64, start_ms: Option<u64>, resets: u64, sample: RawSample) -> Result<bool, StoreError> {
+        if !is_storable(&sample) {
+            self.mark(stream.scope.as_str(), batch, ts_ms, DataQuality::LATE_OR_LAGGED)?;
+            return Ok(false);
+        }
+        self.series(stream, batch, ts_ms)?.rows.try_push(Row::Sample(ts_ms, start_ms, resets, sample)).map_err(|_| StoreError::Allocation)?;
+        Ok(true)
     }
 
     pub(crate) fn end(&mut self, stream: &Stream<'_>, batch: BlockHash, ts_ms: u64) -> Result<(), StoreError> {
@@ -215,11 +219,12 @@ impl Staged {
     }
 
     /// Adds an event, unless the very same is here.
-    pub(crate) fn event(&mut self, previous: &Staged, batch: BlockHash, id: BlockHash, event: Event) -> Result<(), StoreError> {
+    pub(crate) fn event(&mut self, previous: &Staged, batch: BlockHash, id: BlockHash, event: Event) -> Result<bool, StoreError> {
         let tenant = self.tenant(event.scope.as_str(), Some(batch))?;
-        if previous.tenants.get(name_id(tenant_of(event.scope.as_str()))?).map_or(false, |old| old.events.has(id)) || tenant.events.has(id) { return Ok(()); }
+        if previous.tenants.get(name_id(tenant_of(event.scope.as_str()))?).map_or(false, |old| old.events.has(id)) || tenant.events.has(id) { return Ok(false); }
         tenant.times.add(event.ts_ms);
-        tenant.events.insert(id, event)
+        tenant.events.insert(id, event)?;
+        Ok(true)
     }
 
     /// Says that a scope misses something from about this time.

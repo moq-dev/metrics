@@ -118,9 +118,9 @@ export async function stop(server) {
 export const read = (name) => readFileSync(join(CERTS, name));
 export const identity = (name) => (name ? { cert: read(`${name}.pem`), key: read(`${name}.key`) } : {});
 
-export function call(server, method, path, { token, client, body } = {}) {
+export function call(server, method, path, { token, client, body, headers: extra = {} } = {}) {
 	return new Promise((done, fail) => {
-		const headers = { ...(token && { authorization: `Bearer ${token}` }), ...(body !== undefined && { "content-length": Buffer.byteLength(body) }) };
+		const headers = { ...(token && { authorization: `Bearer ${token}` }), ...(body !== undefined && { "content-length": Buffer.byteLength(body) }), ...extra };
 		const sent = request({ host: "127.0.0.1", port: server.port, method, path, headers, ca: read("root.pem"), servername: "localhost", agent: false, ...identity(client) }, (response) => {
 			let text = "";
 			response.on("data", (part) => (text += part));

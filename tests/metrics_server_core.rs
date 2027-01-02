@@ -182,6 +182,20 @@ fn send(server: &mut Server, method: &str, path: &str, token: &str, body: &str) 
     read(&server.respond(&bytes).unwrap().unwrap())
 }
 
+fn ingest_request(token: &str, frame: &[u8], emitter: Option<&str>) -> Vec<u8> {
+    let emitter = emitter.map_or(String::new(), |value| {
+        format!("x-moq-emitter-id: {value}\r\n")
+    });
+    format!(
+        "POST /v1/ingest HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Type: application/x-moq-metrics-v4\r\n{emitter}Content-Length: {}\r\n\r\n",
+        frame.len()
+    )
+    .into_bytes()
+    .into_iter()
+    .chain(frame.iter().copied())
+    .collect()
+}
+
 fn ask(server: &mut Server, query: &str, start_ms: u64, end_ms: Option<u64>) -> Json {
     let (status, body) = send(
         server,
@@ -693,6 +707,16 @@ fn each_route_takes_only_who_may_have_it() {
         assert_eq!(status, want, "{method} {path} {token}: {body}");
         Json::parse(&body);
     }
+    let refused_write = send(&mut server, "POST", write, "write", "x");
+    assert_eq!(refused_write.0, 501);
+    assert!(
+        refused_write.1.contains("\"status\":\"error\""),
+        "{}",
+        refused_write.1
+    );
+    let unknown = send(&mut server, "GET", "/api/v1/unknown", "root", "");
+    assert_eq!(unknown.0, 404);
+    assert!(unknown.1.contains("\"status\":\"error\""), "{}", unknown.1);
     // All of a tenant isn't all there is.
     let (status, _) = send(&mut server, "POST", query, "read", &all);
     assert_ne!(status, 200);
@@ -1389,6 +1413,177 @@ fn a_request_has_one_meaning() {
         case(&format!("GET / HTTP/1.1\r\n{}\r\n", "a: b\r\n".repeat(65))),
         "431"
     );
+
+    let ingest = "POST /v1/ingest HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t\r\nContent-Type: application/x-moq-metrics-v4\r\nContent-Encoding: zstd\r\nX-Moq-Emitter-Id: worker-a\r\nContent-Length: 2\r\n\r\nab";
+    assert_eq!(
+        core::http_case(ingest.as_bytes()).unwrap(),
+        format!("POST \"/v1/ingest\" \"t\" 2 true {}", ingest.len())
+    );
+    assert_eq!(
+        core::http_case(
+            ingest
+                .replace("Content-Encoding: zstd", "Content-Encoding: gzip")
+                .as_bytes()
+        )
+        .unwrap(),
+        "415"
+    );
+}
+
+#[test]
+fn native_ingest_is_authenticated_and_durable_deduped() {
+    let mut server = server(SETTINGS);
+    let mut frame = Frame::new(1);
+    frame.delta(NOW, "a", "hits", "", 1);
+    let encoded = frame.encode();
+    let response = server
+        .respond(&ingest_request("root", &encoded, Some("worker-a")))
+        .unwrap()
+        .unwrap();
+    let (status, body) = read(&response);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(Json::parse(&body).get("accepted_samples").number(), 1.0);
+    let retry = server
+        .respond(&ingest_request("root", &encoded, Some("worker-a")))
+        .unwrap()
+        .unwrap();
+    let (status, body) = read(&retry);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"duplicate\":true"), "{body}");
+    // A batch outside the live window is staged into history. Its accepted items
+    // must not be reported as live-ring drops.
+    let mut historical = Frame::new(2);
+    historical.delta(NOW - 901_000, "a", "old_hits", "", 1);
+    historical
+        .0
+        .push_event(
+            wire::Event::new(1, NOW - 901_000, "a", "old_deploy", wire::Labels::empty()).unwrap(),
+        )
+        .unwrap();
+    let historical_response = server
+        .respond(&ingest_request(
+            "root",
+            &historical.encode(),
+            Some("worker-a"),
+        ))
+        .unwrap()
+        .unwrap();
+    let (status, body) = read(&historical_response);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        Json::parse(&body).get("accepted_samples").number(),
+        1.0,
+        "{body}"
+    );
+    assert_eq!(
+        Json::parse(&body).get("accepted_events").number(),
+        1.0,
+        "{body}"
+    );
+    assert_eq!(
+        Json::parse(&body).get("dropped_samples").number(),
+        0.0,
+        "{body}"
+    );
+    assert_eq!(
+        Json::parse(&body).get("dropped_events").number(),
+        0.0,
+        "{body}"
+    );
+    let missing = server
+        .respond(&ingest_request("root", &encoded, None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&missing).0, 400);
+    let denied = server
+        .respond(&ingest_request("read", &encoded, Some("worker-a")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&denied).0, 403);
+}
+
+fn mixed_native_request() -> Vec<u8> {
+    let mut frame = Frame::new(2);
+    frame.delta(NOW - 901_000, "a", "hits", "", 3);
+    frame.delta(NOW, "a", "hits", "", 5);
+    frame.delta(NOW + 60_001, "a", "hits", "", 11);
+    for (seq, at) in [(1, NOW - 901_000), (2, NOW)] {
+        frame
+            .0
+            .push_event(wire::Event::new(seq, at, "a", "deploy", wire::Labels::empty()).unwrap())
+            .unwrap();
+    }
+    ingest_request("root", &frame.encode(), Some("mixed"))
+}
+
+#[test]
+fn ingest_allocation_refusal_can_only_commit_once_or_halt() {
+    let bytes = mixed_native_request();
+    let mut clean = server(SETTINGS);
+    let before = alloc::allocations();
+    let accepted = clean.respond(&bytes).unwrap().unwrap();
+    let count = alloc::allocations() - before;
+    let (status, body) = read(&accepted);
+    assert_eq!(status, 200, "{body}");
+    let result = Json::parse(&body);
+    assert_eq!(result.get("accepted_samples").number(), 2.0);
+    assert_eq!(result.get("accepted_events").number(), 2.0);
+    assert_eq!(result.get("drops").get("future").number(), 1.0);
+    let duplicate = clean.respond(&bytes).unwrap().unwrap();
+    assert!(read(&duplicate).1.contains("\"duplicate\":true"));
+
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        for after in 0..count {
+            let _step = alloc::Step::new("ingest", "refused allocation", after);
+            alloc::leaks_nothing(|| {
+                let mut server = server(SETTINGS);
+                let (reply, refused) = alloc::refuse(after, refusal, || server.respond(&bytes));
+                assert!(refused > 0);
+                if let Ok(answer) = reply {
+                    let (status, body) = read(&answer.unwrap());
+                    assert!([401, 503].contains(&status), "{status} {body}");
+                }
+                // Refusal before the log write leaves the request fresh. Failure
+                // publishing the record halts. Losing just the ACK leaves a duplicate.
+                let retry = server.respond(&bytes).unwrap().unwrap();
+                if read(&retry).0 == 503 {
+                    assert!(read(&retry).1.contains("store_unavailable"));
+                    assert_eq!(
+                        server.push(1, "", &Frame::new(1).encode()),
+                        Err(Refusal::Halted)
+                    );
+                } else {
+                    assert!(
+                        retry == accepted || retry == duplicate,
+                        "{:?}",
+                        read(&retry)
+                    );
+                    assert_eq!(server.respond(&bytes).unwrap().unwrap(), duplicate);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn native_ingest_reports_future_drops() {
+    let mut server = server(SETTINGS);
+    let mut frame = Frame::new(1);
+    frame.delta(NOW + 60_001, "a", "future_hits", "", 1);
+    let response = server
+        .respond(&ingest_request(
+            "root",
+            &frame.encode(),
+            Some("future-worker"),
+        ))
+        .unwrap()
+        .unwrap();
+    let (status, body) = read(&response);
+    assert_eq!(status, 200, "{body}");
+    let json = Json::parse(&body);
+    assert_eq!(json.get("accepted_samples").number(), 0.0, "{body}");
+    assert_eq!(json.get("dropped_samples").number(), 1.0, "{body}");
+    assert_eq!(json.get("drops").get("future").number(), 1.0, "{body}");
 }
 
 /// Whoever reads a connection stops at the most bytes of a request, so no request may need more to be told.
@@ -1789,6 +1984,8 @@ fn hostile_input_is_the_same_everywhere() {
         Some(NOW + 1),
     );
     let requests = [
+        mixed_native_request(),
+        mixed_native_request(),
         request("GET", "/health", "root", ""),
         request("POST", "/v1/query", "root", &asked),
         request("POST", "/v1/query", "read", &asked),

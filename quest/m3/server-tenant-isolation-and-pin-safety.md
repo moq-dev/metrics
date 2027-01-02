@@ -1,9 +1,10 @@
-# [S] Add per-tenant query admission fairness, unified .self role checks, and monotonic block pins
+# [S] Add per-tenant query and ingest admission fairness, unified .self role checks, and monotonic block pins
 
 ## Goal
 
 Close the multi-tenant isolation, `.self` role-enforcement, and internal concurrency bugs uncovered while auditing `#126` and `#143` in `rattle/metrics_server_core` and `rattle/metrics_server`:
 - Prevent a single authenticated tenant with slow connections or cold reads from saturating the global response budget or reader slots and 503-starving unrelated tenants (`rattle/metrics_server/src/jobs.rt`, `rattle/metrics_server_core/`).
+- Isolate ingest body reservations, queued jobs, durable request digests and emitter slots by tenant. A tenant at its limit must receive a refusal while another tenant can still commit. Retrying a committed write must never count it twice.
 - Enforce one proven `(Grant, PrincipalRole)` `.self` read-authorization policy across `AuthTable::parse`, native `POST /v1/query`, and Prometheus `/api/v1/*` (`rattle/metrics_server_core/src/auth.rt`, `rattle/metrics_server/src/{store,promql}.rt`).
 - Decouple block `Pin` identity from TLS `session: u64` via monotonic `pin_id: u64` in `Held::open`, and fix worker-loop transient OOM termination (`serve.rt:312,322`) and stale `detached_readers` reporting (`upkeep.rt:89`).
 
@@ -21,6 +22,16 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice from `claude-opus-5-6`
     - Round-robin dispatch across waiting tenants so one tenant's backlog cannot head-of-line block other tenants.
     - Enforce unconditional per-tenant ceilings (`per_tenant_readers = (readers - 1).max(1)` when `readers > 1` and `per_tenant_budget = (budget - MAX_ANSWER).max(MAX_ANSWER)` when `budget > MAX_ANSWER`) so one tenant can never occupy the last reader slot or last `MAX_ANSWER` reservation even before a second tenant arrives: hitting the per-tenant **reader cap** keeps extra jobs queued for round-robin dispatch (never returning `503` to a lone tenant's multi-panel dashboard), while exceeding the per-tenant **outstanding-request queue or retained-byte budget** returns `503 query_busy` only to the saturating tenant so other tenants' queries continue to succeed immediately.
   - Wire `jobs::Pool` in `rattle/metrics_server/src/jobs.rt` to this pure admission controller cleanly without assuming `READERS = 2`.
+
+- **1a. Per-tenant ingest admission and retry capacity (`rattle/metrics_server/src/{jobs,serve}.rt`, `rattle/metrics_store/src/dedup.rt`)**
+  - Reserve a share of each resource for every admitted tenant. Charge by authenticated tenant across credentials and emitter IDs. Keep the store as the sole authority for durable retries. A new write over tenant A's share must fail without consuming its request digest or batch ID. Tenant B must still commit while A is saturated.
+  - **Body reservation.** Hold A's share with partial uploads. Assert that A's next request is refused at the head and B can upload and commit a maximum-size frame while A's sockets remain open. Verify release on disconnect and completion.
+  - **Queue.** Fill A's share behind a running ingest. Refuse A's next enqueue, admit B and dispatch it on the next fair turn without draining A's backlog or waiting for a peer timeout.
+  - **Request table.** Fill A's share with distinct, unexpired digests. Refuse A's next new request and commit B's before any digest expires. Repeat after checkpoint recovery. Reclaim only expired entries.
+  - **Emitter slots.** Fill A's share with distinct emitters. Refuse A's next emitter and commit B's first write from a new emitter without evicting a still-protected A watermark.
+  - Give each resource a separate test. In each test retry an already committed A request, then retry the refused A write after capacity returns. Read back the data to verify exactly one copy of each A write and B's write. Exercise the controller with allocation refusal and wasm32 parity and verify the HTTP responses over TLS.
+  - **Sizing proposal.** Start with 10 tenants at 10 pushes per second each, matching one frame per tenant per 100 ms tick in the [soak workload](/tests/metrics_server/soak.mjs). The 900-second horizon requires 9,000 digests per tenant and 90,000 in total before bursts. Today's 65,536 shared slots fall short. With the current [two indexes](/rattle/metrics_store/src/dedup.rt), each occupied digest uses two 112-byte arena slots in the generated 64-bit layout (80-byte node, option tag, free link and alignment). That is 20,160,000 bytes of occupied slots and 2,160,000 checkpoint payload bytes (16-byte digest and 8-byte expiry per entry). Measure peak allocation including spare capacity, tenant metadata, checkpoint framing and scratch space, and cost any burst allowance before choosing defaults.
+
 - **2. Unified `.self` & `PrincipalRole` read authority (`rattle/metrics_core`, `rattle/metrics_server_core/src/auth.rt`, `rattle/metrics_server/src/{store,promql}.rt`):**
   - Add proven `PrincipalRole::allows_read(scope)` alongside `allows_write`, and have `Principal` construct one typed read authority required by both `Store::answer` (`/v1/query`) and `promql::Reader` (`/api/v1/*`).
   - Reject `.self` scopes for non-`System` roles during `AuthTable::parse` (`auth.rt:166-175`), and for `Grant::Root` non-`System` credentials exclude the `.self` partition from unscoped reads while returning `403` if a selector explicitly targets `.self` (confirming the `Relay` trust-boundary half with the maintainer).
@@ -35,7 +46,6 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice from `claude-opus-5-6`
 ## Related
 
 - [Accept verified moq-auth JWTs on moq-metrics](/quest/m3/server-moq-auth.md) - modifies `metrics_server/src/{serve,jobs}.rt` and auth reload
-- [Mount authenticated HTTPS native metrics_wire v4 ingest (POST /v1/ingest) and shared HTTP ingest foundation](/quest/m3/server-http-native-ingest.md) - modifies `metrics_server/src/{serve,store}.rt`
 - [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md) - scales `jobs::Pool` readers and moves `totals.queries` to atomics
 - [Mount live alert loop, HA webhook/SMTP delivery, and alert-test CLI on moq-metrics](/quest/m4/server-alerting-and-cli.md) - introduces concurrent non-TLS `promql::Reader` callers relying on monotonic `pin_id`
 

@@ -97,9 +97,11 @@ test-crate crate test_base mode="":
         flock -u 9
         exec 9>&-
     }
+    js_flags=()
     if [[ $crate == metrics_sdk ]]; then
         # Quest fetches MIR in setup. Keep even the Rust/WASM parity files private to this run.
         export SNEK_NO_DOWNLOAD=1
+        js_flags+=(--offline)
         mode=${mode:---include-tests}
         mkdir -p "$out"
         out=$(mktemp -d "$out/run.XXXXXXXX")
@@ -145,7 +147,7 @@ test-crate crate test_base mode="":
     rm -f "$out/parity.bin"
     "$out/rs/test"
     if [[ ${3:-} == --native-only ]]; then exit 0; fi
-    snek js --size --out "$out/wasm32" ${mode:+"$mode"} "$crate"
+    snek js "${js_flags[@]}" --size --out "$out/wasm32" ${mode:+"$mode"} "$crate"
     node "tests/$base.mjs" "${out#.tmp/crates/}"
     if [[ "$crate" == metrics_sdk ]]; then
         # The parity build includes the Rust case exports. The complete shipped-build freshness check is a separate gate.

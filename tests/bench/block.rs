@@ -4,11 +4,8 @@ use metrics_block::*;
 use std::hint::black_box;
 use std::time::Instant;
 
-#[path = "../../rattle/metrics_block/ffi/zstd.rs"]
-mod zstd;
-
 const START: u64 = 1_700_000_000_000;
-const LEVEL: i32 = 3;
+const LEVEL: u8 = 3;
 const GRANULE_SAMPLES: u32 = 65_536;
 
 /// Marsaglia's xorshift64*.
@@ -279,9 +276,10 @@ fn builder(workload: &Workload, only: Option<usize>) -> (BlockBuilder, u64) {
 fn block(workload: &Workload, only: Option<usize>) -> (Block, u64) {
     let (builder, raw) = builder(workload, only);
     let draft = builder.build().unwrap();
+    let mut encoder = ZstdEncoder::new();
     let pages = (0..)
         .map_while(|at| draft.page(at))
-        .map(|raw| zstd::compress(raw, LEVEL).unwrap())
+        .map(|raw| encoder.compress(raw, LEVEL).unwrap())
         .collect();
     (draft.seal_stored(pages).unwrap(), raw)
 }
@@ -294,7 +292,7 @@ fn scan(index: &Index, bytes: &[u8], wants: impl Fn(usize) -> bool) -> (f64, u64
             continue;
         }
         let raw_len = index.page(at).unwrap().raw_len;
-        let raw = zstd::decompress(index.stored(at, bytes).unwrap(), raw_len).unwrap();
+        let raw = decompress(index.stored(at, bytes).unwrap(), raw_len).unwrap();
         for chunk in index.chunks(at, &raw).unwrap() {
             let len = chunk.timestamps().len();
             count += len as u64;
@@ -389,10 +387,11 @@ fn main() {
     )
     .unwrap();
     let page = gauge_page(chunk);
+    let mut encoder = ZstdEncoder::new();
     println!(
         "1440 minute gauge buckets: {} bytes, {} after zstd level {LEVEL}",
         page.len(),
-        zstd::compress(&page, LEVEL).unwrap().len()
+        encoder.compress(&page, LEVEL).unwrap().len()
     );
 
     println!("bytes for each sample, with the footer, at zstd level {LEVEL}\n");
@@ -483,13 +482,15 @@ fn main() {
     let zraw: Vec<u8> = (0..1 << 20)
         .map(|at: u32| (at.wrapping_mul(0x9e37_79b9) >> 24) as u8)
         .collect();
-    let zstored = zstd::compress(&zraw, LEVEL).unwrap();
-    let zcompress = best(|| zstd::compress(&zraw, LEVEL));
-    let zdecompress = best(|| zstd::decompress(&zstored, zraw.len() as u32));
+    let zstored = encoder.compress(&zraw, LEVEL).unwrap();
+    assert_eq!(decompress(&zstored, zraw.len() as u32).unwrap(), zraw);
+    let zcompress = best(|| encoder.compress(&zraw, LEVEL));
+    let zdecompress = best(|| decompress(&zstored, zraw.len() as u32));
     println!(
-        "Zstd: compress {:.0} MB/s, decompress {:.0} MB/s",
+        "Zstd: compress {:.0} MB/s, decompress {:.0} MB/s, {} stored bytes",
         zraw.len() as f64 / zcompress / 1e6,
         zraw.len() as f64 / zdecompress / 1e6,
+        zstored.len(),
     );
 
     println!(
@@ -508,7 +509,7 @@ fn main() {
             held.extend(value_bytes(chunk));
         }
         let each = |bytes: usize| bytes as f64 / 360_000.0;
-        let small = |bytes: &[u8]| each(zstd::compress(bytes, LEVEL).unwrap().len());
+        let mut small = |bytes: &[u8]| each(encoder.compress(bytes, LEVEL).unwrap().len());
         println!(
             "| {} | {:.2} | {:.2} | {:.2} | {:.2} |",
             SHAPES[at].0,

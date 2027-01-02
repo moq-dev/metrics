@@ -3892,7 +3892,7 @@ fn old_blocks_and_log() {
         }
         let index = metrics_block::Index::open(bytes, bytes.len() as u64).unwrap();
         for page in index.event_page_count()..index.page_count() {
-            let raw = crate::zstd::decompress(
+            let raw = metrics_block::decompress(
                 index.stored(page, bytes).unwrap(),
                 index.page(page).unwrap().raw_len,
             )

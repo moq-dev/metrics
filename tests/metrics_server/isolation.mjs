@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { connect } from "node:tls";
 import { CERTS, answer, call, credentials, fresh, health, populated, read, sha256, start, stop, until } from "./host.mjs";
+import { rawFrame } from "./zstd.mjs";
 import { encodeFrames } from "./promql.mjs";
 
 const maximum = 1 << 20;
@@ -24,7 +25,7 @@ async function workload(server) {
 		const options = { token, body: frames[index].frame, headers: headers(emitter) };
 		if (full) {
 			// A standard skippable zstd frame fills the request to exactly the upload limit.
-			const compressed = execFileSync("zstd", ["--quiet", "--stdout"], { input: options.body });
+			const compressed = rawFrame(options.body);
 			const pad = Buffer.alloc(maximum - compressed.length);
 			pad.writeUInt32LE(0x184d2a50);
 			pad.writeUInt32LE(pad.length - 8, 4);

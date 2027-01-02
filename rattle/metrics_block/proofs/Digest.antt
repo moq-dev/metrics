@@ -7,7 +7,10 @@ from Rattle.metrics_block.crate.needs use
     digest-stripe-returns-goal, digest-crc32c-slices-preserved-goal, digest-crc32c-loop-byte-preserved-goal, digest-crc32c-returns-goal,
     digest-compress-load-preserved-goal, digest-compress-rounds-init-goal, digest-compress-rounds-preserved-goal,
     digest-compress-returns-goal,
-    digest-sha256-blocks-init-goal, digest-sha256-blocks-preserved-goal, digest-sha256-returns-goal, digest-finish-returns-goal
+    digest-sha256_bytes-blocks-init-goal, digest-sha256_bytes-blocks-preserved-goal, digest-sha256_bytes-returns-goal,
+    digest-sha256_framed-returns-then-mlen-lt60-goal, digest-sha256_framed-blocks-init-goal, digest-sha256_framed-blocks-preserved-goal,
+    digest-sha256_framed-returns-then-rem-lt60-goal, digest-sha256_framed-returns-goal,
+    digest-finish-returns-goal
 use Rattle.metrics_block.types as types
 from Rattle.metrics_block.crate.contracts {0} use digest-REDUCED-value as REDUCED,
     digest-SLICE2-value as S2, digest-SLICE3-value as S3, digest-SLICE4-value as S4, digest-SLICE5-value as S5, digest-SLICE6-value as S6, digest-SLICE7-value as S7, digest-SLICE8-value as S8,
@@ -22,7 +25,7 @@ from RattleLanguage.Target use address_space
 from native.Bool use eq_of_all_below, eqb
 from Rattle.core.specs.Lemmas.Unsafe.Elements use written_next
 from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
-from native.List use take-append-drop, drop-replicate, drop_left, drop_of_length-le, length-append, length-replicate, take-replicate, take_left, drop, drop-append_of_le, drop-drop, length-drop, lengths, replicate, replicate-append-replicate, set, take, take-append_of_le, take_of_length-le, get_elem?, get_or, length
+from native.List use take-append-drop, drop-replicate, drop_left, drop_of_length-le, length-append, length-replicate, length-take, take-replicate, take_left, drop, drop-append_of_le, drop-drop, length-drop, lengths, replicate, replicate-append-replicate, set, take, take-append_of_le, take_of_length-le, get_elem?, get_or, length
 from std.Bool use cond
 from std.List use List, [], append-nil, append_assoc, zip_with, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -341,12 +344,12 @@ pub one_block : (n : ℕ) (padded block : List ℕ) (state : List ℕ) → state
 unfolding blocks
 one_block n padded block state is taken = λ i. compress (is i) (taken i)
 
-pub digest-sha256-blocks-init {𝓁} : digest-sha256-blocks-init-goal {𝓁}
+pub digest-sha256_bytes-blocks-init {𝓁} : digest-sha256_bytes-blocks-init-goal {𝓁}
 unfolding blocks
-digest-sha256-blocks-init known = (refl, omega)
+digest-sha256_bytes-blocks-init known = (refl, omega)
 
-pub digest-sha256-blocks-preserved {𝓁} : digest-sha256-blocks-preserved-goal {𝓁}
-digest-sha256-blocks-preserved known =
+pub digest-sha256_bytes-blocks-preserved {𝓁} : digest-sha256_bytes-blocks-preserved-goal {𝓁}
+digest-sha256_bytes-blocks-preserved known =
     let m = known.args.message.now in
     let n = known.blocks.n in
     ( known.compress-state.ensures.value
@@ -513,8 +516,8 @@ two_more n used message rest block last bits now is rest_is sum fits late long b
       refl
       (counted n 2 (pad message) (ap length tail ∙ length-append block last ∙ λ i. block_long i + last_long i) omega) refl
 
-pub digest-sha256-returns {𝓁} : digest-sha256-returns-goal {𝓁}
-digest-sha256-returns known =
+pub digest-sha256_bytes-returns {𝓁} : digest-sha256_bytes-returns-goal {𝓁}
+digest-sha256_bytes-returns known =
     let message = known.args.message.now in
     let n = known.blocks.n in
     let used = known.used.result in
@@ -538,7 +541,7 @@ digest-sha256-returns known =
     let last : known.borrow-chunk_at_mut.new ≡ take 56 known.if-used-ge56.block ++ bits ++ drop 64 known.if-used-ge56.block =
       known.chunk_at_mut.ensures.after (ap length known.end-value-2 ∙ bits_long)
       ∙ ap (λ it. take 56 known.if-used-ge56.block ++ it ++ drop 64 known.if-used-ge56.block) known.end-value-2 in
-    ap Ok (known.finish.ensures.value ∙ ap digest known.compress.ensures.value
+    known.finish.ensures.value ∙ ap digest known.compress.ensures.value
     ∙ elim known.if-used-ge56.branch [
       | inl way ↦
         ap (λ it. digest (compress it known.borrow-chunk_at_mut.new)) (way.state-is ∙ way.compress-state-then-used-ge56.ensures.value)
@@ -548,7 +551,247 @@ digest-sha256-returns known =
         ap (λ it. digest (compress it known.borrow-chunk_at_mut.new)) way.state-is
         ∙ one_more n used message rest _ _ bits _ known.blocks.invariant.0 rest_is sum way.if-used-ge56.is rest_long (way.block-is ∙ block)
           bits_long bits_is last
-    ])
+    ]
+
+-- Helper: drop (a + b) (xs ++ ys) when length xs == a gives drop b ys.
+drop_past : (a b : ℕ) (xs ys : List ℕ) → length xs ≡ a → drop (a + b) (xs ++ ys) ≡ drop b ys
+drop_past zero b [] ys _ = ap (λ k. drop k ys) omega
+drop_past zero b (_ ∷ _) ys is = absurd (omega only is)
+drop_past (suc a) b [] ys is = absurd (omega only is)
+drop_past (suc a) b (x ∷ xs) ys is =
+    let step : suc a + b ≡ suc (a + b) = omega in
+    ap (λ k. drop k (x ∷ (xs ++ ys))) step ∙ drop_past a b xs ys (omega only is)
+
+-- Helper: take (a + b) (xs ++ ys) when length xs == a gives xs ++ take b ys.
+take_past : (a b : ℕ) (xs ys : List ℕ) → length xs ≡ a → take (a + b) (xs ++ ys) ≡ xs ++ take b ys
+take_past zero b [] ys _ = ap (λ k. take k ys) omega
+take_past zero b (_ ∷ _) ys is = absurd (omega only is)
+take_past (suc a) b [] ys is = absurd (omega only is)
+take_past (suc a) b (x ∷ xs) ys is =
+    let step : suc a + b ≡ suc (a + b) = omega in
+    ap (λ k. take k (x ∷ (xs ++ ys))) step ∙ ap (λ it. x ∷ it) (take_past a b xs ys (omega only is))
+
+pub digest-sha256_framed-returns-then-mlen-lt60 {𝓁} : digest-sha256_framed-returns-then-mlen-lt60-goal {𝓁}
+digest-sha256_framed-returns-then-mlen-lt60 known =
+    let p = known.args.prefix.now in
+    let m = known.args.middle.now in
+    let s = known.args.suffix.now in
+    let mlen = known.len-mlen.result in
+    let m_len : length m ≡ mlen = sym known.len-mlen.ensures.value in
+    let s_after_m : known.borrow-split_at_mut-then-mlen-lt60-2.new ≡ s ++ drop 4 (drop mlen (drop 4 (replicate 68 0))) =
+      known.split_at_mut.ensures.writes_back
+      ∙ λ i. (known.end-value.0 ∙ known.copy_from_slice-then-mlen-lt60-2.ensures.value) i
+          ++ (known.end-value.1.0 ∙ known.split_at_mut.ensures.rest ∙ ap (drop 4) known.split_at_mut-m.ensures.rest ∙ ap (λ it. drop 4 (drop mlen it)) known.split_at_mut-p.ensures.rest) i in
+    let after_p : known.borrow-split_at_mut-then-mlen-lt60.new ≡ m ++ (s ++ drop 4 (drop mlen (drop 4 (replicate 68 0)))) =
+      known.split_at_mut-m.ensures.writes_back
+      ∙ λ i. (known.end-m ∙ known.copy_from_slice-then-mlen-lt60.ensures.value) i
+          ++ (known.end-after_m ∙ s_after_m) i in
+    let small_is : known.borrow-split_at_mut.new ≡ ((p ++ m) ++ s) ++ drop 4 (drop mlen (drop 4 (replicate 68 0))) =
+      known.split_at_mut-p.ensures.writes_back
+      ∙ (λ i. (known.end-p ∙ known.copy_from_slice.ensures.value) i ++ (known.end-after_p ∙ after_p) i)
+      ∙ sym (append_assoc p m _)
+      ∙ sym (append_assoc (p ++ m) s _) in
+    let full_len : length ((p ++ m) ++ s) ≡ mlen + 8 =
+      length-append (p ++ m) s ∙ ap (λ k. k + length s) (length-append p m) ∙ omega (known.ranges.prefix-length, m_len, known.ranges.suffix-length) in
+    let cut : known.split_at.result.0.now ≡ (p ++ m) ++ s =
+      known.split_at.ensures.front
+      ∙ (λ i. take (sym full_len i) (small_is i))
+      ∙ take_left ((p ++ m) ++ s) _ in
+    known.sha256_bytes.ensures.value ∙ ap sha256 cut
+
+pub digest-sha256_framed-blocks-init {𝓁} : digest-sha256_framed-blocks-init-goal {𝓁}
+unfolding blocks
+digest-sha256_framed-blocks-init known =
+    let p = known.args.prefix.now in
+    let m = known.args.middle.now in
+    let s = known.args.suffix.now in
+    let full = (p ++ m) ++ s in
+    let full_len : 64 ≤ length full =
+      omega (length-append (p ++ m) s, length-append p m, known.ranges.prefix-length, known.ranges.suffix-length, known.len-mlen.ensures.value, known.if-mlen-lt60.is) in
+    let first_is : known.borrow-split_at_mut-2.new ≡ p ++ take 60 m =
+      known.split_at_mut-p-2.ensures.writes_back
+      ∙ λ i. (known.end-p ∙ known.copy_from_slice-2.ensures.value) i
+          ++ (known.end-m0 ∙ known.copy_from_slice-3.ensures.value ∙ known.split_at-head.ensures.front) i in
+    let pm_len : 64 ≤ length (p ++ m) =
+      omega (length-append p m, known.ranges.prefix-length, known.len-mlen.ensures.value, known.if-mlen-lt60.is) in
+    let b0 : known.borrow-split_at_mut-2.new ≡ take 64 (drop 0 (pad full)) =
+      first_is ∙ sym (take_past 4 60 p m known.ranges.prefix-length)
+      ∙ sym (take-append_of_le 64 (p ++ m) s pm_len)
+      ∙ sym (within 64 0 full _ (omega full_len)) in
+    ( known.compress-state.ensures.value ∙ one_block 0 (pad full) _ _ refl b0
+    , omega )
+
+pub digest-sha256_framed-blocks-preserved {𝓁} : digest-sha256_framed-blocks-preserved-goal {𝓁}
+digest-sha256_framed-blocks-preserved known =
+    let p = known.args.prefix.now in
+    let m = known.args.middle.now in
+    let s = known.args.suffix.now in
+    let full = (p ++ m) ++ s in
+    let rest = known.split_at-head.result.1.now in
+    let n = known.blocks.n in
+    let pm_drop : drop 64 (p ++ m) ≡ rest =
+      drop_past 4 60 p m known.ranges.prefix-length ∙ sym known.split_at-head.ensures.rest in
+    let pm_len : 64 ≤ length (p ++ m) =
+      omega (length-append p m, known.ranges.prefix-length, known.len-mlen.ensures.value, known.if-mlen-lt60.is) in
+    let full_drop64 : drop 64 full ≡ rest ++ s =
+      drop-append_of_le 64 (p ++ m) s pm_len ∙ ap (λ it. it ++ s) pm_drop in
+    let shift : 64 * (1 + n) ≡ 64 + 64 * n = omega in
+    let full_drop : drop (64 * (1 + n)) full ≡ drop (64 * n) (rest ++ s) =
+      ap (λ k. drop k full) shift
+      ∙ sym (drop-drop (64 * n) 64 full) ∙ ap (drop (64 * n)) full_drop64 in
+    let fits_rest : 64 * n + 64 ≤ length rest =
+      omega (known.len.ensures.value, known.count.is, known.blocks-test.is) in
+    let fits_full : 64 * (1 + n) + 64 ≤ length full =
+      omega (length-append (p ++ m) s, length-append p m, known.ranges.prefix-length, known.ranges.suffix-length,
+        known.len-mlen.ensures.value, known.if-mlen-lt60.is, ap length known.split_at-head.ensures.rest, length-drop 60 m, fits_rest) in
+    let blk : known.full_block.result.now ≡ take 64 (drop (64 * (1 + n)) (pad full)) =
+      known.full_block.ensures.value
+      ∙ sym (within 64 (64 * n) rest s fits_rest)
+      ∙ ap (take 64) (sym full_drop)
+      ∙ sym (within 64 (64 * (1 + n)) full _ fits_full) in
+    ( known.compress-state-2.ensures.value
+        ∙ one_block (1 + n) (pad full) _ _ known.blocks.invariant.0 blk
+        ∙ ap (λ it. blocks it (pad full)) {x = suc (1 + n)} {y = 1 + known.n.result} (omega known.n.is)
+    , omega )
+
+pub digest-sha256_framed-returns-then-rem-lt60 {𝓁} : digest-sha256_framed-returns-then-rem-lt60-goal {𝓁}
+digest-sha256_framed-returns-then-rem-lt60 known =
+    let p = known.args.prefix.now in
+    let m = known.args.middle.now in
+    let s = known.args.suffix.now in
+    let full = (p ++ m) ++ s in
+    let rest = known.split_at-head.result.1.now in
+    let tail = known.split_at-tail.result.1.now in
+    let n = known.blocks.n in
+    let rem = known.rem.result in
+    let used = known.used.result in
+    let bits = known.to_be_bytes-bits.result in
+    let rest_len : length rest ≡ length m - 60 =
+      ap length known.split_at-head.ensures.rest ∙ length-drop 60 m in
+    let full_len : length full ≡ length m + 8 =
+      length-append (p ++ m) s ∙ ap (λ k. k + length s) (length-append p m) ∙ omega (known.ranges.prefix-length, known.ranges.suffix-length) in
+    let sum_rest : 64 * n + rem ≡ length rest =
+      omega (known.len.ensures.value, known.len-2.ensures.value, known.count.is, known.rem.is, known.blocks.invariant.1, known.blocks-test.is) in
+    let sum : 64 * (1 + n) + used ≡ length full =
+      omega (full_len, rest_len, sum_rest, known.used.is, known.if-mlen-lt60.is, known.len-mlen.ensures.value) in
+    let fits : used < 64 = omega (known.used.is, known.if-rem-lt60.is) in
+    let tail_is : tail ≡ drop (64 * n) rest =
+      known.split_at-tail.ensures.rest ∙ ap (λ k. drop k rest) {y = 64 * n} (omega (known.len-3.ensures.value, sum_rest)) in
+    let tail_len : length tail ≡ rem = ap length tail_is ∙ length-drop (64 * n) rest ∙ omega sum_rest in
+    let pm_len : 64 ≤ length (p ++ m) =
+      omega (length-append p m, known.ranges.prefix-length, known.len-mlen.ensures.value, known.if-mlen-lt60.is) in
+    let full_drop64 : drop 64 full ≡ rest ++ s =
+      drop-append_of_le 64 (p ++ m) s pm_len ∙ ap (λ it. it ++ s) (drop_past 4 60 p m known.ranges.prefix-length ∙ sym known.split_at-head.ensures.rest) in
+    let shift : 64 + 64 * n ≡ 64 * (1 + n) = omega in
+    let ts_is : tail ++ s ≡ drop (64 * (1 + n)) full =
+      ap (λ it. it ++ s) tail_is ∙ sym (drop-append_of_le (64 * n) rest s (omega sum_rest))
+      ∙ sym (ap (drop (64 * n)) full_drop64) ∙ drop-drop (64 * n) 64 full
+      ∙ ap (λ k. drop k full) shift in
+    let ts_len : length (tail ++ s) ≡ used =
+      length-append tail s ∙ omega (tail_len, known.ranges.suffix-length, known.used.is) in
+    let after_t : known.borrow-split_at_mut-then-rem-lt60-2.new ≡ s ++ drop used (replicate 64 0) =
+      known.split_at_mut-then-rem-lt60.ensures.writes_back
+      ∙ λ i. (known.end-value.0 ∙ known.copy_from_slice-then-rem-lt60-2.ensures.value) i
+          ++ (known.end-value.1.0 ∙ known.split_at_mut-then-rem-lt60.ensures.rest
+              ∙ ap (drop 4) known.split_at_mut-t.ensures.rest ∙ drop-drop 4 rem (replicate 64 0)
+              ∙ ap (λ k. drop k (replicate 64 0)) {y = used} (omega known.used.is)) i in
+    let copied : known.borrow-split_at_mut-then-rem-lt60.new ≡ (tail ++ s) ++ drop used (replicate 64 0) =
+      known.split_at_mut-t.ensures.writes_back
+      ∙ (λ i. (known.end-t ∙ known.copy_from_slice-then-rem-lt60.ensures.value) i ++ (known.end-after_t ∙ after_t) i)
+      ∙ sym (append_assoc tail s _) in
+    let block = marked used (tail ++ s) _ ts_len fits copied in
+    let bits_is : bits ≡ big_endian 8 (length full * 8 % 2 ^ 64) =
+      known.to_be_bytes-bits.ensures.value
+      ∙ ap (big_endian 8) (known.wrapping_mul.ensures.value ∙ ap (λ k. k * 8 % 2 ^ 64) (omega (known.total.is, known.len-mlen.ensures.value, full_len))) in
+    let bits_long = known.to_be_bytes-bits.range-length in
+    let last : known.borrow-chunk_at_mut.new ≡ take 56 known.if-used-ge56.block ++ bits ++ drop 64 known.if-used-ge56.block =
+      known.chunk_at_mut.ensures.after (ap length known.end-value-2 ∙ bits_long)
+      ∙ ap (λ it. take 56 known.if-used-ge56.block ++ it ++ drop 64 known.if-used-ge56.block) known.end-value-2 in
+    known.finish.ensures.value ∙ ap digest known.compress.ensures.value
+    ∙ elim known.if-used-ge56.branch [
+      | inl way ↦
+        ap (λ it. digest (compress it known.borrow-chunk_at_mut.new)) (way.state-is ∙ way.compress-state-then-used-ge56.ensures.value)
+        ∙ two_more (1 + n) used full (tail ++ s) _ _ bits _ known.blocks.invariant.0 ts_is sum fits way.if-used-ge56.is ts_len block
+          bits_long bits_is (last ∙ ap (λ it. take 56 it ++ bits ++ drop 64 it) way.block-is)
+      | inr way ↦
+        ap (λ it. digest (compress it known.borrow-chunk_at_mut.new)) way.state-is
+        ∙ one_more (1 + n) used full (tail ++ s) _ _ bits _ known.blocks.invariant.0 ts_is sum way.if-used-ge56.is ts_len (way.block-is ∙ block)
+          bits_long bits_is last
+    ]
+
+pub digest-sha256_framed-returns {𝓁} : digest-sha256_framed-returns-goal {𝓁}
+digest-sha256_framed-returns known =
+    let p = known.args.prefix.now in
+    let m = known.args.middle.now in
+    let s = known.args.suffix.now in
+    let full = (p ++ m) ++ s in
+    let rest = known.split_at-head.result.1.now in
+    let tail = known.split_at-tail.result.1.now in
+    let s0 = known.split_at-s0.result.0.now in
+    let s1 = known.split_at-s0.result.1.now in
+    let n = known.blocks.n in
+    let rem = known.rem.result in
+    let fit = known.fit.result in
+    let extra = known.len-extra.result in
+    let bits = known.to_be_bytes-bits.result in
+    let rest_len : length rest ≡ length m - 60 =
+      ap length known.split_at-head.ensures.rest ∙ length-drop 60 m in
+    let full_len : length full ≡ length m + 8 =
+      length-append (p ++ m) s ∙ ap (λ k. k + length s) (length-append p m) ∙ omega (known.ranges.prefix-length, known.ranges.suffix-length) in
+    let sum_rest : 64 * n + rem ≡ length rest =
+      omega (known.len.ensures.value, known.len-2.ensures.value, known.count.is, known.rem.is, known.blocks.invariant.1, known.blocks-test.is) in
+    let tail_is : tail ≡ drop (64 * n) rest =
+      known.split_at-tail.ensures.rest ∙ ap (λ k. drop k rest) {y = 64 * n} (omega (known.len-3.ensures.value, sum_rest)) in
+    let tail_len : length tail ≡ rem = ap length tail_is ∙ length-drop (64 * n) rest ∙ omega sum_rest in
+    let s_split : s ≡ s0 ++ s1 =
+      sym (take-append-drop fit s) ∙ λ i. sym known.split_at-s0.ensures.front i ++ sym known.split_at-s0.ensures.rest i in
+    let s0_len : length s0 ≡ fit =
+      ap length known.split_at-s0.ensures.front ∙ omega (length-take fit s, known.ranges.suffix-length, known.fit.is, known.if-rem-lt60.is, known.rem.is) in
+    let s1_len : length s1 ≡ extra = sym known.len-extra.ensures.value in
+    let extra_is : extra ≡ rem - 60 =
+      omega (s1_len, ap length known.split_at-s0.ensures.rest, length-drop fit s, known.ranges.suffix-length, known.fit.is, known.if-rem-lt60.is, known.rem.is) in
+    let pm_len : 64 ≤ length (p ++ m) =
+      omega (length-append p m, known.ranges.prefix-length, known.len-mlen.ensures.value, known.if-mlen-lt60.is) in
+    let full_drop64 : drop 64 full ≡ rest ++ s =
+      drop-append_of_le 64 (p ++ m) s pm_len ∙ ap (λ it. it ++ s) (drop_past 4 60 p m known.ranges.prefix-length ∙ sym known.split_at-head.ensures.rest) in
+    let shift1 : 64 * (1 + n) ≡ 64 + 64 * n = omega in
+    let ts_is : drop (64 * (1 + n)) full ≡ (tail ++ s0) ++ s1 =
+      ap (λ k. drop k full) shift1
+      ∙ sym (drop-drop (64 * n) 64 full) ∙ ap (drop (64 * n)) full_drop64
+      ∙ drop-append_of_le (64 * n) rest s (omega sum_rest)
+      ∙ (λ i. sym tail_is i ++ s_split i) ∙ sym (append_assoc tail s0 s1) in
+    let blk_is : known.borrow-split_at_mut-3.new ≡ tail ++ s0 =
+      known.split_at_mut-t-2.ensures.writes_back
+      ∙ λ i. (known.end-t ∙ known.copy_from_slice-4.ensures.value) i ++ (known.end-b ∙ known.copy_from_slice-5.ensures.value) i in
+    let blk_len : length (tail ++ s0) ≡ 64 =
+      length-append tail s0 ∙ omega (tail_len, s0_len, known.fit.is, known.if-rem-lt60.is, known.rem.is) in
+    let blk_in_pad : known.borrow-split_at_mut-3.new ≡ take 64 (drop (64 * (1 + n)) (pad full)) =
+      blk_is ∙ sym (take_left (tail ++ s0) s1) ∙ (λ i. take (blk_len i) ((tail ++ s0) ++ s1))
+      ∙ ap (take 64) (sym ts_is)
+      ∙ sym (within 64 (64 * (1 + n)) full _ (omega (full_len, rest_len, sum_rest, known.if-mlen-lt60.is, known.len-mlen.ensures.value, known.if-rem-lt60.is))) in
+    let st2 : known.compress-state-3.result ≡ blocks (2 + n) (pad full) =
+      known.compress-state-3.ensures.value
+      ∙ step (1 + n) (2 + n) (pad full) known.borrow-split_at_mut-3.new known.blocks.state known.blocks.invariant.0 blk_in_pad omega in
+    let shift2 : 64 * (1 + n) + 64 ≡ 64 * (2 + n) = omega in
+    let s1_is : s1 ≡ drop (64 * (2 + n)) full =
+      sym (drop_left (tail ++ s0) s1) ∙ (λ i. drop (blk_len i) ((tail ++ s0) ++ s1))
+      ∙ ap (drop 64) (sym ts_is) ∙ drop-drop 64 (64 * (1 + n)) full
+      ∙ ap (λ k. drop k full) shift2 in
+    let sum2 : 64 * (2 + n) + extra ≡ length full =
+      omega (full_len, rest_len, sum_rest, extra_is, known.if-mlen-lt60.is, known.len-mlen.ensures.value, known.if-rem-lt60.is, known.rem.is) in
+    let copied2 : known.borrow-split_at_mut-4.new ≡ s1 ++ drop extra (replicate 64 0) =
+      known.split_at_mut-2.ensures.writes_back
+      ∙ λ i. (known.end-value.0 ∙ known.copy_from_slice-6.ensures.value) i ++ (known.end-value.1.0 ∙ known.split_at_mut-2.ensures.rest) i in
+    let block2 = marked extra s1 _ s1_len (omega (extra_is, known.rem.is)) copied2 in
+    let bits_is : bits ≡ big_endian 8 (length full * 8 % 2 ^ 64) =
+      known.to_be_bytes-bits.ensures.value
+      ∙ ap (big_endian 8) (known.wrapping_mul.ensures.value ∙ ap (λ k. k * 8 % 2 ^ 64) (omega (known.total.is, known.len-mlen.ensures.value, full_len))) in
+    let bits_long = known.to_be_bytes-bits.range-length in
+    let last2 : known.borrow-chunk_at_mut-2.new ≡ take 56 (set known.borrow-split_at_mut-4.new extra 128) ++ bits ++ drop 64 (set known.borrow-split_at_mut-4.new extra 128) =
+      known.chunk_at_mut-2.ensures.after (ap length known.end-value-2 ∙ bits_long)
+      ∙ ap (λ it. take 56 (set known.borrow-split_at_mut-4.new extra 128) ++ it ++ drop 64 (set known.borrow-split_at_mut-4.new extra 128)) known.end-value-2 in
+    known.finish-2.ensures.value ∙ ap digest known.compress-2.ensures.value
+    ∙ one_more (2 + n) extra full s1 _ _ bits _ st2 s1_is sum2 (omega (extra_is, known.rem.is)) s1_len block2 bits_long bits_is last2
 
 -- Check all entries against the reflected polynomial, independently of table generation.
 slice2 : (i : ℕ) → i < 256 → get_or S2 i 0 ≡ passes 2 i

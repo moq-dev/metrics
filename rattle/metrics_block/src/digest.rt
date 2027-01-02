@@ -130,9 +130,8 @@ fn full_block(message: &[u8], start: usize) -> &[u8; 64]
     message.split_at(start).1.first_chunk::<64>().unwrap()
 }
 
-/// SHA-256 (FIPS 180-4). Use the same stack block for both parts of a long tail.
-pub fn sha256(message: &[u8]) -> Result<[u8; 32], BlockError>
-    ensures { result ≡ Ok (specs.sha256 message.now) }
+fn sha256_bytes(message: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.sha256 message.now }
 {
     let length = message.len();
     let bits = (length as u64).wrapping_mul(8).to_be_bytes();
@@ -153,7 +152,76 @@ pub fn sha256(message: &[u8]) -> Result<[u8; 32], BlockError>
         block = [0_u8; 64];
     }
     *chunk_at_mut(&mut block, 56) = bits;
-    Ok(finish(compress(state, &block)))
+    finish(compress(state, &block))
+}
+
+/// SHA-256 (FIPS 180-4). Use the same stack block for both parts of a long tail.
+pub fn sha256(message: &[u8]) -> Result<[u8; 32], BlockError>
+    ensures { result ≡ Ok (specs.sha256 message.now) }
+{
+    Ok(sha256_bytes(message))
+}
+
+/// SHA-256 of `prefix ++ middle ++ suffix` without heap allocation.
+pub(crate) fn sha256_framed(prefix: &[u8; 4], middle: &[u8], suffix: &[u8; 4]) -> [u8; 32]
+    ensures { result ≡ specs.sha256 ((prefix.now ++ middle.now) ++ suffix.now) }
+{
+    let mlen = middle.len();
+    if mlen < 60 {
+        let mut small = [0_u8; 68];
+        let (p, after_p) = small.split_at_mut(4);
+        p.copy_from_slice(prefix);
+        let (m, after_m) = after_p.split_at_mut(mlen);
+        m.copy_from_slice(middle);
+        after_m.split_at_mut(4).0.copy_from_slice(suffix);
+        return sha256_bytes(small.split_at(mlen + 8).0);
+    }
+    let total = mlen + 8;
+    let bits = (total as u64).wrapping_mul(8).to_be_bytes();
+    let (head, rest) = middle.split_at(60);
+    let mut first = [0_u8; 64];
+    let (p, m0) = first.split_at_mut(4);
+    p.copy_from_slice(prefix);
+    m0.copy_from_slice(head);
+    let mut state = compress(INITIAL, &first);
+
+    let count = rest.len() / 64;
+    let mut n = 0usize;
+    'blocks: while n < count {
+        state = compress(state, full_block(rest, 64 * n));
+        n += 1;
+    }
+
+    let rem = rest.len() % 64;
+    let tail = rest.split_at(rest.len() - rem).1;
+    if rem < 60 {
+        let used = rem + 4;
+        let mut block = [0_u8; 64];
+        let (t, after_t) = block.split_at_mut(rem);
+        t.copy_from_slice(tail);
+        after_t.split_at_mut(4).0.copy_from_slice(suffix);
+        block[used] = 0x80;
+        if used >= 56 {
+            state = compress(state, &block);
+            block = [0_u8; 64];
+        }
+        *chunk_at_mut(&mut block, 56) = bits;
+        return finish(compress(state, &block));
+    }
+
+    let fit = 64 - rem;
+    let (s0, s1) = suffix.split_at(fit);
+    let mut block = [0_u8; 64];
+    let (t, b) = block.split_at_mut(rem);
+    t.copy_from_slice(tail);
+    b.copy_from_slice(s0);
+    state = compress(state, &block);
+    block = [0_u8; 64];
+    let extra = s1.len();
+    block.split_at_mut(extra).0.copy_from_slice(s1);
+    block[extra] = 0x80;
+    *chunk_at_mut(&mut block, 56) = bits;
+    finish(compress(state, &block))
 }
 
 fn finish(state: [u32; 8]) -> [u8; 32]

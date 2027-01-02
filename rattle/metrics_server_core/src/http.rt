@@ -74,7 +74,7 @@ pub struct Request<'a> {
 }
 
 #[derive(Eq, PartialEq, Drop)]
-pub struct Response { pub status: u16, pub body: String, pub written: Option<(u64, u64)> }
+pub struct Response { pub status: u16, pub body: String, pub written: Option<(u64, u64, u64)> }
 
 fn is_token(byte: u8) -> bool { byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte) }
 
@@ -303,12 +303,16 @@ impl Response {
             push(&mut head, "\r\ncontent-type: application/json\r\ncontent-length: ")?;
             push_number(&mut head, self.body.len() as u64)?;
         }
-        if let Some((samples, histograms)) = self.written {
+        if let Some((samples, histograms, no_value)) = self.written {
             push(&mut head, "\r\nx-prometheus-remote-write-samples-written: ")?;
             push_number(&mut head, samples)?;
             push(&mut head, "\r\nx-prometheus-remote-write-histograms-written: ")?;
             push_number(&mut head, histograms)?;
             push(&mut head, "\r\nx-prometheus-remote-write-exemplars-written: 0")?;
+            if no_value != 0 {
+                push(&mut head, "\r\nx-moq-no-value-samples: ")?;
+                push_number(&mut head, no_value)?;
+            }
         }
         if self.status == 401 { push(&mut head, "\r\nwww-authenticate: Bearer")?; }
         if self.status == 503 { push(&mut head, "\r\nretry-after: 1")?; }
@@ -371,7 +375,10 @@ pub enum IngestError {
 }
 
 #[derive(Drop)]
-pub struct PreparedIngest { pub envelope: Envelope, pub samples: u64, remote_histograms: Option<u64> }
+pub struct PreparedIngest { pub envelope: Envelope, pub samples: u64, remote: Option<Remote> }
+
+#[derive(Copy, Clone, Drop)]
+struct Remote { histograms: u64, no_value: u64 }
 
 fn ingest_has_delta(batch: &Batch) -> bool {
     for group in batch.groups() {
@@ -461,17 +468,18 @@ pub fn prepare_ingest(frame: &[u8], format: Format, emitter: Option<&str>, grant
         }
         Format::RemoteWrite => {
             let scope = match &grant { Grant::Root => "", Grant::Prefix(prefix) => prefix.as_str() };
-            // Bound the expanded label budget by the same bytes as the request.
-            let max_batches = (metrics_prom::MAX_REQUEST_BYTES / metrics_wire::model::MAX_DECODED_BYTES) as u32;
+            // Two decoded bodies cover a 2,000-series send with 16 long labels
+            // per series, including the parser's per-reference allocation charges.
+            let max_batches = (2 * metrics_prom::MAX_REQUEST_BYTES / metrics_wire::model::MAX_DECODED_BYTES) as u32;
             let context = metrics_prom::Context { grant: &grant, role, scope, run_id: metrics_wire::model::RunId::new(digest).map_err(|_| IngestError::Invalid)?, batch_id: 1, now_ms, max_batches };
             let decoded = metrics_prom::decode_prw2(frame, &context).map_err(of_prom)?;
             let mut samples = 0u64;
             for batch in decoded.batches() { samples = samples.saturating_add(batch.sample_count() as u64); }
-            if decoded.drops().total() != 0 || decoded.exemplars() != 0 {
+            if decoded.drops().total() != decoded.no_value() || decoded.exemplars() != 0 {
                 return Err(IngestError::Rejected { drops: decoded.drops(), exemplars: decoded.exemplars(), valid: samples });
             }
             let envelope = crate::engine::envelope(id, grant, role, Labels::empty(), decoded.batches()).map_err(ingest_store)?;
-            PreparedIngest { envelope, samples, remote_histograms: Some(decoded.histograms()) }
+            PreparedIngest { envelope, samples, remote: Some(Remote { histograms: decoded.histograms(), no_value: decoded.no_value() }) }
         }
     };
     prepared.envelope.set_request(digest, now_ms.saturating_add(metrics_store::REQUEST_WINDOW_MS));
@@ -496,7 +504,7 @@ pub fn ingest_error(format: Format, error: IngestError) -> Result<Response, Quer
             push(&mut body, ",\"rolled_back\":")?;
             push_number(&mut body, valid)?;
             push(&mut body, "}}")?;
-            return Ok(Response::new(400, body).counts(0, 0));
+            return Ok(Response::new(400, body).counts(0, 0, 0));
         }
         IngestError::Unauthorized => (403, "forbidden"),
         IngestError::UnsupportedMediaType => (415, "unsupported_media_type"),
@@ -509,7 +517,7 @@ pub fn ingest_error(format: Format, error: IngestError) -> Result<Response, Quer
         IngestError::Invalid => (400, "invalid_ingest"),
     };
     let response = Response::error(status, code)?;
-    Ok(if format == Format::RemoteWrite { response.counts(0, 0) } else { response })
+    Ok(if format == Format::RemoteWrite { response.counts(0, 0, 0) } else { response })
 }
 
 pub fn ingest_accepted(summary: CommitSummary) -> Result<Response, QueryError> {
@@ -579,22 +587,24 @@ pub fn unsnap(body: &[u8], format: Format) -> Result<Vec<u8>, IngestError> {
 }
 
 impl PreparedIngest {
-    pub fn native(envelope: Envelope, samples: u64) -> PreparedIngest { PreparedIngest { envelope, samples, remote_histograms: None } }
+    pub fn native(envelope: Envelope, samples: u64) -> PreparedIngest { PreparedIngest { envelope, samples, remote: None } }
 
     /// Called after the last batch and before the first log byte. No partial storage
     /// outcome can be mistaken for complete success on a later retry.
     pub fn check(&self, engine: &mut crate::engine::Engine) -> Result<(), Refusal> {
-        if self.remote_histograms.is_none() { return Ok(()); }
+        if self.remote.is_none() { return Ok(()); }
         let summary = engine.store().prepared_summary();
         if let Some(result) = summary {
-            if result.dropped() == 0 && result.stored.saturating_add(result.folded) as u64 == self.samples { return Ok(()); }
+            // Ending an absent series is idempotent, including after eviction.
+            let handled = result.stored.saturating_add(result.folded).saturating_add(result.unmatched_ends);
+            if result.dropped() == result.unmatched_ends && handled as u64 == self.samples { return Ok(()); }
         }
         engine.abort_append();
         Err(match summary { Some(result) => Refusal::Dropped(result), None => Refusal::Invalid })
     }
 
     pub fn respond(&self, result: Result<CommitSummary, Refusal>) -> Result<Response, QueryError> {
-        let Some(histograms) = self.remote_histograms else {
+        let Some(remote) = self.remote else {
             return match result {
                 Ok(summary) => ingest_accepted(summary),
                 Err(Refusal::Duplicate) => ingest_duplicate(),
@@ -603,7 +613,10 @@ impl PreparedIngest {
         };
         match result {
             Ok(_) | Err(Refusal::Duplicate) => {
-                Ok(Response::new(204, String::new()).counts(self.samples.saturating_sub(histograms), histograms))
+                // Prometheus accepts a gauge NaN as an explicit absence of a value.
+                // Count that input even though there is no numeric point to persist.
+                let samples = self.samples.saturating_sub(remote.histograms).saturating_add(remote.no_value);
+                Ok(Response::new(204, String::new()).counts(samples, remote.histograms, remote.no_value))
             }
             Err(Refusal::Dropped(summary)) => {
                 let mut body = own("{\"error\":\"rejected_data\",\"drops\":{\"rolled_back\":")?;
@@ -611,17 +624,18 @@ impl PreparedIngest {
                 push(&mut body, ",")?;
                 store_drops(&mut body, summary)?;
                 push(&mut body, "}}")?;
-                let busy = summary.dropped_bytes != 0 || summary.dropped_cardinality != 0;
-                Ok(Response::new(if busy { 429 } else { 400 }, body).counts(0, 0))
+                // A permanent series limit or invalid sample cannot be cured by retrying.
+                let busy = summary.dropped_bytes != 0 && summary.dropped() == summary.dropped_bytes.saturating_add(summary.unmatched_ends);
+                Ok(Response::new(if busy { 429 } else { 400 }, body).counts(0, 0, 0))
             }
-            Err(refusal) => Ok(ingest_refusal_response(refusal)?.counts(0, 0)),
+            Err(refusal) => Ok(ingest_refusal_response(refusal)?.counts(0, 0, 0)),
         }
     }
 }
 
 impl Response {
-    fn counts(mut self, samples: u64, histograms: u64) -> Response {
-        self.written = Some((samples, histograms));
+    fn counts(mut self, samples: u64, histograms: u64, no_value: u64) -> Response {
+        self.written = Some((samples, histograms, no_value));
         self
     }
 }

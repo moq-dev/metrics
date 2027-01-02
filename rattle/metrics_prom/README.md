@@ -34,7 +34,7 @@ Times are stored as they were sent, however old. Text without a time gets `now_m
 
 Native histograms keep their buckets exactly. Prometheus names a bucket by its upper edge and `ExpHistogram` by its lower one, so the offset is one less. The wire carries 160 buckets for each sign. A histogram with more has its scale halved until it fits, which joins neighbors and loses no counts.
 
-Remote Write counts skipped exemplars and accepted native histogram messages separately for the HTTP response. Help and units are passed over.
+Remote Write counts skipped exemplars and accepted native histogram messages separately for the HTTP response. `no_value()` gives the subset of `invalid_value` representing a gauge with no value. Help and units are passed over.
 
 ## What is left out
 

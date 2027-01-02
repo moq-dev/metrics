@@ -41,13 +41,19 @@ const fixed = (value) => {
 };
 function request(...series) {
 	const names = ["", "__name__", "moq_scope"];
-	const records = series.flatMap(({ name, scope, points, kind = 2, exemplars = false }) => {
-		const labels = [1, names.push(name) - 1];
-		if (scope) labels.push(2, names.push(scope) - 1);
+	const index = new Map(names.map((name, i) => [name, i]));
+	const symbol = (text) => {
+		if (!index.has(text)) index.set(text, names.push(text) - 1);
+		return index.get(text);
+	};
+	const records = series.flatMap(({ name, scope, points, kind = 2, exemplars = false, tags = {} }) => {
+		const labels = [1, symbol(name)];
+		if (scope) labels.push(2, symbol(scope));
+		for (const [key, value] of Object.entries(tags)) labels.push(symbol(key), symbol(value));
 		const data = points.flatMap(([time, value, start]) => kind === 3
 			? bytes(3, [...number(1, value), ...number(6, value), ...number(15, time)])
 			: bytes(2, [...fixed(value), ...number(2, time), ...number(3, start ?? 0)]));
-		return bytes(5, [...bytes(1, labels), ...data, ...bytes(5, number(1, kind)), ...exemplars ? bytes(4, []) : []]);
+		return bytes(5, [...bytes(1, labels.flatMap(varint)), ...data, ...bytes(5, number(1, kind)), ...exemplars ? bytes(4, []) : []]);
 	});
 	return Buffer.from([...names.flatMap((s) => bytes(4, Buffer.from(s))), ...records]);
 }
@@ -207,6 +213,35 @@ export function remoteWrite() {
 		assert.equal((await health(server)).samples, 0);
 		await stop(server);
 	});
+	test("idle summary quantiles and absent series do not discard their neighbours", async () => {
+		const server = await start("serve", fresh("idle"));
+		const t = Math.floor((await health(server)).now_ms / 1000) * 1000;
+		const raw = request(
+			{ name: "idle", kind: 5, tags: { quantile: "0.5" }, points: [[t, NaN]] },
+			{ name: "missing", kind: 0, points: [[t, 0x7ff0000000000002n]] },
+			{ name: "present", points: [[t, 13]] },
+		);
+		for (const reply of [await write(server, raw), await write(server, raw)]) {
+			written(reply, 204, 3);
+			assert.equal(reply.headers["x-moq-no-value-samples"], "1");
+		}
+		const gauge = await answer(server, "metrics('soak0', 'present') | raw | sum | every 1s", t, t + 1);
+		assert.deepEqual(gauge.series.flatMap((s) => s.points), [[t, 13]]);
+		await stop(server);
+	});
+	test("the default Prometheus send size fits label-heavy container metrics", async () => {
+		const server = await start("serve", fresh("containers"));
+		const t = (await health(server)).now_ms;
+		const common = Object.fromEntries(Array.from({ length: 13 }, (_, i) => [`label_${i}`, "x".repeat(36)]));
+		const raw = request(...Array.from({ length: 2000 }, (_, i) => ({
+			name: "container_memory_usage_bytes",
+			points: [[t, i]],
+			tags: { ...common, id: "/docker/" + String(i).padStart(64, "0"), image: "sha256:" + "a".repeat(64), name: "container-" + i },
+		})));
+		written(await write(server, raw), 204, 2000);
+		assert.equal((await health(server)).samples, 2000);
+		await stop(server);
+	});
 	test("non-finite values and negative counters are counted, stale markers end the series", async () => {
 		const server = await start("serve", fresh("drops"));
 		const t = Math.floor((await health(server)).now_ms / 1000) * 1000;
@@ -214,6 +249,7 @@ export function remoteWrite() {
 		const reply = await write(server, request({ name: "g", points }, { name: "bad", kind: 1, points: [[t, NaN], [t, Infinity], [t, -Infinity], [t, -1]] }));
 		written(reply, 400, 0);
 		assert.equal(reply.body.drops.rolled_back, 2);
+		assert.equal((await health(server)).refused, 1);
 		assert.equal((await health(server)).samples, 0);
 		written(await write(server, request({ name: "g", points })), 204, 2);
 		assert.equal(reply.body.drops.invalid_value, 3);
@@ -244,7 +280,7 @@ export function remoteWrite() {
 			{ name: "last", kind: 1, points: [[t - 1000, 101], [t, 106]] },
 		);
 		const refused = await write(server, raw);
-		written(refused, 429, 0);
+		written(refused, 400, 0);
 		assert.ok(refused.body.drops.cardinality > 0);
 		assert.equal((await health(server)).samples, 0);
 		const increases = async (name, when) => (await answer(server, `metrics('soak0', '${name}') | increase(5s) | sum | every 1s`, when, when + 1)).series.flatMap((s) => s.points);

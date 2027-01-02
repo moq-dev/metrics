@@ -1,0 +1,286 @@
+//! The compact ring of points against one of whole points, which is how every series kept them before.
+
+use metrics_core::{unzigzag, Finite, NonNegativeFinite};
+use metrics_wire::model::{CounterValue, GaugeValue};
+use crate::chunks::{chunk_count, CHUNK_LEN};
+use crate::points::{ChunkTable, Extra, PointRing, SmallPoints, StartRun};
+use crate::ring::Ring;
+use crate::series::{Point, PointKind, PointValue, StreamKind};
+
+const MAX_POINTS: usize = 512;
+
+/// The bytes that say what to do, and zeros past their end.
+#[derive(Copy, Clone, Drop)]
+struct Script<'a> { rest: &'a [u8] }
+
+impl Script<'_> {
+    fn byte(&mut self) -> u8 {
+        match self.rest.split_first() {
+            Some((byte, rest)) => { self.rest = rest; *byte }
+            None => 0,
+        }
+    }
+
+    fn word(&mut self) -> u64 {
+        let mut word = 0u64;
+        for _ in 0..8 { word = (word << 8) | self.byte() as u64; }
+        word
+    }
+
+    /// Any word, or one near a power of two, where a compact field may end.
+    fn edge(&mut self) -> u64 {
+        let pick = self.byte();
+        let word = self.word();
+        match pick % 6 {
+            0 => word,
+            1 => (1u64 << 48).saturating_sub(word & 0xffff),
+            2 => (1u64 << 45).saturating_sub(word & 0x3ff),
+            3 => u64::MAX.saturating_sub(word & 0xfffff),
+            _ => word & 0xff_ffff_ffff,
+        }
+    }
+
+    /// The bits of a float, some of which are no finite one.
+    fn bits(&mut self) -> u64 {
+        match self.byte() % 8 {
+            0 => 0,
+            1 => 1 << 63,
+            2 => 1,
+            3 => self.word(),
+            _ => ((self.word() & 0xff_ffff) as f64).to_bits(),
+        }
+    }
+}
+
+/// Where a stream is, so that its points are mostly regular like those of a real one.
+#[derive(Copy, Clone, Drop)]
+struct Stream { kind: StreamKind, at: u64, cursor: u64, window: u64, start: Option<u64> }
+
+fn kind_of(byte: u8) -> StreamKind {
+    match byte % 8 {
+        0 => StreamKind::DeltaInteger,
+        1 => StreamKind::DeltaFloat,
+        2 => StreamKind::DeltaHistogram,
+        3 => StreamKind::CumulativeInteger,
+        4 => StreamKind::CumulativeFloat,
+        5 => StreamKind::CumulativeHistogram,
+        6 => StreamKind::GaugeInteger,
+        _ => StreamKind::GaugeFloat,
+    }
+}
+
+fn value_of(kind: StreamKind, script: &mut Script<'_>) -> PointValue {
+    match kind {
+        StreamKind::DeltaInteger | StreamKind::CumulativeInteger => PointValue::Counter(CounterValue::Integer(script.edge())),
+        StreamKind::DeltaFloat | StreamKind::CumulativeFloat =>
+            PointValue::Counter(CounterValue::Float(NonNegativeFinite::from_bits(script.bits()).unwrap_or(NonNegativeFinite::zero()))),
+        StreamKind::GaugeInteger => PointValue::Gauge(GaugeValue::Integer(unzigzag(script.edge()))),
+        StreamKind::GaugeFloat => PointValue::Gauge(GaugeValue::Float(Finite::from_bits(script.bits()).unwrap_or(Finite::zero()))),
+        StreamKind::DeltaHistogram | StreamKind::CumulativeHistogram => PointValue::Histogram,
+    }
+}
+
+impl Stream {
+    fn new(script: &mut Script<'_>) -> Stream {
+        let kind = kind_of(script.byte());
+        let at = script.edge();
+        Stream { kind, at, cursor: script.edge(), window: 1000, start: Some(at) }
+    }
+
+    fn next(&mut self, script: &mut Script<'_>) -> Point {
+        let (shape, step) = (script.byte(), script.byte());
+        self.at = if shape == 0 { script.edge() } else { self.at.saturating_add(step as u64 * 8) };
+        self.cursor = self.cursor.saturating_add(1 + (step & 3) as u64);
+        if shape % 16 == 1 {
+            self.window = script.edge();
+            self.start = if step % 4 == 0 { None } else { Some(script.edge()) };
+        }
+        // Late ones come between.
+        let timestamp_ms = if shape % 5 == 0 { self.at.saturating_sub(script.byte() as u64 * 64) } else { self.at };
+        let start_ms = if shape % 64 == 2 { Some(script.word()) }
+            else if self.kind.is_delta() { timestamp_ms.checked_sub(self.window) }
+            else { self.start };
+        let kind = match step % 7 {
+            0 => PointKind::Delta,
+            1 => PointKind::Baseline,
+            2 => PointKind::Start,
+            3 => PointKind::Increase,
+            4 => PointKind::Reset,
+            5 => PointKind::Gauge,
+            _ => PointKind::EndOfSeries,
+        };
+        let value = if shape % 32 == 3 { PointValue::EndOfSeries }
+            // No series has such a point, but the ring keeps it too.
+            else if shape % 64 == 4 { value_of(kind_of(step), script) }
+            else { value_of(self.kind, script) };
+        Point { timestamp_ms, cursor: self.cursor, start_ms, kind, value }
+    }
+}
+
+/// How both grew, to take it back.
+#[derive(Drop)]
+enum Grown {
+    Small(SmallPoints, Vec<Option<Point>>),
+    Chunk(usize, ChunkTable, Vec<Option<Point>>),
+}
+
+#[derive(Drop)]
+struct Twins { compact: PointRing, whole: Ring<Point> }
+
+impl Twins {
+    fn new(kind: StreamKind, capacity: usize, sides: usize) -> Option<Twins>
+        requires { (0 < capacity) × (capacity ≤ 64) }
+    { Some(Twins { compact: PointRing::housed(kind, capacity, sides)?, whole: Ring::<Point>::housed(capacity)? }) }
+
+    /// Pushes, after making room beside the slots if the point needs it.
+    fn push(&mut self, point: Point) -> Option<()> {
+        let has_room = !self.whole.is_full();
+        if has_room && self.compact.needs_start(point) {
+            if self.compact.can_push(point) { return None; }
+            let from = self.compact.starts_capacity();
+            self.compact.rehouse_starts(Ring::<StartRun>::buffer(from.checked_mul(2)?.max(1))?);
+        }
+        if has_room && self.compact.needs_extra(point) {
+            if self.compact.can_push(point) { return None; }
+            let from = self.compact.extras_capacity();
+            self.compact.rehouse_extras(Ring::<Extra>::buffer(from.checked_mul(2)?.max(1))?);
+        }
+        if self.compact.can_push(point) != has_room || self.compact.push(point) != has_room || self.whole.push(point) != has_room { return None; }
+        Some(())
+    }
+
+    fn pop(&mut self) -> Option<Option<Point>> {
+        let point = self.whole.pop();
+        if self.compact.pop() == point { Some(point) } else { None }
+    }
+
+    fn pop_last(&mut self) -> Option<Option<Point>> {
+        let point = self.whole.pop_last();
+        if self.compact.pop_last() == point { Some(point) } else { None }
+    }
+
+    fn grow(&mut self) -> Option<Grown> {
+        let from = self.compact.capacity();
+        if from >= MAX_POINTS || from == 0 { return None; }
+        if from < CHUNK_LEN {
+            let to = from.checked_mul(2)?.min(CHUNK_LEN);
+            let small = PointRing::small_buffer(self.compact.kind(), to)?;
+            let whole = Ring::<Point>::buffer(to)?;
+            return Some(Grown::Small(self.compact.rehouse_small(small), self.whole.rehouse(whole)));
+        }
+        if from % CHUNK_LEN != 0 { return None; }
+        let to = from.checked_add(CHUNK_LEN)?;
+        let kind = self.compact.kind();
+        let chunk = PointRing::chunk_buffer(kind)?;
+        let table = PointRing::table_buffer(kind, self.compact.chunk_len().checked_add(1)?)?;
+        let whole = Ring::<Point>::buffer(to)?;
+        Some(Grown::Chunk(from, self.compact.grow_chunk(to, chunk, table), self.whole.rehouse(whole)))
+    }
+
+    fn ungrow(&mut self, grown: Grown) -> Option<()> {
+        match grown {
+            Grown::Small(small, whole) => {
+                if !self.compact.takes_small(&small) { return None; }
+                self.compact.rehouse_small(small);
+                self.whole.rehouse(whole);
+            }
+            Grown::Chunk(capacity, table, whole) => {
+                if !self.compact.takes_table(capacity, &table) { return None; }
+                self.compact.shrink_chunk(capacity, table);
+                self.whole.rehouse(whole);
+            }
+        }
+        Some(())
+    }
+
+    fn is_same_at(&self, index: usize) -> bool { self.compact.get(index) == self.whole.get(index).copied() }
+
+    /// Each point, one past the last, and as many runs and extras as if all that is left had just been pushed.
+    fn is_same(&self) -> Option<()> {
+        let len = self.whole.len();
+        if self.compact.len() != len || self.compact.capacity() != self.whole.capacity() || self.compact.is_full() != self.whole.is_full()
+            || self.compact.chunk_len() != chunk_count(self.whole.capacity()) { return None; }
+        for index in 0..=len { if !self.is_same_at(index) { return None; } }
+        let mut fresh = Twins::new(self.compact.kind(), 1, 0)?;
+        for index in 0..len {
+            if fresh.whole.is_full() { fresh.grow()?; }
+            fresh.push(*self.whole.get(index)?)?;
+        }
+        if self.compact.run_count() == fresh.compact.run_count() && self.compact.extra_count() == fresh.compact.extra_count() { Some(()) } else { None }
+    }
+
+    /// A batch that is taken back: its changes go in turn, from the last one on.
+    fn take_back(&mut self, stream: Stream, script: &mut Script<'_>) -> Option<()> {
+        let mut stream = stream;
+        let before = self.whole.len();
+        let grown = self.grow();
+        let mut gone = Vec::new();
+        for _ in 0..script.byte() % 80 {
+            let Some(point) = self.pop()? else { break; };
+            gone.try_push(point).ok()?;
+        }
+        let mut added = 0usize;
+        for _ in 0..script.byte() % 80 {
+            if self.whole.is_full() { break; }
+            self.push(stream.next(script))?;
+            added = added.saturating_add(1);
+        }
+        self.is_same()?;
+        for _ in 0..added { self.pop_last()??; }
+        for _ in 0..gone.len() {
+            let point = gone.pop()?;
+            if !self.compact.push_first(point) || !self.whole.push_first(point) { return None; }
+        }
+        if let Some(grown) = grown { self.ungrow(grown)?; }
+        if self.whole.len() != before { return None; }
+        self.is_same()
+    }
+
+    /// Values of another kind never join, and then nothing changes.
+    fn set(&mut self, index: usize, value: PointValue) -> Option<()> {
+        let point = self.whole.get_mut(index)?;
+        if self.compact.set_value(index, value) { point.value = value; }
+        if self.is_same_at(index) { Some(()) } else { None }
+    }
+}
+
+fn mix(digest: u64, value: u64) -> u64 { (digest ^ value).wrapping_mul(0x100_0000_01b3).rotate_left(23) }
+
+fn run(script: &mut Script<'_>) -> Option<u64> {
+    let mut stream = Stream::new(script);
+    let (small, sides) = (script.byte() as usize % 64 + 1, script.byte() as usize % 3);
+    let mut twins = Twins::new(stream.kind, small, sides)?;
+    let steps = script.rest.len();
+    for _ in 0..steps {
+        if script.rest.is_empty() { break; }
+        let op = script.byte();
+        match op % 20 {
+            0..=10 => {
+                if twins.whole.is_full() {
+                    if op >= 200 { twins.grow(); } else if op >= 100 { twins.pop()?; }
+                }
+                twins.push(stream.next(script))?;
+            }
+            11 | 12 => { twins.pop()?; }
+            13 => twins.take_back(stream, script)?,
+            14..=16 => {
+                let index = (script.word() % (twins.whole.len() as u64).max(1)) as usize;
+                let value = value_of(if op >= 240 { kind_of(op) } else { stream.kind }, script);
+                if index < twins.whole.len() { twins.set(index, value)?; }
+            }
+            17 => { twins.pop_last()?; }
+            18 => twins.is_same()?,
+            _ => if !twins.is_same_at(script.byte() as usize) { return None; },
+        }
+    }
+    twins.is_same()?;
+    let mut digest = mix(twins.compact.run_count() as u64, twins.compact.extra_count() as u64);
+    for index in 0..twins.compact.len() {
+        let point = twins.compact.get(index)?;
+        digest = mix(mix(mix(digest, point.timestamp_ms), point.cursor), point.start_ms.unwrap_or(1));
+    }
+    Some(digest | 1)
+}
+
+/// 0 says that the compact ring and the whole one differ somewhere.
+pub fn point_cases(data: &[u8]) -> u64 { run(&mut Script { rest: data }).unwrap_or(0) }

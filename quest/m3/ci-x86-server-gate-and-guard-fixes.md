@@ -8,13 +8,11 @@ Non-goals: porting `metrics_server` to ARM64 (pending Rattle ARM64 native backen
 
 ## Plan
 
-Everything is built: the queue runs tasks tagged `x86_64` on `[self-hosted, public]` beside ARM64, `Queue / Check` needs both, and the guards are in `tests/crates.mjs`. Only the runner is missing. Delete this quest once it is ready.
+Everything is built: the queue runs tasks tagged `x86_64` on `[self-hosted, public]` beside ARM64, `Queue / Check` needs both, and the guards are in `tests/crates.mjs`. The guards land first in [#125](https://github.com/moq-dev/metrics/pull/125), and this branch keeps the queue job until a runner takes it. The quest on `main` says what to take from here.
 
 ## Waiting
 
-- Maintainer: may metrics candidates use the x86-64 `public` runners, with Landlock allowed inside their guests? Landing this first would block every later candidate, as the group doesn't admit this repository and the server refuses to start without Landlock.
-  - Land the guards now and the x86-64 job in its own PR (Recommended) - other quests get the guards today, and the job lands once one run of `test-server` has passed on that runner. The server stays ungated until then.
-  - Change the runners first, then land all of this - one PR, but the guards wait for the runner. The organization's x86-64 `public` group has to admit `queue-build.yml` at `main`, and its guests have to allow `landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self`.
+- kixel-ai/dotfiles: [#2255](https://github.com/kixel-ai/dotfiles/pull/2255) is merged, and the live x86-64 `public` runner group admits `moq-dev/metrics/.github/workflows/queue-build.yml@refs/heads/main`. Landing the job first would block every later candidate. The guests need no change: they allow Landlock.
 
 ## Hosts
 

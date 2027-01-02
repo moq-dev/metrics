@@ -150,6 +150,26 @@ describe("moq-metrics", { concurrency: true }, () => {
 			entry.role === "tenant" ? { ...entry, scope: ".self/child" } : entry), revoked: [...credentials.revoked, sha256("operator")] }));
 		await until("the complaint", () => again.said.includes("can't use auth.json"));
 		assert.equal(await status(), 200);
+		// A relay credential scoped to `.self` or a descendant is rejected at startup and on live reload.
+		for (const badScope of [".self", ".self/child"]) {
+			const badRelay = JSON.stringify({ ...credentials, credentials: credentials.credentials.map((entry) =>
+				entry.role === "relay" && !credentials.revoked.includes(entry.certificate_sha256)
+					? { ...entry, scope: badScope } : entry), revoked: [...credentials.revoked, sha256("operator")] });
+			const badDir = fresh("bad-relay-certs");
+			mkdirSync(badDir);
+			for (const name of ["server.pem", "server.key", "clients.pem"]) writeFileSync(join(badDir, name), read(name));
+			writeFileSync(join(badDir, "auth.json"), badRelay);
+			assert.match(await refuses(1, ["serve", "--listen", "127.0.0.1:0", "--data-dir", fresh("bad-relay-data"),
+				"--cert-dir", badDir, "--durability", "frame-log"]), /can't use auth/);
+			// Restore the last valid policy so the reload thread clears its malformed latch and logs the next rejection.
+			const restoredBefore = again.said.split("can use auth.json again").length;
+			put(policy(7));
+			await until("valid policy restored", () => again.said.split("can use auth.json again").length > restoredBefore);
+			const complaintsBefore = again.said.split("can't use auth.json").length;
+			put(badRelay);
+			await until(`relay ${badScope} reload rejected`, () => again.said.split("can't use auth.json").length > complaintsBefore);
+			assert.equal(await status(), 200);
+		}
 		const revoke = [...credentials.revoked, sha256("operator")];
 		put(policy(8, revoke));
 		await until("writer limit diagnostic", () => again.said.includes("11 push namespaces exceed max-push-tenants=10"));
@@ -605,34 +625,118 @@ describe("moq-metrics", { concurrency: true }, () => {
 		}
 		const all = await ticks(server, from, to);
 		assert.equal(all.length, (to - from) / LOAD.every);
-		// A subscribing relay retains its root read grant. Tenant reads stay under their prefix.
+		// Only `system` may read `.self` and its descendants. `relay` reads exclude `.self` on both
+		// native and Prometheus APIs (403 on explicit selectors, silent omission on unrestricted/regex/negative),
+		// while `tenant` keeps 403 on native and 200 empty on Prometheus. Check both live ring and flushed blocks.
 		const own = "metrics('.self', 'server.samples') | increase(1m) | sum";
+		const ownDescendant = "metrics('.self/child', 'server.samples') | increase(1m) | sum";
+		const ownRecursive = "metrics('.self/**', 'server.samples') | increase(1m) | sum";
 		const body = await until("its own metrics", async () => {
 			const body = await answer(server, own, Math.floor(Date.now() / 1000) * 1000 - 1000);
 			return body.series.length > 0 && body;
 		});
 		assert.ok(body.series[0].points.at(-1)[1] >= LOAD.series);
-		assert.equal((await ask(server, own, from, to, { token: "reader" })).status, 403);
 		const end = (await health(server)).now_ms + 1;
-		const relay = await ask(server, own, end - 60_000, end, { client: "relay" });
-		assert.equal(relay.status, 200);
-		assert.ok(relay.body.series.length);
-		for (const [who, visible] of [[{ token: "reader" }, false], [{ client: "relay" }, true], [{ token: "operator" }, true]]) {
-			for (const selector of [null, '{moq_scope=".self"}']) {
-				const params = new URLSearchParams({ start: (end - 60_000) / 1000, end: end / 1000 });
-				if (selector) params.set("match[]", selector);
-				const labels = await call(server, "GET", "/api/v1/label/moq_scope/values?" + params, who);
-				assert.equal(labels.status, 200, labels.text);
-				assert.equal(labels.body.data.includes(".self"), visible, labels.text);
+		const verifySelfExclusion = async (target, phase) => {
+			const rangeParams = { start: (end - 60_000) / 1000, end: end / 1000 };
+			// Native /v1/query: explicit `.self` and descendants -> 403 for relay and tenant, 200 for operator.
+			for (const query of [own, ownDescendant, ownRecursive]) {
+				assert.equal((await ask(target, query, end - 60_000, end, { token: "reader" })).status, 403, `${phase} tenant ${query}`);
+				assert.equal((await ask(target, query, end - 60_000, end, { client: "relay" })).status, 403, `${phase} relay ${query}`);
+				assert.equal((await ask(target, query, end - 60_000, end, { token: "operator" })).status, 200, `${phase} system ${query}`);
 			}
-		}
+			// Relay still reads non-`.self` tenants over native /v1/query.
+			const relayTenant = await ask(target, LEVELS, from, to, { client: "relay" });
+			assert.equal(relayTenant.status, 200, `${phase}: ${relayTenant.text}`);
+			assert.ok(relayTenant.body.series.length > 0, phase);
 
-		// A stop leaves nothing in the log, and the same answer after it.
+			// Prometheus instant & range queries: exact `.self` / descendant -> 403 for relay, 200 empty for tenant, 200 for system.
+			for (const expr of [
+				'server.samples{moq_scope=".self"}',
+				'server.samples{moq_scope=".self/child"}',
+				'load + server.samples{moq_scope=".self"}',
+				'{moq_scope="soak0", moq_scope=".self"}',
+			]) {
+				const instantParams = new URLSearchParams({ query: expr, time: end / 1000 });
+				const qRangeParams = new URLSearchParams({ query: expr, ...rangeParams, step: 10 });
+				for (const path of ["/api/v1/query?" + instantParams, "/api/v1/query_range?" + qRangeParams]) {
+					const relayRes = await call(target, "GET", path, { client: "relay" });
+					assert.equal(relayRes.status, 403, `${phase} relay ${path}: ${relayRes.text}`);
+					assert.equal(relayRes.body.errorType, "forbidden", relayRes.text);
+					const tenantRes = await call(target, "GET", path, { token: "reader" });
+					assert.equal(tenantRes.status, 200, `${phase} tenant ${path}: ${tenantRes.text}`);
+					assert.deepEqual(tenantRes.body.data.result, [], tenantRes.text);
+					const sysRes = await call(target, "GET", path, { token: "operator" });
+					assert.equal(sysRes.status, 200, `${phase} system ${path}: ${sysRes.text}`);
+				}
+			}
+			// Unrestricted, regex, and negative PromQL queries silently omit `.self` for relay while system sees it.
+			for (const expr of [
+				"server.samples",
+				'server.samples{moq_scope=~".self.*"}',
+				'server.samples{moq_scope=~".+"}',
+				'server.samples{moq_scope!="soak0"}',
+				'server.samples{moq_scope!=".self"}',
+				'frames{moq_scope!=".self"}',
+			]) {
+				const qParams = new URLSearchParams({ query: expr, time: end / 1000 });
+				const relayRes = await call(target, "GET", "/api/v1/query?" + qParams, { client: "relay" });
+				assert.equal(relayRes.status, 200, `${phase} relay ${expr}: ${relayRes.text}`);
+				assert.ok(relayRes.body.data.result.every((r) => !String(r.metric.moq_scope ?? "").startsWith(".self")), relayRes.text);
+				if (expr === 'frames{moq_scope!=".self"}') {
+					assert.ok(relayRes.body.data.result.length > 0, `${phase} relay ${expr}: ${relayRes.text}`);
+				} else if (expr === "server.samples" || expr === 'server.samples{moq_scope=~".self.*"}') {
+					assert.deepEqual(relayRes.body.data.result, [], `${phase} relay ${expr}`);
+					const sysRes = await call(target, "GET", "/api/v1/query?" + qParams, { token: "operator" });
+					assert.equal(sysRes.status, 200, sysRes.text);
+					assert.ok(sysRes.body.data.result.some((r) => r.metric.moq_scope === ".self"), `${phase} system ${expr}: ${sysRes.text}`);
+				}
+			}
+
+			// Metadata routes: explicit exact `.self` -> 403 for relay, 200 empty for tenant; unrestricted/regex/negative omit `.self`.
+			for (const selector of ['{moq_scope=".self"}', '{moq_scope=".self/child"}']) {
+				for (const route of ["/api/v1/series", "/api/v1/labels", "/api/v1/label/moq_scope/values"]) {
+					const params = new URLSearchParams({ ...rangeParams, "match[]": selector });
+					const relayRes = await call(target, "GET", route + "?" + params, { client: "relay" });
+					assert.equal(relayRes.status, 403, `${phase} relay ${route} ${selector}: ${relayRes.text}`);
+					const tenantRes = await call(target, "GET", route + "?" + params, { token: "reader" });
+					assert.equal(tenantRes.status, 200, `${phase} tenant ${route} ${selector}: ${tenantRes.text}`);
+					assert.equal(tenantRes.body.data.includes(".self"), false, tenantRes.text);
+					const sysRes = await call(target, "GET", route + "?" + params, { token: "operator" });
+					assert.equal(sysRes.status, 200, `${phase} system ${route} ${selector}: ${sysRes.text}`);
+					if (selector === '{moq_scope=".self"}' && route === "/api/v1/label/moq_scope/values") {
+						assert.equal(sysRes.body.data.includes(".self"), true, sysRes.text);
+					}
+				}
+			}
+			for (const [who, visible] of [[{ token: "reader" }, false], [{ client: "relay" }, false], [{ token: "operator" }, true]]) {
+				for (const selector of [null, '{moq_scope=~".+"}', '{__name__=~".+", moq_scope!="soak0"}']) {
+					const params = new URLSearchParams(rangeParams);
+					if (selector) params.set("match[]", selector);
+					const scopes = await call(target, "GET", "/api/v1/label/moq_scope/values?" + params, who);
+					assert.equal(scopes.status, 200, `${phase}: ${scopes.text}`);
+					assert.equal(scopes.body.data.includes(".self"), visible, `${phase} ${JSON.stringify(who)} ${selector}: ${scopes.text}`);
+				}
+				const names = await call(target, "GET", "/api/v1/label/__name__/values?" + new URLSearchParams(rangeParams), who);
+				assert.equal(names.status, 200, names.text);
+				assert.equal(names.body.data.includes("server.samples"), visible, `${phase} __name__ ${JSON.stringify(who)}: ${names.text}`);
+				const meta = await call(target, "GET", "/api/v1/metadata?metric=server.samples", who);
+				assert.equal(meta.status, 200, meta.text);
+				assert.equal("server.samples" in meta.body.data, visible, `${phase} metadata ${JSON.stringify(who)}: ${meta.text}`);
+				const series = await call(target, "GET", "/api/v1/series?" + new URLSearchParams({ ...rangeParams, "match[]": '{__name__=~"server.*"}' }), who);
+				assert.equal(series.status, 200, series.text);
+				assert.equal(series.body.data.some((s) => s.moq_scope === ".self"), visible, `${phase} series ${JSON.stringify(who)}: ${series.text}`);
+			}
+		};
+		await verifySelfExclusion(server, "ring");
+
+		// A stop leaves nothing in the log, and the same answer and `.self` exclusion after it.
 		const kept = await answer(server, LEVELS, from, to);
 		await stop(server);
 		assert.deepEqual(readdirSync(join(server.data, "log")).filter((name) => name.endsWith(".log")), []);
 		const again = await start("serve", server.data, ...QUICK);
 		assert.deepEqual(await answer(again, LEVELS, from, to), kept);
+		await verifySelfExclusion(again, "blocks");
 		await stop(again);
 	});
 

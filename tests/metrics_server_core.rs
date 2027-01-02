@@ -1467,6 +1467,50 @@ fn the_server_measures_itself() {
     assert_eq!(rows(&answer)[&(NOW + 2 * SECOND)][""], Some(21.0));
     let body = asked(query, NOW, None);
     assert_eq!(send(&mut server, "POST", "/v1/query", "read", &body).0, 403);
+    // A subscribing relay with a root grant cannot read `.self` or its descendants either,
+    // while non-`.self` look-alikes and ordinary tenants remain readable.
+    let active_relay_auth = AUTH.replace(
+        "\"revoked\":[\"283bb9deef02e6843abfb538efa1eca70801bd8a701c3f98191e123496339247\"]",
+        "\"revoked\":[]",
+    );
+    let mut relay_server = Server::new(SETTINGS, &active_relay_auth, NOW, 0).unwrap();
+    let mut sample = Frame::new(1);
+    sample.delta(NOW, "a", "hits", "", 5);
+    sample.delta(NOW, ".selfish", "hits", "", 2);
+    sample.delta(NOW, "a/.self", "hits", "", 3);
+    relay_server.push(1, "", &sample.encode()).unwrap();
+    relay_server.observe(NOW + SECOND, SECOND);
+    relay_server.push_own().unwrap();
+    for forbidden in [
+        "metrics('.self', 'server.samples') | increase(1m) | sum",
+        "metrics('.self/**', 'server.samples') | increase(1m) | sum",
+        "metrics('.self/sub', 'server.samples') | increase(1m) | sum",
+        "events('.self/**')",
+    ] {
+        let req = asked(forbidden, NOW, None);
+        assert_eq!(
+            send(&mut relay_server, "POST", "/v1/query", "gone", &req).0,
+            403,
+            "relay must not query {forbidden}"
+        );
+        assert_eq!(
+            send(&mut relay_server, "POST", "/v1/query", "root", &req).0,
+            200,
+            "system must still query {forbidden}"
+        );
+    }
+    for allowed in [
+        "metrics('a/**', 'hits') | increase(1m) | sum",
+        "metrics('.selfish', 'hits') | increase(1m) | sum",
+        "metrics('a/.self', 'hits') | increase(1m) | sum",
+    ] {
+        let req = asked(allowed, NOW, None);
+        assert_eq!(
+            send(&mut relay_server, "POST", "/v1/query", "gone", &req).0,
+            200,
+            "relay must still query {allowed}"
+        );
+    }
     // And nobody else writes there.
     let mut fake = Frame::new(1);
     fake.delta(NOW, ".self", "server.samples", "", 1);
@@ -1556,6 +1600,15 @@ fn a_file_of_credentials_is_read_whole_or_not_at_all() {
         (",\"scope\":\"a\"", ""),
         ("\"scope\":\"a\"", "\"scope\":\".self\""),
         ("\"scope\":\"a\"", "\"scope\":\".self/child\""),
+        // A relay credential cannot be scoped to `.self` or a descendant either.
+        (
+            "\"role\":\"relay\",\"subscribe\":true",
+            "\"role\":\"relay\",\"scope\":\".self\",\"subscribe\":true",
+        ),
+        (
+            "\"role\":\"relay\",\"subscribe\":true",
+            "\"role\":\"relay\",\"scope\":\".self/child\",\"subscribe\":true",
+        ),
         ("\"role\":\"tenant\"", "\"role\":\"admin\""),
         ("\"push\":true", "\"push\":1"),
         ("\"push\":true", "\"pusch\":true"),

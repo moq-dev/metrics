@@ -64,7 +64,7 @@ Whatever two readers of HTTP could take for different requests is refused: bodie
 }
 ```
 
-`scope` is the prefix that the credential is for. Only a `relay` or `system` may leave it out, for all scopes including `.self`. A tenant scope of `.self` or any descendant invalidates the entire file. Remove such entries before upgrading. Startup rejects an invalid file and a live reload keeps the previous policy. `subscribe` and `push` are false if they aren't there. A digest in `revoked` gets 403 whatever else the file says. The file counts as a whole or not at all. An unknown name in it is an error, and so are `credentials` or `revoked` that aren't lists.
+`scope` is the prefix that the credential is for. Only a `system` credential may leave it out for all scopes including `.self`; a `relay` without `scope` covers all non-`.self` scopes. A `tenant` or `relay` scope of `.self` or any descendant invalidates the entire file. Remove such entries before upgrading. Startup rejects an invalid file and a live reload keeps the previous policy. `subscribe` and `push` are false if they aren't there. A digest in `revoked` gets 403 whatever else the file says. The file counts as a whole or not at all. An unknown name in it is an error, and so are `credentials` or `revoked` that aren't lists.
 
 Tokens are opaque. The server doesn't read the claims of a JWT ([issue 109](https://github.com/moq-dev/metrics/issues/109)).
 
@@ -90,7 +90,7 @@ An unconfirmed reading permanently disables `retention_time` for this engine. Ne
 
 ## The server's own metrics
 
-Every 10 seconds the numbers of `/health` go into the same store as `server.*` at the scope `.self`, with the role `system`. No tenant can write or read them.
+Every 10 seconds the numbers of `/health` go into the same store as `server.*` at the scope `.self`, with the role `system`. Only `system` credentials can write or read them.
 
 ## Proofs
 
@@ -98,7 +98,7 @@ Every 10 seconds the numbers of `/health` go into the same store as `server.*` a
 | Claim | How we know |
 | --- | --- |
 | Nothing in `src` panics, runs forever or has undefined behavior, for any settings, credentials, requests and stored data. No failed allocation aborts. | **Proven** by Rattle for the MIR of [src](src). [Allows.antt](specs/Allows.antt) allows nothing but fallible allocations, for named functions. |
-| Only a credential with `subscribe` gets to queries, only one with `push` to ingest, and only the role `system` to `/health`. | **Proven** for `authorize`. That each route asks for the right one is **tested**. |
+| Only a credential with `subscribe` gets to queries, only one with `push` to ingest, and only the role `system` to `/health`. Only `system` read authorities can authorize plans on `.self` or its descendants. | **Proven** for `authorize`, `Principal::read` and `ReadAuthority::authorize_plan`. That each route asks for the right one is **tested**. |
 | The admission checks leave one of several readers and one of several maximum answers free per tenant. Each rotation visits the successor first and wraps at the end. | **Proven** for the arithmetic in `ready`, `share`, `lane_budget` and `turn`. Queue transitions and release on each exit are **tested** against a [flat model](../../tests/metrics_server_core/admission.rs) by exhaustive small-state search and seeded traces. |
 | A fresh table was checked less than one second ago by boot time. | **Proven** for `fresh`. |
 | A plan has only scopes of its sender's grant, and an answer with values only counts series of both. | **Proven** in [metrics_query](../metrics_query/README.md) for the plan, and in [metrics_serve](../metrics_serve/README.md) for each series that its view counts, and required by [column admission](src/columns.rt) for each series entering the direct fold. That the store gives no event of another scope is **tested**. |

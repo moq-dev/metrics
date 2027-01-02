@@ -261,7 +261,8 @@ fn stitched() -> Result<bool, QueryError> {
     let refused = match history(&mut engine, &mut objects, id) { Ok(_) => None, Err(error) => Some(error) };
     if refused != Some(QueryError::ResolutionUnavailable) || engine.reader_count() != 0 { return Ok(false); }
     let grant = Grant::parse("tenant").map_err(QueryError::from_core)?;
-    let denied = match RawScan::new(grant, None, None, Vec::new(), 1000, 1000, RawOperator::Raw) { Ok(_) => None, Err(error) => Some(error) };
+    let access = metrics_core::ReadGrant::new(grant, PrincipalRole::Tenant).ok_or(QueryError::Unauthorized)?;
+    let denied = match RawScan::new(access, None, None, Vec::new(), 1000, 1000, RawOperator::Raw) { Ok(_) => None, Err(error) => Some(error) };
     Ok(denied == Some(QueryError::Unauthorized))
 }
 
@@ -348,8 +349,9 @@ pub fn batch_case(limit: u64, points: usize) -> Result<bool, QueryError> {
     flush(&mut journal, &mut engine, &mut objects, NOW_MS + 1).map_err(of_store)?;
     send_pair(&mut engine, 2)?;
     let grant = Grant::parse("tenant").map_err(QueryError::from_core)?;
+    let access = metrics_core::ReadGrant::new(grant, PrincipalRole::Tenant).ok_or(QueryError::Unauthorized)?;
     let selector = ScopeSelector::new(ScopeKind::Recursive, "tenant").map_err(QueryError::from_core)?;
-    let scan = RawScan::new(grant, Some(selector), None, Vec::new(), 1, 1, RawOperator::Raw)?;
+    let scan = RawScan::new(access, Some(selector), None, Vec::new(), 1, 1, RawOperator::Raw)?;
     let range = TimeRange::closed(NOW_MS, NOW_MS + 4).ok_or(QueryError::Invalid)?;
     let mut reader = engine.scan_reader(&scan, range, CompactConfig::new(), NOW_MS + 2)?;
     reader.restrict(3, points);

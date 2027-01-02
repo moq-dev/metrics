@@ -5,10 +5,11 @@
 
 ghost { from Rattle.metrics_query.specs use boundary_prefix };
 ghost { use Rattle.metrics_core.types as core_types };
+ghost { use Rattle.metrics_core.specs as core_specs };
 ghost { from Rattle.metrics_serve.specs use view_path };
 ghost { from std.List use ◌++◌ };
 
-use metrics_core::{Grant, Scope, valid_text};
+use metrics_core::{ReadGrant, Scope, valid_text};
 use metrics_query::{AuthorizedPlan, QueryError};
 use metrics_query::ast::MAX_TRACK_BYTES;
 use metrics_query::decode::{decode_plan, decode_track};
@@ -82,26 +83,30 @@ impl TrackRouter {
         self.presets.try_push(preset).map_err(|_| QueryError::Allocation)
     }
 
-    /// Finds what a path asks for, by the grant of this one subscriber. An alias is no way around that. What isn't of this
-    /// scope, has no such name, or is beyond the grant is `Unauthorized`, so that none of them tells which it was.
-    pub fn resolve_for(&self, path: &str, grant: Grant) -> Result<ResolvedTrack, QueryError>
-        ensures granted { (track : _) → result ≡ Ok track → track.plan.grant ≡ grant }
+    /// Finds what a path asks for, by the read authority of this one subscriber. An alias is no way around that. What isn't
+    /// of this scope, has no such name, or is beyond the grant or role is `Unauthorized`, so that none of them tells which it was.
+    pub fn resolve_for(&self, path: &str, access: ReadGrant) -> Result<ResolvedTrack, QueryError>
+        ensures granted { (track : _) → result ≡ Ok track → track.plan.grant ≡ access.grant }
         ensures contained {
-            (track : _) (p : _) → result ≡ Ok track → grant ≡ core_types.scope-Grant.Prefix p →
+            (track : _) (p : _) → result ≡ Ok track → access.grant ≡ core_types.scope-Grant.Prefix p →
             boundary_prefix p.text track.plan.plan.scope.prefix.text ≡ true
+        }
+        ensures non_system {
+            (track : _) → result ≡ Ok track → ¬ (access.role ≡ core_types.scope-PrincipalRole.System) →
+            core_specs.system_scope track.plan.plan.scope.prefix.text ≡ false
         }
     {
         if path.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
         let Some(rest) = path.strip_prefix(self.scope.as_str()) else { return Err(QueryError::Unauthorized); };
-        if !grant.allows(&self.scope) { return Err(QueryError::Unauthorized); }
+        if !access.allows(&self.scope) { return Err(QueryError::Unauthorized); }
         let plan = if rest.starts_with(QUERY_PATH) {
-            decode_track(path, &grant)?
+            decode_track(path, access.grant())?
         } else {
             let Some(name) = rest.strip_prefix(VIEW_PATH) else { return Err(QueryError::Unauthorized); };
             let Some(preset) = self.preset(name) else { return Err(QueryError::Unauthorized); };
-            decode_plan(&preset.canonical, &grant)?
+            decode_plan(&preset.canonical, access.grant())?
         };
-        if plan.scope().prefix() != self.scope.as_str() { return Err(QueryError::Unauthorized); }
+        if !access.allows_selector(plan.scope()) || plan.scope().prefix() != self.scope.as_str() { return Err(QueryError::Unauthorized); }
         let canonical = plan.plan().canonical_bytes()?;
         Ok(ResolvedTrack { plan, canonical })
     }

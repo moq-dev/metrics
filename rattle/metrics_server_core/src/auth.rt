@@ -1,8 +1,11 @@
 //! Who may ask for what. The file with the credentials has only digests, so it gives nobody a token.
 
+ghost { use Rattle.metrics_core.types as core_types };
+ghost { use Rattle.metrics_core.specs as core_specs };
+
 use metrics_block::BlockHash;
-use metrics_core::{CoreError, Grant, PrincipalRole, Scope};
-use metrics_query::QueryError;
+use metrics_core::{CoreError, Grant, PrincipalRole, ReadGrant, Scope};
+use metrics_query::{AuthorizedPlan, Plan, QueryError};
 use crate::json::{Document, Node, Value};
 
 /// The most credentials, and the most revoked ones.
@@ -50,19 +53,29 @@ enum Proof {
 #[derive(Drop)]
 pub struct Principal { proof: Proof, grant: Grant, role: PrincipalRole, may_subscribe: bool, may_push: bool }
 
-/// Only a subscriber can issue this authority. A prefix and every scope
-/// beneath it belong to the same top-level namespace.
+/// Only a subscriber can issue this authority. Combines the validated grant and role
+/// so every read path enforces both prefix containment and `.self` exclusion.
 #[derive(Drop)]
-pub struct ReadAuthority { grant: Grant }
+pub struct ReadAuthority { access: ReadGrant }
 
 impl ReadAuthority {
-    pub fn grant(&self) -> &Grant { &self.grant }
-}
+    pub fn access(&self) -> &ReadGrant
+        ensures { result.now ≡ self.now.access }
+    { &self.access }
+    pub fn grant(&self) -> &Grant
+        ensures { result.now ≡ self.now.access.grant }
+    { self.access.grant() }
+    pub fn allows_prom_scope(&self, scope: &str) -> bool { self.access.allows_prom_scope(scope) }
 
-fn readable(role: PrincipalRole, grant: &Grant) -> bool {
-    match grant {
-        Grant::Root => !matches!(role, PrincipalRole::Tenant),
-        Grant::Prefix(scope) => role.allows_read(scope),
+    pub fn authorize_plan(&self, plan: Plan) -> Result<AuthorizedPlan, QueryError>
+        ensures granted { (value : _) → result ≡ Ok value → value.grant ≡ self.now.access.grant }
+        ensures non_system {
+            (value : _) → result ≡ Ok value → ¬ (self.now.access.role ≡ core_types.scope-PrincipalRole.System) →
+            core_specs.system_scope value.plan.scope.prefix.text ≡ false
+        }
+    {
+        if !self.access.allows_selector(plan.scope()) { return Err(QueryError::Unauthorized); }
+        plan.authorize(self.grant())
     }
 }
 
@@ -73,13 +86,16 @@ pub fn tenant(grant: &Grant) -> &str {
 impl Principal {
     pub fn read(&self) -> Result<ReadAuthority, QueryError>
         ensures { (authority : _) → result ≡ Ok authority → self.now.may_subscribe ≡ true }
+        ensures role { (authority : _) → result ≡ Ok authority → authority.access.role ≡ self.now.role }
+        ensures grant { (authority : _) → result ≡ Ok authority → authority.access.grant ≡ self.now.grant }
     {
-        if !self.may_subscribe || !readable(self.role, &self.grant) { return Err(QueryError::Unauthorized); }
+        if !self.may_subscribe { return Err(QueryError::Unauthorized); }
         let grant = match &self.grant {
             Grant::Root => Grant::Root,
             Grant::Prefix(scope) => Grant::parse(scope.as_str()).map_err(of_core)?,
         };
-        Ok(ReadAuthority { grant })
+        let access = ReadGrant::new(grant, self.role).ok_or(QueryError::Unauthorized)?;
+        Ok(ReadAuthority { access })
     }
 
     pub fn grant(&self) -> &Grant { &self.grant }
@@ -237,6 +253,6 @@ fn principal(document: &Document, at: usize) -> Result<Principal, QueryError> {
     }
     let (Some(proof), Some(role)) = (proof, role) else { return Err(QueryError::Invalid); };
     let grant = grant.unwrap_or(Grant::Root);
-    if !readable(role, &grant) { return Err(QueryError::Invalid); }
+    if !ReadGrant::valid(&grant, role) { return Err(QueryError::Invalid); }
     Ok(Principal { proof, grant, role, may_subscribe, may_push })
 }

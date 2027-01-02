@@ -1007,7 +1007,7 @@ fn stranded_sources_are_lost_only_for_their_own_tenant() {
         let range = TimeRange::closed(start, start + width).unwrap();
         let scan = |name| {
             RawScan::new(
-                Grant::root(),
+                ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
                 Some(ScopeSelector::new(ScopeKind::Recursive, name).unwrap()),
                 Some("hits".to_owned()),
                 Vec::new(),

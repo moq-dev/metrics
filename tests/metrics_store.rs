@@ -2934,7 +2934,7 @@ fn conflicting_history_marks_only_the_affected_scope() {
 
 fn read_hits(selector: Option<ScopeSelector>, predicates: Vec<LabelPredicate>) -> RawScan {
     RawScan::new(
-        Grant::root(),
+        ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
         selector,
         Some("hits".into()),
         predicates,

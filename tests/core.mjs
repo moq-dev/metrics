@@ -42,7 +42,7 @@ api.arena(() => {
 		return call(core.SeededState.pair, core.SeededState.new(seed), "a", "bc");
 	};
 	assert.equal(hashPair(), hashPair());
-	const { NonNegativeFinite: magnitude, Grant, Scope, ScopeSelector, PrincipalRole, TimeRange, DataQuality } = core;
+	const { NonNegativeFinite: magnitude, Grant, ReadGrant, Scope, ScopeSelector, PrincipalRole, TimeRange, DataQuality } = core;
 	const direct = required("metrics_core_scope_ScopeSelector", call(ScopeSelector.new, core.ScopeKind.make("Direct", {}), "a"));
 	const fromNumber = x => option("metrics_core_number_NonNegativeFinite", magnitude.new(x));
 	const fromBits = x => option("metrics_core_number_NonNegativeFinite", magnitude.from_bits(x));
@@ -99,10 +99,26 @@ api.arena(() => {
 		["acme/.self", false], ["acme/.hidden/cam", false], ["acme/.metrics2", false],
 	]) {
 		const s = scope(path);
+		const sel = selector(path);
 		assert.equal(Scope.is_system_scope(s), system);
 		for (const role of ["Tenant", "Relay", "System"]) {
-			assert.equal(call(PrincipalRole.allows_read, PrincipalRole.make(role, {}), s), role !== "Tenant" || !system);
+			assert.equal(call(PrincipalRole.allows_read, PrincipalRole.make(role, {}), s), role === "System" || !system);
+			const rg = option("metrics_core_bindings_ReadGrant", ReadGrant.new(grant(path), PrincipalRole.make(role, {})));
+			assert.equal(rg !== null, role === "System" || !system);
 		}
+		assert.equal(option("metrics_core_bindings_ReadGrant", ReadGrant.new(Grant.root(), PrincipalRole.make("Tenant", {}))), null);
+		const relayRoot = option("metrics_core_bindings_ReadGrant", ReadGrant.new(Grant.root(), PrincipalRole.make("Relay", {})));
+		const systemRoot = option("metrics_core_bindings_ReadGrant", ReadGrant.new(Grant.root(), PrincipalRole.make("System", {})));
+		assert.equal(ReadGrant.allows_system(relayRoot), false);
+		assert.equal(ReadGrant.allows_system(systemRoot), true);
+		assert.equal(ReadGrant.allows(relayRoot, s), !system);
+		assert.equal(ReadGrant.allows_selector(relayRoot, sel), !system);
+		assert.equal(call(ReadGrant.allows_prom_scope, relayRoot, path), !system);
+		assert.equal(ReadGrant.allows(systemRoot, s), true);
+		assert.equal(ReadGrant.allows_selector(systemRoot, sel), true);
+		assert.equal(call(ReadGrant.allows_prom_scope, systemRoot, path), true);
+		const tenantAcme = option("metrics_core_bindings_ReadGrant", ReadGrant.new(grant("acme"), PrincipalRole.make("Tenant", {})));
+		assert.equal(call(ReadGrant.allows_prom_scope, tenantAcme, path), true);
 		assert.equal(call(core.valid_scope, path), true);
 		for (const [name, reserved] of [["moq", true], ["moq.", true], ["moq.session", true], ["moqs", false]]) {
 			const allows = role => call(PrincipalRole.allows_write, PrincipalRole.make(role, {}), s, name);

@@ -481,6 +481,106 @@ fn every_answer_is_that_of_a_plain_list() {
     });
 }
 
+/// The range evaluator adds settled increases. A reset keeps the earlier
+/// increases in the window, whereas an end removes the previous lifetime.
+#[test]
+fn range_columns_preserve_backfilled_counter_lifetimes() {
+    let at = NOW - 3600 * SECOND;
+    for ended in [false, true] {
+        let mut server = server(SETTINGS);
+        let total = |frame: &mut Frame, tick: u64, value, start| {
+            frame.put(
+                at + tick * SECOND,
+                "a",
+                "hits",
+                "",
+                wire::SeriesKind::CumulativeCounterInt,
+                start,
+                wire::SampleValue::Counter(wire::CounterValue::Integer(value)),
+            );
+        };
+        let mut first = Frame::new(1);
+        total(&mut first, 2, 10, None);
+        if ended {
+            first.put(
+                at + 2500,
+                "a",
+                "hits",
+                "",
+                wire::SeriesKind::CumulativeCounterInt,
+                None,
+                wire::SampleValue::EndOfSeries,
+            );
+        }
+        total(&mut first, 3, if ended { 12 } else { 3 }, None);
+        total(&mut first, 4, if ended { 20 } else { 12 }, None);
+        server.push(7, "", &first.encode()).unwrap();
+        server.flush().unwrap();
+        let mut both = Frame::new(2);
+        total(&mut both, 1, 7, Some(at));
+        total(&mut both, 5, if ended { 25 } else { 15 }, Some(at + 2700));
+        server.push(7, "", &both.encode()).unwrap();
+        server.flush().unwrap();
+        let query = "metrics('a', 'hits') | increase(10s) | sum | every 1s | stale 10s";
+        // ask also compares every byte with full live keyframes.
+        let got = rows(&ask(&mut server, query, at + SECOND, Some(at + 6 * SECOND)));
+        let sums = if ended {
+            [7, 10, 0, 8, 13]
+        } else {
+            [7, 10, 13, 22, 25]
+        };
+        for (i, sum) in sums.into_iter().enumerate() {
+            let ts = at + (i as u64 + 1) * SECOND;
+            assert_eq!(got[&ts][""], Some(f64::from(sum)), "ended={ended} ts={ts}");
+        }
+    }
+}
+
+#[test]
+fn a_repeated_end_cannot_hide_a_later_backfill() {
+    let at = NOW - 3600 * SECOND;
+    let mut server = server(SETTINGS);
+    let kind = wire::SeriesKind::CumulativeCounterInt;
+    let count = |n| wire::SampleValue::Counter(wire::CounterValue::Integer(n));
+    let mut first = Frame::new(1);
+    first.put(at + 20 * SECOND, "a", "hits", "", kind, None, count(10));
+    for tick in [25, 35] {
+        first.put(
+            at + tick * SECOND,
+            "a",
+            "hits",
+            "",
+            kind,
+            None,
+            wire::SampleValue::EndOfSeries,
+        );
+    }
+    server.push(7, "", &first.encode()).unwrap();
+    server.flush().unwrap();
+    let mut backfill = Frame::new(2);
+    backfill.put(
+        at + 30 * SECOND,
+        "a",
+        "hits",
+        "",
+        kind,
+        Some(at + 26 * SECOND),
+        count(12),
+    );
+    server.push(7, "", &backfill.encode()).unwrap();
+    server.flush().unwrap();
+    let query = "metrics('a', 'hits') | increase(10s) | sum | every 1s | stale 10s";
+    let got = rows(&ask(
+        &mut server,
+        query,
+        at + 30 * SECOND,
+        Some(at + 37 * SECOND),
+    ));
+    for tick in 30..=36 {
+        assert_eq!(got[&(at + tick * SECOND)][""], Some(12.0), "tick={tick}");
+    }
+}
+
 /// Compare every byte with live keyframes, including gaps after an end,
 /// ties in the ranking, and a histogram spanning the block/ring boundary.
 #[test]

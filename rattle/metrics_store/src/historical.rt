@@ -150,6 +150,7 @@ pub struct SnapshotSeries {
     /// The place of the latest snapshot that counts, and the start of its lifetime.
     reached: usize,
     start_ms: Option<u64>,
+    pub(crate) has_reset: bool,
 }
 
 /// What an import changed.
@@ -165,13 +166,13 @@ fn count(counter: &mut u32) { *counter = counter.saturating_add(1); }
 
 /// The increase from one snapshot to a later one, and whether the stream started over between them. Nothing if the later
 /// one is of an older lifetime, or can't follow.
-fn step(before: &Snapshot, start_ms: Option<u64>, now: &Snapshot) -> Result<Option<(SnapshotValue, u64)>, StoreError> {
+fn step(before: &Snapshot, last_ms: u64, start_ms: Option<u64>, now: &Snapshot) -> Result<Option<(SnapshotValue, u64)>, StoreError> {
     let (is_same, is_fresh) = match (start_ms, now.start_ms) {
         (Some(old), Some(new)) => {
             if new < old { return Ok(None); }
             (new == old, new > old)
         }
-        (None, Some(new)) => (false, new > before.ts_ms),
+        (None, Some(new)) => (false, new > last_ms),
         (_, None) => (false, false),
     };
     if is_fresh { return Ok(Some((now.value.copy()?, 1))); }
@@ -184,35 +185,46 @@ fn step(before: &Snapshot, start_ms: Option<u64>, now: &Snapshot) -> Result<Opti
 }
 
 impl SnapshotSeries {
-    fn new() -> SnapshotSeries { SnapshotSeries { conflict_ms: None, snapshots: Vec::new(), increases: Vec::new(), reached: 0, start_ms: None } }
+    fn new() -> SnapshotSeries { SnapshotSeries { conflict_ms: None, snapshots: Vec::new(), increases: Vec::new(), reached: 0, start_ms: None, has_reset: false } }
 
     /// The import has no snapshots inside the counted span. End the earlier increases at its first anchor and
     /// start again from its last. Even at the same time these can be different totals.
-    pub(crate) fn anchor(&mut self, first: Snapshot, last: Snapshot) -> Result<(), StoreError> {
+    pub(crate) fn anchor(&mut self, first: Snapshot, last: Snapshot, has_reset: bool, ends: &[u64]) -> Result<(), StoreError> {
         let split = self.snapshots.partition_point(|point| point.ts_ms < first.ts_ms);
         self.snapshots.try_insert(split, last).map_err(|_| StoreError::Allocation)?;
         self.snapshots.try_insert(split, first).map_err(|_| StoreError::Allocation)?;
-        self.rebuild_increases(Some(split.saturating_add(1)))
+        self.rebuild_increases(Some(split.saturating_add(1)), has_reset, ends)
     }
 
-    /// Reckons increases in time order. The step across a counted span can carry a start inferred
-    /// from earlier history through an anchor with no start, but never contributes another increase.
-    fn rebuild_increases(&mut self, counted_at: Option<usize>) -> Result<(), StoreError> {
+    /// Only an uninterrupted span can carry an inferred start to its far end.
+    /// Comparing the two totals cannot detect a reset followed by enough growth.
+    pub(crate) fn rebuild_increases(&mut self, counted_at: Option<usize>, has_reset: bool, ends: &[u64]) -> Result<(), StoreError> {
         let mut increases = Vec::new();
         increases.try_reserve(self.snapshots.len()).map_err(|_| StoreError::Allocation)?;
         let mut last: Option<&Snapshot> = None;
         let mut reached = 0usize;
         let mut start_ms = None;
+        self.has_reset = has_reset;
         for (at, now) in self.snapshots.iter().enumerate() {
             let counted = Some(at) == counted_at;
             let found = match last {
                 None if now.is_opening => Some((now.value.copy()?, 0)),
                 None => None,
-                Some(_) if counted && now.start_ms.is_some() => None,
+                Some(_) if counted && (has_reset || now.start_ms.is_some()) => None,
                 Some(before) => {
-                    let found = step(before, start_ms, now)?;
-                    if found.is_none() && !counted { continue; }
-                    found
+                    // The ring advances to the first end without changing
+                    // the total. It ignores repeats until a sample reopens it.
+                    let next_end = ends.partition_point(|end| *end < before.ts_ms);
+                    let ended = ends.get(next_end).copied().filter(|end| *end < now.ts_ms);
+                    if ended.is_some() { self.has_reset = true; }
+                    if now.start_ms.is_none() && ended.is_some() {
+                        start_ms = None;
+                        if counted { None } else { Some((now.value.zero()?, 0)) }
+                    } else {
+                        let found = step(before, ended.unwrap_or(before.ts_ms), start_ms, now)?;
+                        if found.is_none() && !counted { continue; }
+                        found
+                    }
                 }
             };
             let goes_on = last.is_some() && found.as_ref().map_or(false, |found| found.1 == 0);
@@ -221,6 +233,7 @@ impl SnapshotSeries {
             reached = at;
             if counted { continue; }
             if let Some((value, resets)) = found {
+                if resets != 0 { self.has_reset = true; }
                 increases.try_push(Increase { ts_ms: now.ts_ms, start_ms, resets, value }).map_err(|_| StoreError::Allocation)?;
             }
         }
@@ -258,6 +271,14 @@ impl SnapshotSeries {
     }
 
     pub(crate) fn first(&self) -> Option<&Snapshot> { self.snapshots.first() }
+
+    /// The first baseline and each increase (including zero) are accepted
+    /// snapshots. An ignored lifetime cannot reopen a stream between ends.
+    pub(crate) fn reopens(&self, after: u64, through: u64) -> bool {
+        if self.first().is_some_and(|first| after < first.ts_ms && first.ts_ms <= through) { return true; }
+        let at = self.increases.partition_point(|increase| increase.ts_ms <= after);
+        self.increases.get(at).is_some_and(|increase| increase.ts_ms <= through)
+    }
 
     /// The snapshot that the next increase is reckoned from, and the start of its lifetime.
     pub(crate) fn last(&self) -> Option<(&Snapshot, Option<u64>)> { Some((self.snapshots.get(self.reached)?, self.start_ms)) }
@@ -320,7 +341,7 @@ impl SnapshotTable {
             let mut series = SnapshotSeries::new();
             series.snapshots = snapshots;
             series.conflict_ms = conflict_ms.take();
-            series.rebuild_increases(None)?;
+            series.rebuild_increases(None, false, &[])?;
             merged.try_push((place.series, series)).map_err(|_| StoreError::Allocation)?;
         }
         Ok(merged)

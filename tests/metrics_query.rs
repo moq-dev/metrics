@@ -708,8 +708,10 @@ fn records_answers_for_wasm32() {
 #[test]
 fn prepared_globs_match_the_scalar_automaton_for_labels_and_descendants() {
     for n in 0..fuzz::iterations(625) {
-        let pattern: String = (0..4)
-            .map(|i| ['*', '?', '/', 'a', '🌍'][(n as usize / 5usize.pow(i)) % 5])
+        let n = n as usize;
+        let width = if n < 625 { 4 } else { 5 + n / 625 % 3 };
+        let pattern: String = (0..width)
+            .map(|i| ['*', '?', '/', 'a', '🌍'][(n / 5usize.pow(i as u32)) % 5])
             .collect();
         for prefix in [0, 59, 60, 61] {
             let head = "a".repeat(prefix);

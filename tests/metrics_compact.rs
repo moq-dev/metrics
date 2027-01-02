@@ -1088,25 +1088,26 @@ fn every_tier_agrees(seeds: std::ops::Range<u64>) {
 
 #[test]
 fn every_tier_agrees_with_a_scan_0() {
-    every_tier_agrees(0..fuzz::iterations(40));
+    let count = fuzz::iterations(40);
+    every_tier_agrees(0..count);
 }
 
 #[test]
 fn every_tier_agrees_with_a_scan_1() {
     let count = fuzz::iterations(40);
-    every_tier_agrees(40..40 + count);
+    every_tier_agrees(count..2 * count);
 }
 
 #[test]
 fn every_tier_agrees_with_a_scan_2() {
     let count = fuzz::iterations(40);
-    every_tier_agrees(80..80 + count);
+    every_tier_agrees(2 * count..3 * count);
 }
 
 #[test]
 fn every_tier_agrees_with_a_scan_3() {
     let count = fuzz::iterations(40);
-    every_tier_agrees(120..120 + count);
+    every_tier_agrees(3 * count..4 * count);
 }
 
 const REQUESTS: usize = 2;
@@ -1869,7 +1870,7 @@ const TIERS: [Resolution; 3] = [Resolution::Raw, Resolution::OneMinute, Resoluti
 #[test]
 fn pruning_follows_the_rules_and_loses_nothing_early() {
     let mut pruned = 0;
-    for seed in 200..200 + fuzz::iterations(60) {
+    for seed in fuzz::seed_range(200, 60) {
         let (store, mut history) = simulated(seed);
         let rng = &mut history.rng;
         let mut windows = [(); 3].map(|()| rng.below(4 * HOUR));
@@ -1988,7 +1989,9 @@ fn pruning_follows_the_rules_and_loses_nothing_early() {
             assert_eq!(gone.contains(&at), may_go, "seed {seed}, block {at}");
         }
     }
-    assert!(pruned > 100, "{pruned} pruned");
+    if fuzz::is_full(60) {
+        assert!(pruned > 100, "{pruned} pruned");
+    }
 }
 
 #[test]
@@ -2013,7 +2016,7 @@ fn interpreter_cases_replay() {
 #[test]
 fn the_hours_get_everything_while_finer_tiers_are_pruned() {
     let mut pruned = [0; 3];
-    for seed in 300..300 + fuzz::iterations(80) {
+    for seed in fuzz::seed_range(300, 80) {
         let mut history = History::new(seed);
         // Repeats are only told apart while their raw blocks are there.
         history.repeats = false;
@@ -2062,10 +2065,12 @@ fn the_hours_get_everything_while_finer_tiers_are_pruned() {
             &format!("seed {seed}, hours"),
         );
     }
-    assert!(
-        pruned[0] > 100 && pruned[1] > 100,
-        "{pruned:?} pruned of each tier"
-    );
+    if fuzz::is_full(80) {
+        assert!(
+            pruned[0] > 100 && pruned[1] > 100,
+            "{pruned:?} pruned of each tier"
+        );
+    }
 }
 
 #[test]

@@ -45,19 +45,22 @@ test-crate crate test_base mode="":
     fi
     mode=${3:-}
     case "$crate" in
-        metrics_otlp|metrics_promql|metrics_compact|metrics_store|metrics_query|metrics_block|metrics_prom|metrics_live|metrics_wire|metrics_ring)
+        metrics_otlp|metrics_promql|metrics_compact|metrics_store|metrics_query|metrics_block|metrics_prom|metrics_wire)
             opt_level=1
             ;;
         *)
             opt_level=0
             ;;
     esac
+    if [[ -n ${METRICS_TEST_OPT_LEVEL:-} ]]; then
+        opt_level=$METRICS_TEST_OPT_LEVEL
+    fi
     rustc_flags=(--edition=2024 -C "opt-level=$opt_level" -C debug-assertions=on -C overflow-checks=on)
     compile_cached_rlib() {
         local dependency=$1 source_dir=$2 destination=$3
         local cache_root=.tmp/rlibs
         local manifest="rattle/$dependency/mir/rpkg.sha256"
-        local source_hash flags_text key cache_dir stage lock_fd
+        local source_hash flags_text key cache_dir stage
         source_hash=$(find "$source_dir" -type f -printf '%P\n' | sort | while IFS= read -r relative; do
             sha256sum "$source_dir/$relative" | sed "s#  .*#  $relative#"
         done)
@@ -69,8 +72,9 @@ test-crate crate test_base mode="":
         } | sha256sum | cut -d' ' -f1 )
         cache_dir="$cache_root/${dependency}-${key}"
         mkdir -p "$cache_root"
-        exec {lock_fd}>"$cache_root/$dependency.lock"
-        flock "$lock_fd"
+        exec 9>"$cache_root/$dependency.lock"
+        flock 9
+        find "$cache_root" -mindepth 1 -maxdepth 1 -type d -name ".$dependency-*" -exec rm -rf {} +
         if [[ ! -s "$cache_dir/lib$dependency.rlib" || ! -s "$cache_dir/key" || "$(<"$cache_dir/key")" != "$key" ]]; then
             stage=$(mktemp -d "$cache_root/.${dependency}-${key}.XXXXXX")
             rustc "${rustc_flags[@]}" --crate-type=lib --crate-name "$dependency" "$source_dir/lib.rs" --out-dir "$stage"
@@ -79,10 +83,19 @@ test-crate crate test_base mode="":
             mv "$stage" "$cache_dir"
         fi
         cp "$cache_dir/lib$dependency.rlib" "$destination/lib$dependency.rlib"
-        # A single current entry per dependency keeps the shared cache bounded by construction.
-        find "$cache_root" -mindepth 1 -maxdepth 1 -type d -name "$dependency-*" ! -path "$cache_dir" -exec rm -rf {} +
-        flock -u "$lock_fd"
-        eval "exec ${lock_fd}>&-"
+        # Keep the current entry and one other profile or source revision, so the cache is bounded by construction.
+        entries=("$cache_root/$dependency"-*)
+        kept=0
+        for entry in "${entries[@]}"; do
+            [[ -d "$entry" && "$entry" != "$cache_dir" ]] || continue
+            if ((kept == 0)); then
+                kept=1
+            else
+                rm -rf "$entry"
+            fi
+        done
+        flock -u 9
+        exec 9>&-
     }
     if [[ $crate == metrics_sdk ]]; then
         # Quest fetches MIR in setup. Keep even the Rust/WASM parity files private to this run.
@@ -97,7 +110,7 @@ test-crate crate test_base mode="":
     fi
     # snek replaces its entire output directory. Keep rustc artifacts outside it.
     snek rs emit "$crate" --out "$out/rs/src"
-    rustc "${rustc_flags[@]}" --crate-type=lib --crate-name "$crate" "$out/rs/src/lib.rs" --out-dir "$out/rs"
+    compile_cached_rlib "$crate" "$out/rs/src" "$out/rs"
     # Negative control for the translated-code flags. It must panic at runtime when overflow checks are enabled.
     overflow_probe="$out/rs/overflow-probe.rs"
     overflow_binary="$out/rs/overflow-probe"
@@ -135,16 +148,9 @@ test-crate crate test_base mode="":
     snek js --size --out "$out/wasm32" ${mode:+"$mode"} "$crate"
     node "tests/$base.mjs" "${out#.tmp/crates/}"
     if [[ "$crate" == metrics_sdk ]]; then
-        # The parity build includes the Rust case exports. Reuse its stable glue files for the shipped-build check,
-        # and copy the committed package for the TypeScript fixture run instead of translating the SDK again.
+        # The parity build includes the Rust case exports. The complete shipped-build freshness check is a separate gate.
         sdk="$out/js/metrics"
         mkdir -p "$sdk" "$sdk/generated" "$out/tests/fixtures"
-        for file in index.mjs shared.mjs; do
-            if ! cmp "js/metrics/generated/$file" "$out/wasm32/$file"; then
-                echo "js/metrics/generated is stale. Run just generate-sdk and commit it" >&2
-                exit 1
-            fi
-        done
         cp -R js/metrics/generated/. "$sdk/generated/"
         cp -R js/metrics/{package.json,tsconfig*.json,src,test} "$sdk/"
         cp tests/fixtures/{metrics_sdk_batch,metrics_serve_timed_group}.hex "$out/tests/fixtures/"
@@ -161,6 +167,16 @@ test-crate crate test_base mode="":
 generate-sdk:
     snek fetch metrics_sdk
     snek js --size --out js/metrics/generated metrics_sdk
+
+# Verify the committed browser build without rebuilding it as part of the parity SDK suite.
+check-sdk-generated:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    snek fetch metrics_sdk
+    out=$(mktemp -d .tmp/sdk-generated.XXXXXXXX)
+    trap 'rm -rf "$out"' EXIT
+    snek js --size --out "$out" metrics_sdk
+    diff -r js/metrics/generated "$out"
 
 # Try only proof obligations matching PREFIX. This is diagnostic and proves nothing.
 [positional-arguments]

@@ -56,6 +56,19 @@ pub fn iterations(default: u64) -> u64 {
     count
 }
 
+/// Runs a contiguous seeded sweep, or one explicitly requested seed.
+pub fn seed_range(start: u64, default: u64) -> std::ops::Range<u64> {
+    match setting("METRICS_FUZZ_SEED") {
+        Some(seed) => seed..seed + 1,
+        None => start..start + iterations(default),
+    }
+}
+
+/// Whether a loop is running its complete default sweep rather than a focused seed.
+pub fn is_full(default: u64) -> bool {
+    setting("METRICS_FUZZ_SEED").is_none() && iterations(default) >= default
+}
+
 /// Runs a case for each seed. None may leak.
 pub fn cases(name: &'static str, default: u64, mut case: impl FnMut(&mut Rng)) {
     let seeds = match setting("METRICS_FUZZ_SEED") {

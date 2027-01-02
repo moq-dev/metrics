@@ -1,0 +1,54 @@
+//! Persisted layouts. Keep the reader's version boundaries next to the writer's tags.
+use crate::codec::Fields;
+use crate::dedup::{EmitterWatermark, owner};
+use crate::error::StoreError;
+
+pub(crate) const LOG: u8 = 5;
+pub(crate) const CHECKPOINT: u8 = 4;
+
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Checkpoint {
+    pub(crate) written: bool,
+    pub(crate) ended: bool,
+    pub(crate) owners: bool,
+    pub(crate) resets: bool,
+}
+
+pub(crate) fn checkpoint(version: u8) -> Result<Checkpoint, StoreError> {
+    if version == 0 || version > CHECKPOINT { return Err(StoreError::Unsupported); }
+    Ok(Checkpoint { written: version >= 2, ended: version >= 2, owners: version >= 3, resets: version >= 4 })
+}
+
+#[derive(Drop)]
+pub(crate) struct Log<'a> {
+    pub(crate) now: u64,
+    pub(crate) owner: Option<&'a str>,
+    pub(crate) emitter: EmitterWatermark,
+    pub(crate) count: usize,
+    pub(crate) request: Option<(u128, u64)>,
+    pub(crate) resets: bool,
+}
+
+/// Check the version even for a covered record before allowing its retirement.
+/// Only the version of such a record is needed. The whole frame already passed its CRC.
+pub(crate) fn log<'a>(fields: &mut Fields<'a>, covered: bool) -> Result<Option<Log<'a>>, StoreError> {
+    let now = fields.u64()?;
+    // A nonempty FrameSource length distinguishes the original unversioned log.
+    if fields.u32()? != 0 { return if covered { Ok(None) } else { Err(StoreError::UncoveredV1) }; }
+    let version = fields.u8()?;
+    if version < 2 || version > LOG { return Err(StoreError::Unsupported); }
+    if covered { return Ok(None); }
+    if version == 2 { return Err(StoreError::UncoveredV2); }
+
+    // V3 used a shared table for all requests. V4 was HTTP only. From
+    // v5 the request flag precedes the owner so native records need no name.
+    let owned = version == 4 || (version >= 5 && fields.flag()?);
+    let name = if owned { Some(owner(fields.text()?)?) } else { None };
+    let emitter = EmitterWatermark::read(fields)?;
+    if emitter.seen_ms != now { return Err(StoreError::Corrupt); }
+    let count = fields.u32()? as usize;
+    let requested = if version >= 5 { owned } else { fields.flag()? };
+    if owned && !requested { return Err(StoreError::Corrupt); }
+    let request = if requested { Some((fields.u128()?, fields.u64()?)) } else { None };
+    Ok(Some(Log { now, owner: name, emitter, count, request, resets: version >= 5 }))
+}

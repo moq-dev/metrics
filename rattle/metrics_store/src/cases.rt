@@ -10,6 +10,7 @@ use crate::codec::copy_bytes;
 use crate::cold::{BlockCache, ColdKey, MockStore};
 use crate::compact::{CompactConfig, Compactor};
 use crate::rewrite::{Action, Rewrite};
+use crate::dedup::{BATCH_WINDOW, DedupCheckpoint, Known};
 use crate::durable::{DurabilityMode, record_at, scan_segment};
 use crate::engine::{Engine, StoreConfig};
 use crate::driver::Journal;
@@ -54,6 +55,13 @@ fn restarted() -> Result<bool, StoreError> {
     let first = envelope(1, NOW_MS, 5)?;
     let second = envelope(2, NOW_MS + 5, 8)?;
     let mut engine = small_engine()?;
+    let mut descending = envelope(BATCH_WINDOW + 1, NOW_MS, 5)?;
+    descending.push_frame(&total_frame(1, NOW_MS, 5).map_err(of_wire)?)?;
+    if engine.admit(NOW_MS, &descending) != Err(StoreError::Stale) { return Ok(false); }
+    let mut checkpoint = DedupCheckpoint::new(2, 1, 0)?;
+    for id in 1..=4 { checkpoint.commit(id, 1, 1, id)?; }
+    checkpoint.commit(2, 2, 1, 5)?;
+    if checkpoint.knows(1, 1, 1) != Known::Duplicate { return Ok(false); }
     engine.admit(NOW_MS, &first)?;
     engine.apply(NOW_MS, &first)?;
     if engine.admit(NOW_MS, &first) != Err(StoreError::Duplicate) || !engine.seal(NOW_MS)? { return Ok(false); }

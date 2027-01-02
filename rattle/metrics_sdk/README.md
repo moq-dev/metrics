@@ -48,8 +48,10 @@ the boundary. The core proofs do not claim those implementation layers.
 
 ## Measured browser artifact
 
-With snek `dcf2993c`, `snek js --size` produces a 97,260-byte `index.wasm`,
-38,834 bytes after `gzip -9c index.wasm`. The interpreter cases aren't in it.
+With snek `1ed31b35`, `snek js --size` produces the current `index.wasm`
+reported in [`js/metrics/README.md`](../../js/metrics/README.md#bundling)
+(104,781 bytes, 42,477 bytes after `gzip -9c index.wasm`; interpreter cases are
+excluded). Keep canonical bundle-size updates in `js/metrics/README.md`.
 
 On aarch64 Linux on 2027-01-02, Node.js 24.22.3 decoded the 156-byte first
 [recorded timed group](../../tests/fixtures/metrics_serve_timed_group.hex)

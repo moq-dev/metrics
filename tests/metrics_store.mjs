@@ -22,7 +22,7 @@ const text = (value) => {
 
 api.arena(() => {
 	const input = api.copy(new Uint8Array());
-	assert.equal(inner(own.batch_case(408n, 6n)), true);
+	assert.equal(inner(own.batch_case(536n, 6n)), true);
 	for (const name of ["durability_case", "historical_case", "cold_case", "cache_case", "query_case", "lease_case"]) {
 		assert.equal(own[name](input), true, name);
 	}

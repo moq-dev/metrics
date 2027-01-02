@@ -3275,17 +3275,17 @@ fn filtered_ring_keeps_scope_loss_from_unselected_histograms() {
 
 #[test]
 fn complete_series_share_a_cut_and_query_limits() {
-    assert_eq!(batch_case(408, 6), Ok(true));
-    assert_eq!(batch_case(407, 6), Err(QueryError::Limit));
-    assert_eq!(batch_case(408, 5), Err(QueryError::Limit));
+    assert_eq!(batch_case(536, 6), Ok(true));
+    assert_eq!(batch_case(535, 6), Err(QueryError::Limit));
+    assert_eq!(batch_case(536, 5), Err(QueryError::Limit));
     let before = alloc::allocations();
-    assert_eq!(batch_case(408, 6), Ok(true));
+    assert_eq!(batch_case(536, 6), Ok(true));
     let count = alloc::allocations() - before;
     for after in 0..count {
         let _step = alloc::Step::new("batch_case", "refused allocation", after);
         alloc::leaks_nothing(|| {
             let (result, refused) =
-                alloc::refuse(after, alloc::Refusal::Once, || batch_case(408, 6));
+                alloc::refuse(after, alloc::Refusal::Once, || batch_case(536, 6));
             assert!(refused > 0);
             assert!(result.is_err(), "{after} {result:?}");
         });

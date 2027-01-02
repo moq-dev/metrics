@@ -25,7 +25,11 @@ use crate::zstd;
 
 /// A single cut and listing, whether a plan or a raw, half-open time range.
 #[derive(Copy, Clone, Drop)]
-enum Read<'a> { Plan(&'a Question), Raw(&'a RawScan, Option<u64>, u64) }
+enum Read<'a> {
+    Plan(&'a Question),
+    Raw(&'a RawScan, Option<u64>, u64),
+    RawBatched(&'a RawScan, Option<u64>, u64, u64, &'a str),
+}
 
 /// Look ahead only on an actual miss. A registered reader belongs to the writer.
 #[derive(Copy, Clone, Drop)]
@@ -230,6 +234,41 @@ impl Store {
         Ok(self.snapshot(session, Read::Raw(scan, start, end), deadline)?.map(|cut| cut.0))
     }
 
+    /// Starts the two-pass raw reader used by the bounded PromQL evaluator.
+    /// The sizing pass is part of the snapshot, and the session pin remains
+    /// until `release_scan` after the final batch has been consumed.
+    #[partial]
+    #[unconfined]
+    pub fn scan_batched<'a>(&self, session: u64, scan: &'a RawScan, start: Option<u64>, end: u64,
+                            deadline: u64, limit: u64, scope_key: &'a str) -> Result<Option<RangeReader<'a>>, Fault> {
+        Ok(self.snapshot(session, Read::RawBatched(scan, start, end, limit, scope_key), deadline)?.map(|cut| cut.0))
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn release_scan(&self, session: u64) {
+        let mut held = self.take();
+        held.pins.retain(|pin| pin.session != session);
+        self.give(held);
+    }
+
+    /// Fetches pages requested by the next bounded batch. Ring pages are
+    /// already resident, while stored pages are loaded only for this batch.
+    #[partial]
+    #[unconfined]
+    pub fn fill_batch(&self, reader: &mut RangeReader<'_>, deadline: u64) -> Result<(), Fault> {
+        let mut open = None;
+        while let Some((key, page)) = reader.wants_page() {
+            if deadline != u64::MAX && crate::sys::micros() >= deadline { return Err(Fault::Timeout); }
+            let raw = match reader.pending_page().map_err(query)? {
+                Some(bytes) => decode(page, bytes)?,
+                None => self.page(key, page, Pages::Detached(reader), &mut open)?,
+            };
+            reader.supply(raw.as_slice()).map_err(query)?;
+        }
+        Ok(())
+    }
+
     #[partial]
     #[unconfined]
     fn snapshot<'a>(&self, session: u64, read: Read<'a>, deadline: u64) -> Result<Option<(RangeReader<'a>, SeededState)>, Fault> {
@@ -238,9 +277,13 @@ impl Store {
         let opened = held.open(self, session, read);
         self.give(held);
         let Some(reader) = opened? else { return Ok(None); };
-        let result = self.history(reader, deadline);
+        let batched = matches!(read, Read::RawBatched(..));
+        let mut result = self.history(reader, deadline);
+        if let Read::RawBatched(_, _, _, _, scope_key) = read {
+            if let Ok(reader) = &mut result { reader.order_batches(scope_key).map_err(query)?; }
+        }
         let mut held = self.take();
-        held.pins.retain(|pin| pin.session != session);
+        if !batched { held.pins.retain(|pin| pin.session != session); }
         self.give(held);
         Ok(Some((result?, seeds)))
     }
@@ -624,9 +667,14 @@ impl Held {
         let mut reader = match read {
             Read::Plan(question) => self.engine.open(question),
             Read::Raw(scan, start, end) => self.engine.scan(scan, start, end),
+            Read::RawBatched(scan, start, end, _, _) => self.engine.scan(scan, start, end),
         }.map_err(query)?;
         if let Read::Raw(..) = read {
             reader.restrict(metrics_promql::eval::MAX_SERIES, metrics_promql::eval::MAX_POINTS);
+        }
+        if let Read::RawBatched(_, _, _, limit, _) = read {
+            reader.restrict(metrics_promql::eval::MAX_SERIES, metrics_promql::eval::MAX_POINTS);
+            reader.measure_batches(limit).map_err(query)?;
         }
         let mut at = 0usize;
         while let Some(prefix) = reader.prefix(at) {

@@ -799,6 +799,9 @@ pub struct Column {
 
 impl Column {
     pub fn pairs(&self) -> &[(String, String)] { &self.labels.pairs }
+    pub(crate) fn name(&self) -> &str { self.name.as_str() }
+    pub(crate) fn scope(&self) -> &str { self.origin.scope.as_str() }
+    pub(crate) fn overflow(&self) -> bool { self.origin.overflow }
 }
 
 #[derive(Drop)]
@@ -858,6 +861,129 @@ impl Matrix {
             None => self.column(s.labels, s.name, s.origin)?,
         };
         self.push(row, s.at, s.value)
+    }
+
+    fn column_bytes(column: &Column) -> usize {
+        let mut bytes = label_bytes(&column.labels, &column.name, &column.origin)
+            .saturating_add(column.numbers.capacity().saturating_mul(std::mem::size_of::<(u64, Finite)>()))
+            .saturating_add(column.histograms.capacity().saturating_mul(std::mem::size_of::<(u64, ExpHistogram, u64)>()));
+        for (_, histogram, _) in &column.histograms { bytes = bytes.saturating_add(histogram_bytes(histogram)); }
+        bytes
+    }
+
+    fn rebuild_order(&mut self, work: &mut usize) -> Result<(), QueryError> {
+        let mut order = Vec::new();
+        for (row, column) in self.columns.iter().enumerate() {
+            let row = u32::try_from(row).map_err(|_| QueryError::Limit)?;
+            for (pos, (at, _)) in column.numbers.iter().enumerate() {
+                let pos = u32::try_from(pos).map_err(|_| QueryError::Limit)?;
+                order.try_push((*at, row, pos)).map_err(|_| QueryError::Allocation)?;
+            }
+            for (pos, (at, _, _)) in column.histograms.iter().enumerate() {
+                let pos = u32::try_from(pos).map_err(|_| QueryError::Limit)?;
+                order.try_push((*at, row, HISTOGRAM_LANE | pos)).map_err(|_| QueryError::Allocation)?;
+            }
+        }
+        charge(work, order.len().saturating_mul(usize::BITS as usize))?;
+        order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        self.order.clear();
+        for (_, row, encoded) in order { self.order.try_push((row, encoded)).map_err(|_| QueryError::Allocation)?; }
+        Ok(())
+    }
+
+    /// Merge one bounded evaluator result into the query-wide result. Every
+    /// key is hashed with a full projection comparison by `Index`.
+    pub(crate) fn merge_sum(&mut self, other: Matrix, state: SeededState, work: &mut usize) -> Result<(), QueryError> {
+        let mut index = Index::new(state);
+        for (row, column) in self.columns.iter().enumerate() {
+            let key = key(&column.labels, &[], false, &column.name, Some((&column.origin.scope, column.origin.overflow)));
+            index.insert(key, row, work)?;
+        }
+        for mut incoming in other.columns {
+            let key = key(&incoming.labels, &[], false, &incoming.name, Some((&incoming.origin.scope, incoming.origin.overflow)));
+            let row = match index.insert(key, self.columns.len(), work)? {
+                Some(row) => row,
+                None => {
+                    self.remaining = self.remaining.checked_sub(Self::column_bytes(&incoming)).ok_or(QueryError::Limit)?;
+                    let row = self.columns.len();
+                    self.columns.try_push(incoming).map_err(|_| QueryError::Allocation)?;
+                    continue;
+                },
+            };
+            let target = self.columns.get_mut(row).ok_or(QueryError::Invalid)?;
+            for (at, value) in incoming.numbers.drain(..) {
+                let pos = target.numbers.partition_point(|(known, _)| *known < at);
+                if target.numbers.get(pos).is_some_and(|(known, _)| *known == at) {
+                    let existing = target.numbers.get_mut(pos).ok_or(QueryError::Invalid)?;
+                    existing.1 = Finite::new(existing.1.get() + value.get()).ok_or(QueryError::Overflow)?;
+                } else {
+                    self.remaining = self.remaining.checked_sub(growth(&target.numbers)).ok_or(QueryError::Limit)?;
+                    target.numbers.try_insert(pos, (at, value)).map_err(|_| QueryError::Allocation)?;
+                }
+            }
+            for (at, value, ms) in incoming.histograms.drain(..) {
+                let pos = target.histograms.partition_point(|(known, _, _)| *known < at);
+                if target.histograms.get(pos).is_some_and(|(known, _, _)| *known == at) {
+                    let existing = target.histograms.get_mut(pos).ok_or(QueryError::Invalid)?;
+                    if existing.2 != ms { return Err(QueryError::Unsupported); }
+                    crate::histogram::merge(&mut existing.1, &value, work)?;
+                } else {
+                    self.remaining = self.remaining.checked_sub(growth(&target.histograms).saturating_add(histogram_bytes(&value))).ok_or(QueryError::Limit)?;
+                    target.histograms.try_insert(pos, (at, value, ms)).map_err(|_| QueryError::Allocation)?;
+                }
+            }
+        }
+        self.rebuild_order(work)
+    }
+
+    fn project_group_sum(&mut self, keys: &[String], work: &mut usize) -> Result<(), QueryError> {
+        let keep_name = keys.iter().any(|key| key.as_str() == "__name__");
+        for column in &mut self.columns {
+            let name = if keep_name { column.name.as_str() } else { "" };
+            column.labels.charge_copy(work, name.len())?;
+            column.labels = column.labels.project(keys, true)?;
+            column.name = own(name)?;
+            column.origin = Origin::none();
+        }
+        Ok(())
+    }
+
+    /// Fold raw per-series columns into a grouped sum. Columns are consumed in
+    /// encounter order, so floating-point additions have the same order as a
+    /// single unbatched evaluation.
+    pub(crate) fn merge_group_sum(&mut self, mut other: Matrix, keys: &[String], state: SeededState, work: &mut usize) -> Result<(), QueryError> {
+        other.project_group_sum(keys, work)?;
+        self.merge_sum(other, state, work)
+    }
+
+    /// Apply the outer classic or native histogram quantile after all bounded
+    /// batches have contributed their grouped values.
+    pub(crate) fn quantile(self, q: Finite, state: SeededState, start: u64, end: u64, step: u64,
+                           work: &mut usize) -> Result<Matrix, QueryError> {
+        let mut out = Matrix::new();
+        let mut index = Index::new(state);
+        let mut at = start;
+        for _ in 0..crate::eval::MAX_STEPS {
+            charge(work, 1)?;
+            let mut input = Vector::new(false);
+            input.quality = self.quality;
+            for column in &self.columns {
+                if let Some((_, value)) = column.numbers.iter().find(|(ts, _)| *ts == at) {
+                    input.append(Sample { labels: column.labels.project(&[], false)?, name: own(&column.name)?, value: Value::Number(*value), at,
+                        origin: column.origin.copy()? })?;
+                }
+                if let Some((_, value, ms)) = column.histograms.iter().find(|(ts, _, _)| *ts == at) {
+                    input.append(Sample { labels: column.labels.project(&[], false)?, name: own(&column.name)?, value: Value::Histogram(value.try_copy().map_err(|_| QueryError::Allocation)?, *ms), at,
+                        origin: column.origin.copy()? })?;
+                }
+            }
+            let values = classic_quantile(q, input, state, work)?;
+            out.quality = out.quality.union(values.quality);
+            for sample in values.samples { out.append(&mut index, sample, work)?; }
+            if end.saturating_sub(at) < step { break; }
+            at = at.checked_add(step).ok_or(QueryError::Overflow)?;
+        }
+        Ok(out)
     }
 }
 

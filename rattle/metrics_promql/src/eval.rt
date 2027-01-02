@@ -23,7 +23,7 @@ pub const MAX_POINTS: usize = MAX_INPUT_BYTES / 64;
 pub const MAX_SERIES: usize = MAX_OUTPUT_BYTES / 64 / crate::parse::MAX_AST_NODES;
 pub const MAX_WORK: usize = 16_777_216;
 // Preserve the step bound even when a selector emits nothing.
-const MAX_STEPS: usize = 65_536;
+pub(crate) const MAX_STEPS: usize = 65_536;
 
 #[derive(Drop)]
 pub enum Point {
@@ -111,6 +111,7 @@ fn slot<T: Drop>(items: &mut Vec<T>, left: &mut usize) -> Result<(), QueryError>
 
 impl Series {
     pub fn len(&self) -> usize { self.points.len() }
+    pub fn quality(&self) -> DataQuality { self.quality }
     pub fn new(scope: &str, overflow: bool, name: &str, quality: DataQuality) -> Result<Series, QueryError> {
         let path = if scope.is_empty() && overflow { None }
             else { Some(Scope::from_string(own(scope)?).ok_or(QueryError::Invalid)?) };
@@ -916,10 +917,10 @@ fn current(item: &Series, end: &mut usize, now: u64, stale: u64, work: &mut usiz
     }
 }
 
-fn groupings<'a>(expr: &'a Expression, selected: &[Option<Scan>], state: SeededState, series: &[Series],
+fn groupings<'a>(expr: &'a Expression, node_limit: usize, selected: &[Option<Scan>], state: SeededState, series: &[Series],
                  work: &mut usize) -> Result<Vec<Option<Grouping<'a>>>, QueryError> {
     let mut plans = Vec::new();
-    for (index, node) in expr.nodes().iter().enumerate() {
+    for (index, node) in expr.nodes().iter().take(node_limit).enumerate() {
         let mut plan = None;
         if let Node::Leaf(leaf) = node {
             let join = if leaf.window.is_none() { plan_join(expr, selected, index, series, state, work)? } else { None };
@@ -1057,7 +1058,7 @@ fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, plan: Option<&Grou
     Ok(out)
 }
 
-fn scans(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state: SeededState, series: &[Series],
+fn scans(expr: &Expression, node_limit: usize, grant: &Grant, scope: Option<&ScopeSelector>, state: SeededState, series: &[Series],
          work: &mut usize) -> Result<Vec<Option<Scan>>, QueryError>
     ensures confined {
         (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
@@ -1067,7 +1068,7 @@ fn scans(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state:
     authorize(grant, scope)?;
     if series.len() > MAX_SERIES { return Err(QueryError::Limit); }
     let mut selected = Vec::new();
-    for node in expr.nodes() {
+    for node in expr.nodes().iter().take(node_limit) {
         let ids = if let Node::Leaf(leaf) = node {
             Some(scan_raw_series(grant, scope, leaf, state, series, work)?)
         } else { None };
@@ -1076,14 +1077,14 @@ fn scans(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state:
     Ok(selected)
 }
 
-fn instant(expr: &Expression, selected: &[Option<Scan>], plans: &[Option<Grouping>], state: SeededState, series: &[Series],
+fn instant(expr: &Expression, node_limit: usize, selected: &[Option<Scan>], plans: &[Option<Grouping>], state: SeededState, series: &[Series],
            at: u64, stale: u64, work: &mut usize, mut cache: Option<&mut RangeCache>) -> Result<Vector, QueryError> {
     let mut stack: Vec<Vector> = Vec::new();
     // The stack holds at most one answer's worth of live intermediate rows.
     // A single operator separately bounds its operands, scratch and result.
     let mut held = 0usize;
     let mut consumed = 0usize;
-    for (index, node) in expr.nodes().iter().enumerate() {
+    for (index, node) in expr.nodes().iter().take(node_limit).enumerate() {
         if consumed > 0 { consumed = consumed.saturating_sub(1); continue; }
         let result = match node {
             Node::Number(n) => Vector::scalar(*n, at, work)?,
@@ -1136,11 +1137,11 @@ pub fn evaluate_instant(expr: &Expression, grant: &Grant, scope: Option<&ScopeSe
     authorize(grant, scope)?;
     if stale_ms == 0 || stale_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
     let mut work = MAX_WORK;
-    let selected = scans(expr, grant, scope, state, series, &mut work)?;
-    instant(expr, &selected, &[], state, series, at, stale_ms, &mut work, None)
+    let selected = scans(expr, expr.node_count(), grant, scope, state, series, &mut work)?;
+    instant(expr, expr.node_count(), &selected, &[], state, series, at, stale_ms, &mut work, None)
 }
 
-fn build_range_cache(expr: &Expression, selected: &[Option<Scan>], series: &[Series]) -> Result<RangeCache, QueryError> {
+fn build_range_cache(expr: &Expression, node_limit: usize, selected: &[Option<Scan>], series: &[Series]) -> Result<RangeCache, QueryError> {
     let mut leaves = Vec::new();
     let mut extrema = Vec::new();
     let mut cursors = Vec::new();
@@ -1149,7 +1150,7 @@ fn build_range_cache(expr: &Expression, selected: &[Option<Scan>], series: &[Ser
     extrema.try_reserve_exact(expr.node_count()).map_err(|_| QueryError::Allocation)?;
     leaves.try_reserve_exact(expr.node_count()).map_err(|_| QueryError::Allocation)?;
     cursors.try_reserve_exact(expr.node_count()).map_err(|_| QueryError::Allocation)?;
-    for (index, node) in expr.nodes().iter().enumerate() {
+    for (index, node) in expr.nodes().iter().take(node_limit).enumerate() {
         let mut windows = Vec::new();
         let mut queues = Vec::new();
         let mut bounds = Vec::new();
@@ -1238,8 +1239,8 @@ fn plain_range(scan: &Scan, series: &[Series], start: u64, end: u64, step: u64, 
 }
 
 /// Prometheus query_range includes the last step when aligned.
-pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state: SeededState, series: &[Series],
-                      start: u64, end: u64, step: u64, stale_ms: u64) -> Result<Matrix, QueryError>
+pub(crate) fn evaluate_range_with_work(expr: &Expression, node_limit: usize, grant: &Grant, scope: Option<&ScopeSelector>, state: SeededState, series: &[Series],
+                      start: u64, end: u64, step: u64, stale_ms: u64, work: &mut usize) -> Result<Matrix, QueryError>
     ensures granted {
         (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
         (s : _) × (scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
@@ -1247,32 +1248,31 @@ pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSele
 {
     authorize(grant, scope)?;
     if step == 0 || end < start || stale_ms == 0 || stale_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
-    if let Some(Node::Leaf(s)) = expr.nodes().last() {
+    if node_limit == expr.node_count() && let Some(Node::Leaf(s)) = expr.nodes().last() {
         if s.window.is_some() { return Err(QueryError::TypeMismatch); }
     }
-    let mut work = MAX_WORK;
-    let selected = scans(expr, grant, scope, state, series, &mut work)?;
-    if expr.node_count() == 1 {
+    let selected = scans(expr, node_limit, grant, scope, state, series, work)?;
+    if node_limit == 1 {
         if let Some(Some(scan)) = selected.first() {
-            if !scan.ambiguous { return plain_range(scan, series, start, end, step, stale_ms, &mut work); }
+            if !scan.ambiguous { return plain_range(scan, series, start, end, step, stale_ms, work); }
         }
     }
-    let plans = groupings(expr, &selected, state, series, &mut work)?;
-    let mut cache = build_range_cache(expr, &selected, series)?;
+    let plans = groupings(expr, node_limit, &selected, state, series, work)?;
+    let mut cache = build_range_cache(expr, node_limit, &selected, series)?;
     let mut out = Matrix::new();
     let mut index = Index::new(state);
     let mut skipped = false;
     let mut usable = false;
     let mut at = start;
     for _ in 0..MAX_STEPS {
-        charge(&mut work, 1)?;
+        charge(work, 1)?;
         // A step without a usable kind fails the query only if every step is like that.
-        let row = instant(expr, &selected, &plans, state, series, at, stale_ms, &mut work, Some(&mut cache));
+        let row = instant(expr, node_limit, &selected, &plans, state, series, at, stale_ms, work, Some(&mut cache));
         match row {
             Ok(row) => {
                 usable = usable || row.usable || !row.samples.is_empty();
                 out.quality = out.quality.union(row.quality);
-                for sample in row.samples { out.append(&mut index, sample, &mut work)?; }
+                for sample in row.samples { out.append(&mut index, sample, work)?; }
             },
             Err(QueryError::TypeMismatch) => skipped = true,
             Err(error) => return Err(error),
@@ -1287,4 +1287,62 @@ pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSele
         at = at.checked_add(step).ok_or(QueryError::Overflow)?;
     }
     Err(QueryError::Limit)
+}
+
+pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state: SeededState, series: &[Series],
+                      start: u64, end: u64, step: u64, stale_ms: u64) -> Result<Matrix, QueryError>
+{
+    let mut work = MAX_WORK;
+    evaluate_range_with_work(expr, expr.node_count(), grant, scope, state, series, start, end, step, stale_ms, &mut work)
+}
+
+/// A streaming evaluator for the histogram quantile shape.  The inner range
+/// expression is evaluated once per bounded storage batch, then its grouped
+/// columns are folded in encounter order before the outer quantile runs.
+#[derive(Drop)]
+pub struct BatchedRange<'a> {
+    expr: &'a Expression,
+    grant: &'a Grant,
+    scope: Option<&'a ScopeSelector>,
+    state: SeededState,
+    start: u64,
+    end: u64,
+    step: u64,
+    stale: u64,
+    q: Finite,
+    inner_nodes: usize,
+    group_keys: &'a [String],
+    work: usize,
+    merged: Option<Matrix>,
+    quality: DataQuality,
+}
+
+impl<'a> BatchedRange<'a> {
+    pub fn new(expr: &'a Expression, grant: &'a Grant, scope: Option<&'a ScopeSelector>, state: SeededState,
+               start: u64, end: u64, step: u64, stale: u64) -> Result<Option<BatchedRange<'a>>, QueryError> {
+        let Some(Node::Call(Function::Quantile(q), _)) = expr.nodes().last() else { return Ok(None); };
+        if step == 0 || end < start || stale == 0 || stale > MAX_WINDOW_MS || expr.node_count() < 2 { return Err(QueryError::Invalid); }
+        let mut sum = None;
+        for (at, node) in expr.nodes().iter().take(expr.node_count().saturating_sub(1)).enumerate() {
+            if let Node::Call(Function::Sum, keys) = node { sum = Some((at, keys.as_slice())); break; }
+        }
+        let Some((sum_index, group_keys)) = sum else { return Ok(None); };
+        Ok(Some(BatchedRange { expr, grant, scope, state, start, end, step, stale, q: *q,
+            inner_nodes: sum_index, group_keys, work: MAX_WORK, merged: None, quality: DataQuality::EXACT }))
+    }
+
+    pub fn push(&mut self, series: &[Series], quality: DataQuality) -> Result<(), QueryError> {
+        let frame = evaluate_range_with_work(self.expr, self.inner_nodes, self.grant, self.scope, self.state, series,
+            self.start, self.end, self.step, self.stale, &mut self.work)?;
+        self.quality = self.quality.union(quality).union(frame.quality);
+        if self.merged.is_none() { self.merged = Some(Matrix::new()); }
+        self.merged.as_mut().ok_or(QueryError::Invalid)?.merge_group_sum(frame, self.group_keys, self.state, &mut self.work)?;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<Matrix, QueryError> {
+        let mut merged = self.merged.take().unwrap_or_else(Matrix::new);
+        merged.quality = merged.quality.union(self.quality);
+        merged.quantile(self.q, self.state, self.start, self.end, self.step, &mut self.work)
+    }
 }

@@ -273,7 +273,7 @@ impl Gather {
     fn push(&mut self, id: usize, ts_ms: u64, start_ms: Option<u64>, resets: u64, sample: RawSample) -> Result<(), QueryError> {
         let kind = self.series.get(id).ok_or(QueryError::Invalid)?.samples.kind();
         let more = match &sample { RawSample::Histogram(value) => metrics_ring::adapter::heap_bytes(value), _ => 0 };
-        self.charge(point_bytes(kind).saturating_add(more))?;
+        self.charge(point_bytes(kind).saturating_add(more).saturating_add(ITEM_BYTES / 4))?;
         self.see(ts_ms);
         self.series.get_mut(id).ok_or(QueryError::Invalid)?.samples.push(ts_ms, start_ms, resets, sample)
     }
@@ -292,7 +292,7 @@ impl Gather {
         for (point, time) in chunk.timestamps().iter().enumerate() {
             if !range.contains(*time) { continue; }
             self.points_left = self.points_left.checked_sub(1).ok_or(QueryError::Limit)?;
-            bytes = bytes.saturating_add(point_bytes(kind));
+            bytes = bytes.saturating_add(point_bytes(kind)).saturating_add(ITEM_BYTES / 4);
             if matches!(chunk.kind(), SeriesKind::Histogram | SeriesKind::CumulativeHistogram) {
                 let histogram = chunk.histogram(point).map_err(of_block)?.ok_or(QueryError::Invalid)?;
                 bytes = bytes.saturating_add(metrics_ring::adapter::heap_bytes(&histogram));
@@ -307,7 +307,7 @@ impl Gather {
         let id = self.add_series(name, chunk.kind())?;
         let item = self.series.get_mut(id).ok_or(QueryError::Invalid)?;
         item.payload = item.payload.saturating_add(bytes);
-        if item.payload > batches.limit { return Err(QueryError::Limit); }
+        if item.payload > MAX_ANSWER_BYTES { return Err(QueryError::Limit); }
         // Vec growth and the stable sort's spare space are bounded by this
         // charge for each three-word entry.
         self.charge(ITEM_BYTES)?;

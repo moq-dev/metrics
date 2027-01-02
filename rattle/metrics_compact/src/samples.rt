@@ -1,7 +1,7 @@
 //! A chunk from samples in any order, for whoever writes the first block of a series. What shares an instant is put
 //! together as a merge would, so a flush and a merge can't disagree.
 
-use metrics_block::{Chunk, Latest, SeriesKind};
+use metrics_block::{Chunk, IntRollup, Latest, RealRollup, SeriesKind};
 use metrics_core::{Finite, NonNegativeFinite};
 use metrics_sketch::ExpHistogram;
 use crate::error::{CompactError, of_block, refused};
@@ -63,4 +63,21 @@ impl Samples {
         let resets = if has_resets { resets } else { Vec::new() };
         Ok((Some(Chunk::new(kind, timestamps, starts, resets, values, once, latest).map_err(of_block)?), is_exact))
     }
+}
+
+/// The fixed layout retained for one point while a raw series is gathered.
+///
+/// This is deliberately the MIR layout of the point columns, rather than an
+/// estimate based on the wire representation.
+pub fn point_bytes(kind: SeriesKind) -> u64 {
+    let bytes = match kind {
+        SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount => std::mem::size_of::<Point<Count>>(),
+        SeriesKind::CounterFloat | SeriesKind::CumulativeFloat => std::mem::size_of::<Point<Amount>>(),
+        SeriesKind::GaugeInt => std::mem::size_of::<Point<Level<i64>>>(),
+        SeriesKind::GaugeFloat => std::mem::size_of::<Point<Level<Finite>>>(),
+        SeriesKind::Histogram | SeriesKind::CumulativeHistogram => std::mem::size_of::<Point<ExpHistogram>>(),
+        SeriesKind::GaugeIntRollup => std::mem::size_of::<Point<IntRollup>>(),
+        SeriesKind::GaugeFloatRollup => std::mem::size_of::<Point<RealRollup>>(),
+    };
+    bytes as u64
 }

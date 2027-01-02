@@ -102,6 +102,12 @@ fn charge(bytes: &mut u64, more: u64) -> Result<(), QueryError> {
     if *bytes > MAX_ANSWER_BYTES { Err(QueryError::Limit) } else { Ok(()) }
 }
 
+/// Charge the decoded point layout. Histogram runs are charged separately
+/// because the sketch itself owns them.
+fn point_bytes(kind: SeriesKind) -> u64 {
+    ITEM_BYTES.max(metrics_compact::point_bytes(kind))
+}
+
 /// Append ordered scalar samples directly to the frame's columns. Only
 /// out-of-order writes, simultaneous values and buckets need compaction's
 /// stable merge. A Chunk here owns typed vectors, with no page encoding.
@@ -265,8 +271,9 @@ impl Gather {
     }
 
     fn push(&mut self, id: usize, ts_ms: u64, start_ms: Option<u64>, resets: u64, sample: RawSample) -> Result<(), QueryError> {
+        let kind = self.series.get(id).ok_or(QueryError::Invalid)?.samples.kind();
         let more = match &sample { RawSample::Histogram(value) => metrics_ring::adapter::heap_bytes(value), _ => 0 };
-        self.charge(ITEM_BYTES.saturating_add(more))?;
+        self.charge(point_bytes(kind).saturating_add(more))?;
         self.see(ts_ms);
         self.series.get_mut(id).ok_or(QueryError::Invalid)?.samples.push(ts_ms, start_ms, resets, sample)
     }
@@ -281,10 +288,11 @@ impl Gather {
     /// run charge of each histogram. Refuse before allocating the schedule.
     pub(crate) fn measure(&mut self, name: &Name<'_>, chunk: &Chunk, range: &TimeRange, page: usize, at: usize, batches: &mut crate::batches::Batches) -> Result<(), QueryError> {
         let mut bytes = 0u64;
+        let kind = match chunk.kind() { SeriesKind::GaugeIntRollup => SeriesKind::GaugeInt, SeriesKind::GaugeFloatRollup => SeriesKind::GaugeFloat, kind => kind };
         for (point, time) in chunk.timestamps().iter().enumerate() {
             if !range.contains(*time) { continue; }
             self.points_left = self.points_left.checked_sub(1).ok_or(QueryError::Limit)?;
-            bytes = bytes.saturating_add(ITEM_BYTES);
+            bytes = bytes.saturating_add(point_bytes(kind));
             if matches!(chunk.kind(), SeriesKind::Histogram | SeriesKind::CumulativeHistogram) {
                 let histogram = chunk.histogram(point).map_err(of_block)?.ok_or(QueryError::Invalid)?;
                 bytes = bytes.saturating_add(metrics_ring::adapter::heap_bytes(&histogram));
@@ -293,7 +301,7 @@ impl Gather {
         for time in chunk.ends() {
             if !range.contains(*time) { continue; }
             self.points_left = self.points_left.checked_sub(1).ok_or(QueryError::Limit)?;
-            bytes = bytes.saturating_add(ITEM_BYTES);
+            bytes = bytes.saturating_add(point_bytes(kind));
         }
         if bytes == 0 { return Ok(()); }
         let id = self.add_series(name, chunk.kind())?;

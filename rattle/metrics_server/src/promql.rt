@@ -195,9 +195,27 @@ impl<'a> Reader<'a> {
         let scan = scan(self.grant, self.role, &leaves, None).map_err(query)?;
         let matrix_leaf = expr.node_count() == 1 && leaves.first().and_then(|leaf| leaf.window_ms()).is_some();
         if step.is_some() && matrix_leaf { return Err(query(QueryError::TypeMismatch)); }
+        let batched = if step.is_some() { eval::BatchedRange::new(&expr, self.grant, scan.selector(), self.store.seeds, start, end, step.unwrap_or(1), stale).map_err(query)? } else { None };
         let input = if leaves.is_empty() {
             if !self.store.steady() { return Ok(None); }
             Input { series: Vec::new(), quality: DataQuality::EXACT }
+        } else if let Some(mut evaluator) = batched {
+            let stop = end.checked_add(1).ok_or(query(QueryError::Invalid))?;
+            let Some(mut reader) = self.store.scan_batched(self.session, &scan, Some(start.saturating_sub(lookback)), stop,
+                                                           self.deadline, (eval::MAX_INPUT_BYTES / 4) as u64, SCOPE)? else { return Ok(None); };
+            let mut result = Ok(());
+            while result.is_ok() {
+                let more = match reader.begin_batch().map_err(query) { Ok(more) => more, Err(error) => { result = Err(error); break; } };
+                if !more { break; }
+                if let Err(error) = self.store.fill_batch(&mut reader, self.deadline) { result = Err(error); break; }
+                let frame = match reader.take_batch().map_err(query) { Ok(frame) => frame, Err(error) => { result = Err(error); break; } };
+                let frame = match convert(frame).map_err(query) { Ok(frame) => frame, Err(error) => { result = Err(error); break; } };
+                if let Err(error) = evaluator.push(&frame.series, frame.quality).map_err(query) { result = Err(error); }
+            }
+            self.store.release_scan(self.session);
+            result?;
+            let data = evaluator.finish().map_err(query)?;
+            return Ok(Some(Evaluation { quality: data.quality, data: Answer::Range(data), matrix: true, at: start }));
         } else {
             let stop = end.checked_add(1).ok_or(query(QueryError::Invalid))?;
             let Some(frame) = self.store.scan(self.session, &scan, Some(start.saturating_sub(lookback)), stop, self.deadline)? else { return Ok(None); };

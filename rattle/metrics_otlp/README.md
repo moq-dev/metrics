@@ -55,7 +55,7 @@ A minimum or maximum outside of the outermost bucket, as from an exporter that r
 | All wire batches, decoded | 640 MiB | Points have copies of the labels that they share. The expanded-sample budget keeps expansion bounded |
 | Explicit histogram expansion, decoded | 512 MiB | Leaves 128 MiB of the request budget for ordinary points that follow a large histogram |
 
-A batch ends before its samples could exceed the wire's limits, by an upper bound that lets the points of one instrumentation scope share its strings.
+Batch admission uses wire v4's 132-byte group record, two vector headers and typed point sizes (8 to 136 bytes). Consecutive points that reuse a group add only their point and histogram runs to decoded batch size. The request budgets still charge the full metadata and expansion work. Fewer batches can change the batch IDs assigned to later points. The wire format and ID sequence are unchanged.
 
 Explicit histograms accept at most 160 finite, strictly increasing bounds. Their bucket vector must have one entry per bound plus the final `+Inf` bucket, and its checked sum must equal `count`. Points with malformed bounds, bucket counts, a colliding `le` label, or an expansion that would exceed a request budget are dropped individually as `histogram` or `metadata`, so sibling points continue through the request. A single-sample point beyond the shared expansion limit counts as `budget`. Rejected shapes count toward the input limit only.
 

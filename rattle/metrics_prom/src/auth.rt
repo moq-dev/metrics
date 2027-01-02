@@ -1,7 +1,8 @@
 //! What a peer may write, and the one form that both decoders bring a series into before anything is stored.
 
+use core::cmp::Ordering;
 use metrics_core::{DataQuality, Grant, PrincipalRole, Scope};
-use metrics_wire::model::{Label, Labels, validate_label_text, valid_text, MAX_LABELS, MAX_NAME_BYTES, MAX_SCOPE_BYTES};
+use metrics_wire::model::{Label, Labels, SeriesGroup, validate_label_text, valid_text, MAX_LABELS, MAX_NAME_BYTES, MAX_SCOPE_BYTES};
 
 ghost { use Rattle.metrics_core.types as core_types };
 ghost { from Rattle.metrics_core.specs use boundary_prefix, relay_name, system_scope };
@@ -126,6 +127,16 @@ pub(crate) struct Series<'a> {
 impl<'a> Series<'a> {
     pub(crate) fn new() -> Series<'a> { Series { name: None, scope: None, pairs: Vec::new(), nonempty: 0, oversized: false } }
 
+    /// A request owns one scratch vector. No name, validation result
+    /// or borrowed label survives into the next series.
+    pub(crate) fn reset(&mut self) {
+        self.name = None;
+        self.scope = None;
+        self.pairs.clear();
+        self.nonempty = 0;
+        self.oversized = false;
+    }
+
     pub(crate) fn add(&mut self, key: Text<'a>, value: Text<'a>) -> Result<(), PromError> {
         if key.as_str() == NAME_LABEL { return self.set_name(value); }
         if key.as_str() == SCOPE_LABEL {
@@ -208,4 +219,31 @@ impl<'a> Series<'a> {
         }
         Labels::new(pairs).map_err(crate::collect::of_wire)
     }
+
+    pub(crate) fn matches(&self, scope: &Scope, group: &SeriesGroup) -> Result<bool, PromError> {
+        if group.scope() != scope || group.name() != self.name()? || group.labels().pairs().len() != self.pairs.len() { return Ok(false); }
+        let mut at = 0usize;
+        for pair in &self.pairs {
+            let Some(other) = group.labels().pairs().get(at) else { return Ok(false); };
+            if other.key() != pair.key.as_str() || other.value() != pair.value.as_str() { return Ok(false); }
+            at = at.saturating_add(1);
+        }
+        Ok(at == group.labels().pairs().len())
+    }
+
+    pub(crate) fn compare_labels(&self, labels: &Labels, without: &str) -> Ordering {
+        // Preserve the old comparator's orientation. `labels` is the owned
+        // `_created` entry, while `self` is the borrowed sample. The sample's
+        // histogram bucket label is skipped, just as the old comparator
+        // skipped `without` on its `theirs` side.
+        let mut ours = labels.pairs().iter();
+        for other in &self.pairs {
+            if other.key.as_str() == without { continue; }
+            let Some(pair) = ours.next() else { return Ordering::Less; };
+            match pair.key().cmp(other.key.as_str()) { Ordering::Equal => {}, order => return order }
+            match pair.value().cmp(other.value.as_str()) { Ordering::Equal => {}, order => return order }
+        }
+        if ours.next().is_some() { Ordering::Greater } else { Ordering::Equal }
+    }
+
 }

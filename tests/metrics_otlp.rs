@@ -1311,6 +1311,60 @@ fn explicit_histogram_budgets_are_cumulative_and_keep_siblings() {
 }
 
 #[test]
+fn reused_gauges_pay_for_names_before_the_histogram_budget() {
+    // Ten full gauge batches, then two samples per explicit point. Each
+    // batch stores a single copy of each group, but each point still pays
+    // for all metadata work. The input and expansion limits have slack.
+    let keys: Vec<_> = (0..60).map(|i| format!("{i:0128}")).collect();
+    let resource: Vec<_> = keys
+        .iter()
+        .map(|k| (k.as_str(), text(&"v".repeat(256))))
+        .collect();
+    let gauges = 10 * 1024;
+    let histograms = 5 * 1024;
+    let node = request(vec![resource_metrics(
+        &resource,
+        vec![
+            gauge(&"g".repeat(256), vec![number(Signed(1), &[]); gauges]),
+            explicit(
+                "h",
+                2,
+                vec![explicit_point(&[], &[], 0, Some(0.), &[]); histograms],
+            ),
+        ],
+    )]);
+    let export = accepted(decode_protobuf(&pb(&node), &tenant(), run(), 7));
+    let labels = 60 * (80 + 128 + 256)
+        + 80
+        + "otel.scope.name".len()
+        + 5
+        + 80
+        + "otel.scope.version".len()
+        + 1;
+    let header = 128 + 40 + "tenant/app".len() + labels;
+    let sample = 336 + 32 + "tenant/app".len() + labels;
+    let ordinary = 10 * header + gauges * (sample + 256 + 40 + 256);
+    let classic = 4 * 40
+        + "h_bucket".len()
+        + "h_count".len()
+        + "h_sum".len()
+        + "le".len()
+        + 2 * sample
+        + "h_count".len()
+        + "h_sum".len();
+    let accepted = (0..=histograms)
+        .rev()
+        .find(|&n| ordinary + n * classic + n.div_ceil(512) * header <= 512 << 20)
+        .unwrap();
+    assert!(accepted > 0 && accepted < histograms);
+    assert_eq!(export.drops().histogram as usize, histograms - accepted);
+    assert_eq!(
+        export.rejected_data_points() as usize,
+        histograms - accepted
+    );
+}
+
+#[test]
 fn explicit_histogram_decoded_budget_drops_points_and_keeps_siblings() {
     let bounds: Vec<_> = (0..160).map(|index| index as f64).collect();
     let counts = vec![0; 161];
@@ -1764,6 +1818,40 @@ fn resources_become_a_scope_and_labels() {
         labels,
         [("otel.scope.name", "-5"), ("otel.scope.team", "core")]
     );
+}
+
+#[test]
+fn reused_groups_require_exact_merged_labels() {
+    let resource = [("host", text("server"))];
+    let first = number(Signed(1), &[("region", text("west"))]);
+    let second = number(Signed(2), &[("host", text("server"))]);
+    let export = decode(&request(vec![resource_metrics(
+        &resource,
+        vec![gauge("load", vec![first, second])],
+    )]));
+    assert_eq!(export.rejected_data_points(), 0);
+    let output = rows(&export);
+    assert_eq!(output.len(), 2);
+    assert_eq!(output[0].label("region"), Some("west"));
+    assert_eq!(output[0].label("host"), Some("server"));
+    assert_eq!(output[0].label("resource.host"), None);
+    assert_eq!(output[1].label("host"), Some("server"));
+    assert_eq!(output[1].label("resource.host"), Some("server"));
+    assert_eq!(output[1].label("region"), None);
+
+    let duplicate = number(
+        Signed(2),
+        &[("region", text("west")), ("region", text("west"))],
+    );
+    let export = decode(&request(vec![resource_metrics(
+        &[],
+        vec![gauge(
+            "load",
+            vec![number(Signed(1), &[("region", text("west"))]), duplicate],
+        )],
+    )]));
+    assert_eq!(export.drops().metadata, 1);
+    assert_eq!(rows(&export).len(), 1);
 }
 
 #[test]
@@ -2355,6 +2443,153 @@ fn requests_have_budgets() {
     assert!(decode_protobuf(&one, &tenant(), run(), u64::MAX - 1).is_ok());
 }
 
+/// Independently size 164 or 200 single-point groups. Each resource byte
+/// occurs in the dictionary and in every group. Each padding byte of the
+/// first metric occurs twice. These coprime strides reach either side by
+/// one byte without ever approaching the frame or entry limit.
+#[test]
+fn typed_groups_roll_over_one_byte_past_the_decoded_limit() {
+    let limit = 2 << 20;
+    let scope = "tenant/app";
+    let shared = [("otel.scope.name", "meter"), ("otel.scope.version", "2")];
+    let keys: Vec<_> = (0..48).map(|i| format!("r{i:02}")).collect();
+    let entry = |s: &str| 40 + s.len();
+    let pair = |key: &str, value: &str| 48 + 32 + key.len() + value.len();
+    let common = 132
+        + 24
+        + 24
+        + 16
+        + scope.len()
+        + 16
+        + shared.iter().map(|(k, v)| pair(k, v)).sum::<usize>();
+    let context = 128
+        + entry(scope)
+        + shared
+            .iter()
+            .map(|(k, v)| entry(k) + entry(v))
+            .sum::<usize>();
+    for classic in [false, true] {
+        let n = if classic { 164 } else { 200 };
+        let mut fixed = context + n * common + 40 + 24; // first gauge, excluding name bytes
+        if classic {
+            let names = ["h_bucket", "h_count", "h_sum"];
+            fixed += names.iter().map(|k| entry(k)).sum::<usize>() + entry("le");
+            fixed += 163 * 40 + 161 * names[0].len() + names[1].len() + names[2].len();
+            for le in (0..160).map(|i| i.to_string()).chain(["+Inf".to_owned()]) {
+                fixed += entry(&le) + pair("le", &le);
+            }
+        } else {
+            fixed += (n - 1) * (40 + 24 + 2 * 4); // each gauge name has four bytes
+        }
+        fixed += keys
+            .iter()
+            .map(|key| entry(key) + 40 + n * pair(key, ""))
+            .sum::<usize>();
+        for target in [limit - 1, limit, limit + 1] {
+            let (pad, values) = (1..=256)
+                .find_map(|pad| {
+                    let remaining = target - fixed - 2 * pad;
+                    remaining
+                        .is_multiple_of(n + 1)
+                        .then_some((pad, remaining / (n + 1)))
+                })
+                .unwrap();
+            let resource: Vec<_> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let len = values / keys.len() + usize::from(i < values % keys.len());
+                    assert!((1..=256).contains(&len));
+                    (k.as_str(), text(&"x".repeat(len)))
+                })
+                .collect();
+            let point = number(Signed(1), &[]);
+            let mut metrics = vec![gauge(&"p".repeat(pad), vec![point.clone()])];
+            if classic {
+                let bounds: Vec<_> = (0..160).map(f64::from).collect();
+                metrics.push(explicit(
+                    "h",
+                    2,
+                    vec![explicit_point(&bounds, &[0; 161], 0, Some(0.), &[])],
+                ));
+            } else {
+                metrics.extend((1..n).map(|i| gauge(&format!("g{i:03}"), vec![point.clone()])));
+            }
+            let export = accepted(decode_protobuf(
+                &pb(&request(vec![resource_metrics(&resource, metrics)])),
+                &tenant(),
+                run(),
+                7,
+            ));
+            assert_eq!(export.rejected_data_points(), 0);
+            let output = batches(&export);
+            let expected = if target > limit {
+                vec![n - 1, 1]
+            } else {
+                vec![n]
+            };
+            assert_eq!(
+                output
+                    .iter()
+                    .map(|b| b.sample_count() as usize)
+                    .collect::<Vec<_>>(),
+                expected,
+                "classic={classic} {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_reuse_tracks_bounds_labels_kinds_and_batch_splits() {
+    let point =
+        |bound, host, sum| explicit_point(&[bound], &[1, 2], 3, sum, &[("host", text(host))]);
+    let mut points = vec![point(1.0, "a", Some(2.0)); 255];
+    points.push(point(2.0, "b", None));
+    points.extend([
+        point(2.0, "b", Some(3.0)),
+        point(2.0, "b", Some(4.0)),
+        point(3.0, "b", Some(5.0)),
+        point(3.0, "c", Some(6.0)),
+    ]);
+    points.push(with(point(3.0, "c", Some(6.0)), 10, "flags", Unsigned(1)));
+    let export = decode(&request(vec![resource_metrics(
+        &[("host", text("resource"))],
+        vec![explicit("h", 2, points)],
+    )]));
+    assert_eq!(export.rejected_data_points(), 0);
+    let batches = batches(&export);
+    assert_eq!(
+        batches.iter().map(Batch::sample_count).collect::<Vec<_>>(),
+        [1024, 19]
+    );
+    let output = rows(&export);
+    assert_eq!(
+        output.iter().filter(|r| r.label("le") == Some("1")).count(),
+        255
+    );
+    assert_eq!(
+        output.iter().filter(|r| r.label("le") == Some("2")).count(),
+        3
+    );
+    assert_eq!(
+        output.iter().filter(|r| r.label("le") == Some("3")).count(),
+        3
+    );
+    assert_eq!(
+        output
+            .iter()
+            .filter(|r| r.label("host") == Some("c"))
+            .count(),
+        8
+    );
+    assert!(
+        output
+            .iter()
+            .all(|r| r.label("resource.host") == Some("resource"))
+    );
+}
+
 /// Every string is new, so the dictionary shares nothing and the estimate of a sample's size is as tight as it gets.
 #[test]
 fn batches_are_split_where_a_frame_is_full() {
@@ -2543,7 +2778,13 @@ fn golden() -> Node {
 #[test]
 fn refused_allocations_refuse_the_request() {
     let is_refusal = |error: &&str| *error == "Allocation";
-    let node = golden();
+    let mut node = golden();
+    // Include growth of reused bucket groups in the allocation sweep.
+    let repeated = explicit_point(&[1., 2.], &[0, 1, 0], 1, Some(1.5), &[]);
+    let more = resource_metrics(&[], vec![explicit("repeat", 2, vec![repeated; 5])]);
+    if let List(resources) = &mut node.0[0].2 {
+        resources.push(more);
+    }
     let (binary, text) = (pb(&node), js(&node));
     // Text is made after the refusals, since Rust's own strings abort.
     let view = |_: &mut (), export: Option<Export>| export.map(|it| dump(Ok(it)));

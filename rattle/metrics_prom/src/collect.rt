@@ -4,7 +4,7 @@ use metrics_core::{DataQuality, Finite, Grant, NonNegativeFinite, PrincipalRole,
 use metrics_wire::batch::Batch;
 use metrics_wire::model::{
     CounterValue, GaugeValue, Labels, MetricSample, RunId, SampleValue, SeriesGroup, SeriesKind, WireError,
-    MAX_BATCH_SAMPLES, MAX_DECODED_BYTES, MAX_DICTIONARY_ENTRIES,
+    MAX_BATCH_SAMPLES, MAX_DECODED_BYTES, MAX_DICTIONARY_ENTRIES, MAX_SCOPE_BYTES,
 };
 use crate::auth::{quality_of, DropCounts, PromError, Reason, Series};
 
@@ -112,10 +112,9 @@ fn count(length: usize) -> u32 { u32::try_from(length).unwrap_or(u32::MAX) }
 #[derive(Copy, Clone, Drop)]
 pub(crate) struct Times { pub(crate) at_ms: u64, pub(crate) start_ms: Option<u64> }
 
-/// The name and labels are fixed throughout a Remote Write TimeSeries.
-/// The last group either stays the same or becomes this series.
+/// Scoped to one TimeSeries, or checked against the source on every text line.
 #[derive(Copy, Clone, Drop)]
-pub(crate) struct SeriesCost { bytes: usize, strings: usize }
+pub(crate) struct Group { index: u32, kind: SeriesKind, bytes: usize }
 
 #[derive(Drop)]
 pub(crate) struct Collector<'a> {
@@ -127,6 +126,7 @@ pub(crate) struct Collector<'a> {
     strings: usize,
     /// Bytes of the texts that the series refer to, which may be many times what the request has.
     referred: usize,
+    dictionary: Dictionary,
     /// Where the last incomplete scope is.
     incomplete: usize,
     ghost valid: { samples ≤ 1024 },
@@ -135,7 +135,7 @@ pub(crate) struct Collector<'a> {
 impl<'a> Collector<'a> {
     pub(crate) fn new(context: &'a Context<'a>) -> Collector<'a> {
         let out = Decoded { batches: Vec::new(), quality: Vec::new(), drops: DropCounts::none(), starts_discarded: 0 };
-        Collector { context, out, bytes: 0, samples: 0, strings: 0, referred: 0, incomplete: 0 }
+        Collector { context, out, bytes: 0, samples: 0, strings: 0, referred: 0, dictionary: Dictionary::new(), incomplete: 0 }
     }
 
     pub(crate) fn finish(self) -> Decoded { self.out }
@@ -191,57 +191,91 @@ impl<'a> Collector<'a> {
         }
     }
 
-    pub(crate) fn push(&mut self, scope: &Scope, name: &str, labels: Labels, kind: SeriesKind, times: Times, value: SampleValue, series: &mut Option<SeriesCost>) -> Result<(), PromError> {
-        let start_ms = match times.start_ms {
-            _ if matches!(kind, SeriesKind::GaugeFloat) || matches!(value, SampleValue::EndOfSeries) => None,
-            Some(start) if start > times.at_ms => {
-                self.discard_start();
-                None
-            }
-            start => start,
-        };
-        let sample = MetricSample::new_typed(times.at_ms, scope.as_str(), name, labels, kind, start_ms, value).map_err(of_wire)?;
-        self.place(sample, series)
+    pub(crate) fn push_line(&mut self, scope: &Scope, source: &Series, kind: SeriesKind, times: Times, value: SampleValue,
+        group: &mut Option<Group>) -> Result<(), PromError>
+    {
+        if let Some(prev) = *group {
+            let entry = self.out.batches.last().and_then(|batch| batch.groups().get(prev.index as usize)).ok_or(PromError::Invalid)?;
+            if !source.matches(scope, entry)? { *group = None; }
+        }
+        self.push_series(scope, source, kind, times, value, group)
     }
 
-    fn place(&mut self, sample: MetricSample, series: &mut Option<SeriesCost>) -> Result<(), PromError>
-        ensures { self.new.samples ≤ 1024 }
+    /// The caller keeps the handle only for consecutive samples of this series.
+    pub(crate) fn push_series(&mut self, scope: &Scope, source: &Series, kind: SeriesKind, times: Times, value: SampleValue,
+        group: &mut Option<Group>) -> Result<(), PromError>
     {
-        let mut cost = match *series {
-            Some(cost) => cost,
-            None => {
-                let last = self.out.batches.last().and_then(|batch| batch.groups().last());
-                SeriesCost { bytes: series_bytes(&sample), strings: fresh_strings(last, &sample) }
-            }
+        let start_ms = match times.start_ms {
+            _ if matches!(kind, SeriesKind::GaugeFloat) || matches!(value, SampleValue::EndOfSeries) => None,
+            Some(start) if start > times.at_ms => { self.discard_start(); None }
+            start => start,
         };
-        let bytes = cost.bytes.saturating_add(histogram_bytes(sample.value()));
-        let strings = cost.strings;
-        let has_room = !self.out.batches.is_empty() && self.samples < MAX_BATCH_SAMPLES
-            && self.bytes.saturating_add(bytes) <= MAX_DECODED_BYTES
-            && self.strings.saturating_add(strings) <= MAX_DICTIONARY_ENTRIES;
-        if has_room {
-            self.bytes = self.bytes.saturating_add(bytes);
-            self.samples = self.samples.saturating_add(1);
-            self.strings = self.strings.saturating_add(strings);
-        } else {
-            let bytes = BATCH_BYTES.saturating_add(bytes);
-            let strings = fresh_strings(None, &sample);
-            if bytes > MAX_DECODED_BYTES || strings > MAX_DICTIONARY_ENTRIES { return Err(PromError::Limit); }
-            let index = self.out.batches.len();
-            if index as u64 >= self.context.max_batches as u64 { return Err(PromError::Limit); }
-            let id = self.context.batch_id.checked_add(index as u64).ok_or(PromError::Limit)?;
-            self.out.batches.try_push(Batch::new(self.context.run_id, id)).map_err(|_| PromError::Allocation)?;
-            self.bytes = bytes;
-            self.samples = 1;
-            self.strings = strings;
+        if let Some(prev) = *group {
+            let bytes = self.bytes.saturating_add(prev.bytes).saturating_add(histogram_bytes(&value));
+            if prev.kind == kind && self.samples < MAX_BATCH_SAMPLES && bytes <= MAX_DECODED_BYTES {
+                self.out.batches.last_mut().ok_or(PromError::Invalid)?.push_point(prev.index, times.at_ms, start_ms, value).map_err(of_wire)?;
+                self.bytes = bytes;
+                self.samples += 1;
+                return Ok(());
+            }
         }
-        let batch = self.out.batches.last_mut().ok_or(PromError::Invalid)?;
-        let groups = batch.group_count();
-        batch.push_sample(sample).map_err(of_wire)?;
-        if groups != batch.group_count() { cost.strings = 0; }
-        *series = Some(cost);
+        let sample = MetricSample::new_typed(times.at_ms, scope.as_str(), source.name()?, source.labels()?, kind, start_ms, value).map_err(of_wire)?;
+        let bytes = series_bytes(&sample);
+        let index = self.place(sample, bytes)?;
+        *group = Some(Group { index, kind, bytes });
         Ok(())
     }
+
+    fn place(&mut self, sample: MetricSample, series: usize) -> Result<u32, PromError>
+        ensures { self.new.samples ≤ 1024 }
+    {
+        let bytes = series.saturating_add(histogram_bytes(sample.value()));
+        let total = text_count(sample.labels());
+        if self.samples < MAX_BATCH_SAMPLES && self.bytes.saturating_add(bytes) <= MAX_DECODED_BYTES {
+            if let Some(batch) = self.out.batches.last_mut() {
+                // Most batches fit even counting every reference except those
+                // shared with the previous group. Only index texts if needed.
+                let mut strings = self.strings.saturating_add(fresh(batch.groups().last(), &sample, total));
+                if strings > MAX_DICTIONARY_ENTRIES {
+                    strings = self.dictionary.count(batch.groups(), &sample)?;
+                }
+                if strings <= MAX_DICTIONARY_ENTRIES {
+                    let index = batch.push_series(sample).map_err(of_wire)?;
+                    self.bytes = self.bytes.saturating_add(bytes);
+                    self.samples += 1;
+                    self.strings = strings;
+                    return Ok(index);
+                }
+            }
+        }
+        let next = self.out.batches.len() as u64;
+        let bytes = BATCH_BYTES.saturating_add(bytes);
+        if next >= self.context.max_batches as u64 || bytes > MAX_DECODED_BYTES || total > MAX_DICTIONARY_ENTRIES {
+            return Err(PromError::Limit);
+        }
+        let id = self.context.batch_id.checked_add(next).ok_or(PromError::Limit)?;
+        let mut batch = Batch::new(self.context.run_id, id);
+        let index = batch.push_series(sample).map_err(of_wire)?;
+        self.out.batches.try_push(batch).map_err(|_| PromError::Allocation)?;
+        self.samples = 1;
+        self.bytes = bytes;
+        self.strings = total;
+        self.dictionary.clear();
+        Ok(index)
+    }
+}
+
+fn text_count(labels: &Labels) -> usize { labels.pairs().len().saturating_mul(2).saturating_add(2) }
+
+fn fresh(last: Option<&SeriesGroup>, sample: &MetricSample, mut total: usize) -> usize {
+    let Some(last) = last else { return total; };
+    if last.scope() == sample.scope() { total = total.saturating_sub(1); }
+    if last.name() == sample.name() { total = total.saturating_sub(1); }
+    for (left, right) in last.labels().pairs().iter().zip(sample.labels().pairs()) {
+        if left.key() == right.key() { total = total.saturating_sub(1); }
+        if left.value() == right.value() { total = total.saturating_sub(1); }
+    }
+    total
 }
 
 pub(crate) fn of_wire(error: WireError) -> PromError {
@@ -261,6 +295,7 @@ const RUN_BYTES: usize = 32;
 const PAIR_BYTES: usize = 48;
 /// A string costs 40 bytes in the dictionary and 16 in a record, beside its text in each.
 const STRING_BYTES: usize = 56;
+
 
 fn string_bytes(text: &str) -> usize { text.len().saturating_mul(2).saturating_add(STRING_BYTES) }
 
@@ -287,30 +322,98 @@ pub(crate) fn labels_bytes(labels: &Labels) -> usize {
     total
 }
 
-/// How many strings may be new to the dictionary, which has all of `group`. Both sides have their labels in order.
-fn fresh_strings(group: Option<&SeriesGroup>, sample: &MetricSample) -> usize {
-    let Some(group) = group else {
-        return sample.labels().pairs().len().saturating_mul(2).saturating_add(2);
-    };
-    let mut fresh = 0usize;
-    if group.scope() != sample.scope() { fresh = 1; }
-    if group.name() != sample.name() { fresh = fresh.saturating_add(1); }
-    let mut known = group.labels().pairs().iter();
-    let mut next = known.next();
-    for pair in sample.labels().pairs() {
-        // Each step takes one of the known labels, so this is linear in both.
-        for _ in 0..metrics_wire::model::MAX_LABELS {
-            match next {
-                Some(other) if other.key() < pair.key() => next = known.next(),
-                _ => break,
-            }
+
+/// A compressed binary trie like the wire dictionary, but the batch is
+/// still growing. Stable group and field numbers borrow its strings even
+/// across reallocations, including unescaped text and aliased PRW2 symbols.
+/// Branch bits increase strictly, so a search costs at most the input bits
+/// plus a terminator. Validated wire texts never contain NUL.
+#[derive(Copy, Clone, Drop)]
+struct Node { group: usize, field: usize, bit: usize, left: usize, right: usize }
+
+fn field_text<'a>(scope: &'a Scope, name: &'a str, labels: &'a Labels, field: usize) -> Result<&'a str, PromError> {
+    if field == 0 { return Ok(scope.as_str()); }
+    if field == 1 { return Ok(name); }
+    let pair = labels.pairs().get((field - 2) / 2).ok_or(PromError::Invalid)?;
+    Ok(if field % 2 == 0 { pair.key() } else { pair.value() })
+}
+
+fn byte(text: &str, at: usize) -> u8 { text.as_bytes().get(at).copied().unwrap_or(0) }
+fn right(text: &str, bit: usize) -> bool { byte(text, bit / 8) & (128 >> (bit % 8)) != 0 }
+
+#[derive(Drop)]
+struct Dictionary { nodes: Vec<Node>, indexed: usize, size: usize }
+
+impl Dictionary {
+    fn new() -> Dictionary { Dictionary { nodes: Vec::new(), indexed: 0, size: 0 } }
+    fn clear(&mut self) { self.nodes.clear(); self.indexed = 0; self.size = 0; }
+
+    fn descend(&self, text: &str, stop: usize) -> Result<usize, PromError> {
+        let mut at = 0;
+        for _ in 0..self.nodes.len() {
+            let node = self.nodes.get(at).ok_or(PromError::Invalid)?;
+            if node.bit >= stop { return Ok(at); }
+            at = if right(text, node.bit) { node.right } else { node.left };
         }
-        match next {
-            Some(other) if other.key() == pair.key() => {
-                if other.value() != pair.value() { fresh = fresh.saturating_add(1); }
-            }
-            _ => fresh = fresh.saturating_add(2),
-        }
+        Err(PromError::Invalid)
     }
-    fresh
+
+    fn candidate<'a>(&self, groups: &'a [SeriesGroup], text: &str) -> Result<&'a str, PromError> {
+        let at = self.descend(text, text.len().saturating_add(1).saturating_mul(8))?;
+        let node = self.nodes.get(at).ok_or(PromError::Invalid)?;
+        let group = groups.get(node.group).ok_or(PromError::Invalid)?;
+        field_text(group.scope(), group.name(), group.labels(), node.field)
+    }
+
+    fn insert(&mut self, groups: &[SeriesGroup], group: usize, field: usize, text: &str) -> Result<(), PromError> {
+        let leaf = Node { group, field, bit: (MAX_SCOPE_BYTES + 1) * 8, left: 0, right: 0 };
+        if self.nodes.is_empty() {
+            self.nodes.try_push(leaf).map_err(|_| PromError::Allocation)?;
+        } else {
+            let old = self.candidate(groups, text)?;
+            if old == text { return Ok(()); }
+            let mut split = None;
+            for i in 0..old.len().min(text.len()).saturating_add(1) {
+                let xor = byte(old, i) ^ byte(text, i);
+                if xor != 0 {
+                    split = Some(i.saturating_mul(8).saturating_add(xor.leading_zeros() as usize));
+                    break;
+                }
+            }
+            let bit = split.ok_or(PromError::Invalid)?;
+            let at = self.descend(text, bit)?;
+            let subtree = *self.nodes.get(at).ok_or(PromError::Invalid)?;
+            self.nodes.try_reserve(2).map_err(|_| PromError::Allocation)?;
+            let first = self.nodes.len();
+            self.nodes.push_within_capacity(subtree).map_err(|_| PromError::Allocation)?;
+            let second = self.nodes.len();
+            self.nodes.push_within_capacity(leaf).map_err(|_| PromError::Allocation)?;
+            let (left, right) = if right(text, bit) { (first, second) } else { (second, first) };
+            *self.nodes.get_mut(at).ok_or(PromError::Invalid)? = Node { group, field, bit, left, right };
+        }
+        self.size = self.size.saturating_add(1);
+        Ok(())
+    }
+
+    /// Only index committed groups. The candidate's new texts are sorted
+    /// together, so refusal never leaves speculative entries in the trie.
+    fn count(&mut self, groups: &[SeriesGroup], sample: &MetricSample) -> Result<usize, PromError> {
+        for index in self.indexed..groups.len() {
+            let group = groups.get(index).ok_or(PromError::Invalid)?;
+            for field in 0..text_count(group.labels()) {
+                self.insert(groups, index, field, field_text(group.scope(), group.name(), group.labels(), field)?)?;
+            }
+            self.indexed = index.saturating_add(1);
+        }
+        let mut new = Vec::new();
+        for field in 0..text_count(sample.labels()) {
+            let text = field_text(sample.scope(), sample.name(), sample.labels(), field)?;
+            if self.candidate(groups, text)? != text {
+                new.try_push(text).map_err(|_| PromError::Allocation)?;
+            }
+        }
+        new.sort_unstable();
+        new.dedup();
+        Ok(self.size.saturating_add(new.len()))
+    }
 }

@@ -27,17 +27,19 @@ fn fixed(out: &mut Vec<u8>, field: u8, n: u64) {
     out.extend(n.to_le_bytes());
 }
 
-fn prw2() -> Vec<u8> {
+fn prw2(hosts: usize) -> Vec<u8> {
     let mut out = vec![];
     for symbol in ["", "__name__", "requests_total", "job", "frontend", "host"] {
         out.extend(bytes(4, symbol.as_bytes()));
     }
-    for host in 0..HOSTS {
+    for host in 0..hosts {
         out.extend(bytes(4, format!("node-{host}").as_bytes()));
     }
-    for host in 0..HOSTS {
-        let mut series = bytes(1, &[1, 2, 3, 4, 5, 6 + host as u8]);
-        for i in 0..POINTS / HOSTS {
+    for host in 0..hosts {
+        let mut refs = vec![1, 2, 3, 4, 5];
+        varint(&mut refs, 6 + host as u64);
+        let mut series = bytes(1, &refs);
+        for i in 0..POINTS / hosts {
             let mut sample = vec![];
             fixed(&mut sample, 1, (i as f64).to_bits());
             sample.push(16);
@@ -50,10 +52,10 @@ fn prw2() -> Vec<u8> {
     out
 }
 
-fn text(open: bool) -> Vec<u8> {
+fn text(open: bool, hosts: usize) -> Vec<u8> {
     let mut out = String::from("# TYPE requests counter\n");
-    for host in 0..HOSTS {
-        for i in 0..POINTS / HOSTS {
+    for host in 0..hosts {
+        for i in 0..POINTS / hosts {
             let ms = TIME + i as u64;
             let stamp = if open {
                 format!("{}.{:03}", ms / 1000, ms % 1000)
@@ -184,19 +186,27 @@ fn main() {
         );
         frames
     };
-    measure(
-        "prw2",
-        &prw2(),
-        |b| prom::decode_prw2(b, &grant, role, "tenant/app", run, 1, 16).unwrap(),
-        check,
-    );
-    for (name, format, open) in [
-        ("prometheus", prom::TextFormat::Prometheus, false),
-        ("openmetrics", prom::TextFormat::OpenMetrics, true),
+    for (name, hosts) in [("prw2", HOSTS), ("prw2-distinct", POINTS)] {
+        measure(
+            name,
+            &prw2(hosts),
+            |b| prom::decode_prw2(b, &grant, role, "tenant/app", run, 1, 16).unwrap(),
+            check,
+        );
+    }
+    for (name, format, open, hosts) in [
+        ("prometheus", prom::TextFormat::Prometheus, false, HOSTS),
+        (
+            "prometheus-distinct",
+            prom::TextFormat::Prometheus,
+            false,
+            POINTS,
+        ),
+        ("openmetrics", prom::TextFormat::OpenMetrics, true, HOSTS),
     ] {
         measure(
             name,
-            &text(open),
+            &text(open, hosts),
             |b| prom::decode_text(b, format, &grant, role, "tenant/app", run, 1, TIME, 16).unwrap(),
             check,
         );

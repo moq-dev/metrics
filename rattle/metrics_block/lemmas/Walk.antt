@@ -1,0 +1,235 @@
+-- Lemmas for single-walk decoding, validation, and uncertain-header directory construction.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use Ordering
+from Rattle.metrics_block.specs.Format use Format, and_then, return, ◌>>=◌
+from Rattle.metrics_block.specs.Index use apart, chunk_cmp, class_rank, disjoint, folded, header_slice, headers_rise, headers_scoped, labels_packed, uncertain
+from Rattle.metrics_block.specs.Lemmas.Formats use labels_packed-le
+from Rattle.metrics_block.specs.Model use header_chain, header_resume
+from Rattle.metrics_block.specs.Primitives use ascending_after, both, chain, follows, resume
+from Rattle.metrics_block.types use model-ChunkKey as ChunkKey, model-Header as Header, model-Headers as Headers, model-LabelId as LabelId, model-LabelSpan as LabelSpan
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, take, take-append_of_le
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub last_or : {A : Type 0} → Option A → List A → Option A
+last_or last [] = last
+last_or _ (x ∷ xs) = last_or (some x) xs
+
+pub last_or-snoc : {A : Type 0} (last : Option A) (xs : List A) (x : A)
+    → last_or last (xs ++ [ x ]) ≡ some x
+last_or-snoc last [] x = refl
+last_or-snoc last (y ∷ ys) x = last_or-snoc (some y) ys x
+
+pub last_or-none : {A : Type 0} (xs : List A) → length xs ≡ 0 → last_or none xs ≡ none
+last_or-none [] _ = refl
+last_or-none (x ∷ xs) eq = absurd (omega only eq)
+
+pub last_or-some : {A : Type 0} (acc : Option A) (xs : List A) (x : A)
+    → get_elem? xs (length xs - 1) ≡ some x → last_or acc xs ≡ some x
+last_or-some _ [] x eq = absurd (grind only eq)
+last_or-some _ (y ∷ []) x eq = grind only eq
+last_or-some _ (y ∷ z ∷ rest) x eq =
+    let step : suc (suc (length rest)) - 1 ≡ suc (suc (length rest) - 1) = omega in
+    last_or-some (some y) (z ∷ rest) x (rw step at eq)
+
+abbrev pub last_key : {T K : Type 0} → (T → K) → Option K → List T → Option K
+last_key _ last [] = last
+last_key key _ (x ∷ xs) = last_key key (some (key x)) xs
+
+pub last_key-snoc : {T K : Type 0} (key : T → K) (last : Option K) (xs : List T) (x : T)
+    → last_key key last (xs ++ [ x ]) ≡ some (key x)
+last_key-snoc key last [] x = refl
+last_key-snoc key last (y ∷ ys) x = last_key-snoc key (some (key y)) ys x
+
+pub last_key-map : {T K : Type 0} (key : T → K) (last : Option T) (xs : List T)
+    → last_key key (elim last [ none ↦ none | some a ↦ some (key a) ]) xs
+      ≡ elim (last_or last xs) [ none ↦ none | some a ↦ some (key a) ]
+last_key-map key last [] = refl
+last_key-map key last (x ∷ xs) = last_key-map key (some x) xs
+
+pub ascending_after-append : {T K : Type 0} (cmp : K → K → Ordering) (key : T → K)
+    (last : Option K) (xs ys : List T)
+    → ascending_after cmp key last (xs ++ ys)
+      ≡ both (ascending_after cmp key last xs) (ascending_after cmp key (last_key key last xs) ys)
+unfolding ascending_after
+ascending_after-append cmp key last [] ys = refl
+ascending_after-append cmp key last (x ∷ xs) ys =
+    let more = ascending_after-append cmp key (some (key x)) xs ys in
+    grind only more
+
+pub ascending_after-snoc : {T K : Type 0} (cmp : K → K → Ordering) (key : T → K)
+    (last : Option K) (xs : List T) (x : T)
+    → ascending_after cmp key last (xs ++ [ x ])
+      ≡ both (ascending_after cmp key last xs) (follows cmp (last_key key last xs) (key x))
+unfolding ascending_after
+ascending_after-snoc cmp key last xs x =
+    let step = ascending_after-append cmp key last xs [ x ] in
+    grind only step
+
+pub folded-append : (xs ys : List LabelId) → folded (xs ++ ys) ≡ cond (folded xs) true (folded ys)
+folded-append [] ys = refl
+folded-append (x ∷ xs) ys =
+    let more = folded-append xs ys in
+    grind only more
+
+pub header_slice-append : (ls more : List LabelId) (span : LabelSpan)
+    → span.start + span.len ≤ length ls
+    → header_slice (ls ++ more) span ≡ header_slice ls span
+header_slice-append ls more span bound =
+    ap (drop span.start) (take-append_of_le (span.start + span.len) ls more bound)
+
+pub chunk_cmp-append : (ls more : List LabelId) (a b : ChunkKey)
+    → a.labels.start + a.labels.len ≤ length ls
+    → b.labels.start + b.labels.len ≤ length ls
+    → chunk_cmp (ls ++ more) a b ≡ chunk_cmp ls a b
+chunk_cmp-append ls more a b ba bb =
+    let ea = header_slice-append ls more a.labels ba in
+    let eb = header_slice-append ls more b.labels bb in
+    grind only (ea, eb)
+
+pub apart-append : (ls more : List LabelId) (a b : Header)
+    → a.key.labels.start + a.key.labels.len ≤ length ls
+    → b.key.labels.start + b.key.labels.len ≤ length ls
+    → apart (ls ++ more) a b ≡ apart ls a b
+unfolding apart
+apart-append ls more a b ba bb =
+    let ea = header_slice-append ls more a.key.labels ba in
+    let eb = header_slice-append ls more b.key.labels bb in
+    grind only (ea, eb)
+
+pub headers_rise-labels : (ls more : List LabelId) (hs : List Header) (offset total : ℕ)
+    → labels_packed hs offset total ≡ true
+    → total ≤ length ls
+    → (last : Option ChunkKey)
+    → ((k : ChunkKey) → last ≡ some k → k.labels.start + k.labels.len ≤ length ls)
+    → ascending_after (chunk_cmp (ls ++ more)) (λ it. it.key) last hs
+      ≡ ascending_after (chunk_cmp ls) (λ it. it.key) last hs
+unfolding labels_packed ascending_after
+headers_rise-labels ls more [] offset total _ _ last _ = refl
+headers_rise-labels ls more (h ∷ rest) offset total packed fit last last_fit =
+    let start_eq : h.key.labels.start ≡ offset = grind only packed in
+    let rest_packed : labels_packed rest (offset + h.key.labels.len) total ≡ true = grind only packed in
+    let h_bound : h.key.labels.start + h.key.labels.len ≤ length ls =
+      omega only (labels_packed-le rest (offset + h.key.labels.len) total rest_packed, fit, start_eq) in
+    let head_eq : follows (chunk_cmp (ls ++ more)) last h.key ≡ follows (chunk_cmp ls) last h.key = go last last_fit h_bound in
+    let tail_eq = headers_rise-labels ls more rest (offset + h.key.labels.len) total rest_packed fit (some h.key)
+      (λ k eq. let ke : k ≡ h.key = grind only eq in rw ke h_bound) in
+    grind only (head_eq, tail_eq)
+  where
+    go : (l : Option ChunkKey) → ((k : ChunkKey) → l ≡ some k → k.labels.start + k.labels.len ≤ length ls)
+        → h.key.labels.start + h.key.labels.len ≤ length ls
+        → follows (chunk_cmp (ls ++ more)) l h.key ≡ follows (chunk_cmp ls) l h.key
+    go none _ _ = refl
+    go (some k) lf hb = grind only (chunk_cmp-append ls more k h.key (lf k refl) hb)
+
+pub disjoint-labels : (ls more : List LabelId) (hs : List Header) (offset total : ℕ)
+    → labels_packed hs offset total ≡ true
+    → total ≤ length ls
+    → (last : Option Header)
+    → ((h : Header) → last ≡ some h → h.key.labels.start + h.key.labels.len ≤ length ls)
+    → disjoint (ls ++ more) last hs ≡ disjoint ls last hs
+unfolding labels_packed disjoint
+disjoint-labels ls more [] offset total _ _ last _ = refl
+disjoint-labels ls more (h ∷ rest) offset total packed fit last last_fit =
+    let start_eq : h.key.labels.start ≡ offset = grind only packed in
+    let rest_packed : labels_packed rest (offset + h.key.labels.len) total ≡ true = grind only packed in
+    let h_bound : h.key.labels.start + h.key.labels.len ≤ length ls =
+      omega only (labels_packed-le rest (offset + h.key.labels.len) total rest_packed, fit, start_eq) in
+    let head_eq = go last last_fit h_bound in
+    let tail_eq = disjoint-labels ls more rest (offset + h.key.labels.len) total rest_packed fit (some h)
+      (λ prev eq. let pe : prev ≡ h = grind only eq in rw pe h_bound) in
+    grind only (head_eq, tail_eq)
+  where
+    go : (l : Option Header) → ((prev : Header) → l ≡ some prev → prev.key.labels.start + prev.key.labels.len ≤ length ls)
+        → h.key.labels.start + h.key.labels.len ≤ length ls
+        → elim l [ none ↦ true | some prev ↦ apart (ls ++ more) prev h ] ≡ elim l [ none ↦ true | some prev ↦ apart ls prev h ]
+    go none _ _ = refl
+    go (some prev) lf hb = apart-append ls more prev h (lf prev refl) hb
+
+pub uncertain-labels : (ls more : List LabelId) (hs : List Header) (offset total at : ℕ)
+    → labels_packed hs offset total ≡ true
+    → total ≤ length ls
+    → uncertain (ls ++ more) hs at ≡ uncertain ls hs at
+unfolding labels_packed
+uncertain-labels ls more [] offset total at _ _ = refl
+uncertain-labels ls more (h ∷ rest) offset total at packed fit =
+    let start_eq : h.key.labels.start ≡ offset = grind only packed in
+    let rest_packed : labels_packed rest (offset + h.key.labels.len) total ≡ true = grind only packed in
+    let h_bound : h.key.labels.start + h.key.labels.len ≤ length ls =
+      omega only (labels_packed-le rest (offset + h.key.labels.len) total rest_packed, fit, start_eq) in
+    let hs_eq = header_slice-append ls more h.key.labels h_bound in
+    let tail_eq = uncertain-labels ls more rest (offset + h.key.labels.len) total (at + 1) rest_packed fit in
+    grind only (hs_eq, tail_eq)
+
+pub headers_scoped-append : (strings : List (List ℕ)) (xs ys : List Header)
+    → headers_scoped strings (xs ++ ys) ≡ both (headers_scoped strings xs) (headers_scoped strings ys)
+unfolding headers_scoped
+headers_scoped-append strings [] ys = refl
+headers_scoped-append strings (x ∷ xs) ys =
+    let more = headers_scoped-append strings xs ys in
+    grind only more
+
+pub disjoint-append : (all : List LabelId) (last : Option Header) (xs ys : List Header)
+    → disjoint all last (xs ++ ys) ≡ both (disjoint all last xs) (disjoint all (last_or last xs) ys)
+unfolding disjoint
+disjoint-append all last [] ys = refl
+disjoint-append all last (x ∷ xs) ys =
+    let more = disjoint-append all (some x) xs ys in
+    grind only more
+
+pub uncertain-snoc : (all : List LabelId) (hs : List Header) (h : Header) (at : ℕ)
+    → uncertain all (hs ++ [ h ]) at
+      ≡ uncertain all hs at ++ cond (eqb (class_rank h.key.class) 0) (cond (folded (header_slice all h.key.labels)) [ at + length hs ] []) [ at + length hs ]
+uncertain-snoc all [] h at =
+    let zero_add : at + 0 ≡ at = omega in
+    rw zero_add refl
+uncertain-snoc all (first ∷ rest) h at =
+    let more = uncertain-snoc all rest h (at + 1) in
+    let idx : (at + 1) + length rest ≡ at + suc (length rest) = omega in
+    let more' = rw idx at more in
+    grind only more'
+
+pub last_or-packed : (hs : List Header) (offset total : ℕ) (last : Option Header)
+    → labels_packed hs offset total ≡ true
+    → ((p : Header) → last ≡ some p → p.key.labels.start + p.key.labels.len ≤ total)
+    → (p : Header) → last_or last hs ≡ some p → p.key.labels.start + p.key.labels.len ≤ total
+unfolding labels_packed
+last_or-packed [] offset total last _ lf p eq = lf p eq
+last_or-packed (h ∷ rest) offset total last packed lf p eq =
+    let start_eq : h.key.labels.start ≡ offset = grind only packed in
+    let rest_packed : labels_packed rest (offset + h.key.labels.len) total ≡ true = grind only packed in
+    let h_bound : h.key.labels.start + h.key.labels.len ≤ total =
+      omega only (labels_packed-le rest (offset + h.key.labels.len) total rest_packed, start_eq) in
+    last_or-packed rest (offset + h.key.labels.len) total (some h) rest_packed
+      (λ q qeq. let qe : q ≡ h = grind only qeq in rw qe h_bound) p eq
+
+pub resume-extends : {S A : Type 0} (item : S → Format A) (after : S → A → S)
+    (state : S) (n : ℕ) (done : List A) (input rest : List ℕ) (all : List A)
+    → (resume item after state n done).read input ≡ some (all, rest)
+    → (more : List A) × (all ≡ done ++ more)
+unfolding resume ◌>>=◌ return
+resume-extends {A = A} item after state n done input rest all reads = go ((chain item after state n).read input) refl reads
+  where
+    go : (got : Option (List A × List ℕ)) → (chain item after state n).read input ≡ got
+        → and_then {B = List A × List ℕ} (λ (tail, r). some (done ++ tail, r)) got ≡ some (all, rest)
+        → (more : List A) × (all ≡ done ++ more)
+    go none _ bad = absurd (grind only bad)
+    go (some (tail, r)) _ ok = (tail, grind only ok)
+
+pub header_resume-extends : (state : Headers) (offset n : ℕ) (hs : List Header) (ls : List LabelId)
+    (input rest : List ℕ) (all_h : List Header) (all_l : List LabelId)
+    → (header_resume state offset n hs ls).read input ≡ some ((all_h, all_l), rest)
+    → (more_h : List Header) × (more_l : List LabelId) × (all_h ≡ hs ++ more_h) × (all_l ≡ ls ++ more_l)
+unfolding header_resume ◌>>=◌ return
+header_resume-extends state offset n hs ls input rest all_h all_l reads =
+    go ((header_chain state offset n).read input) refl reads
+  where
+    go : (got : Option ((List Header × List LabelId) × List ℕ))
+        → (header_chain state offset n).read input ≡ got
+        → and_then {B = (List Header × List LabelId) × List ℕ} (λ ((rh, rl), r). some ((hs ++ rh, ls ++ rl), r)) got ≡ some ((all_h, all_l), rest)
+        → (more_h : List Header) × (more_l : List LabelId) × (all_h ≡ hs ++ more_h) × (all_l ≡ ls ++ more_l)
+    go none _ bad = absurd (grind only bad)
+    go (some ((rh, rl), r)) _ ok = (rh, rl, grind only ok, grind only ok)

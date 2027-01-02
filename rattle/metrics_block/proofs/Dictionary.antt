@@ -27,26 +27,31 @@ from Rattle.metrics_block.crate.needs use
     dictionary-get_strings-loop-input-init-goal,
     dictionary-get_strings-loop-input-preserved-goal,
     dictionary-get_strings-returns-in_err-text-goal,
+    dictionary-get_strings-returns-then-not-eq-goal,
     dictionary-get_strings-returns-goal
 
 from Rattle.core.specs.Lemmas.Text.Str use test_in
 from Rattle.metrics_block.specs.Dictionary use arena_items, arena_table, arena_valid_from, texts
-from Rattle.metrics_block.specs.Lemmas.Dictionary use arena-at-root, arena-len, arena-push-items, arena-push-valid, pack-unpack
+from Rattle.metrics_block.specs.Lemmas.Dictionary use arena-at-root, arena-len, arena-push-items, arena-push-valid, pack-unpack, unpack-pack
+from Rattle.metrics_block.specs.Lemmas.Walk use ascending_after-append, ascending_after-snoc, last_key-snoc, resume-extends
+from Rattle.core.specs.Traits.Cmp use list_cmp, nat_cmp
+from Rattle.metrics_block.specs.Format use and_then
+from Rattle.metrics_block.specs.Dictionary use pack_arena
 from Rattle.metrics_block.specs.Lemmas.Formats use formats, narrow-shrinks, resume-end, resume-fails, resume-more, resume-start, writes-then
 from Rattle.metrics_block.specs.Lemmas.Lists use drop-more
 from Rattle.metrics_block.specs.Columns use plain_list
 from Rattle.metrics_block.specs.Format use Writes, return, ◌>>=◌
-from Rattle.metrics_block.specs.Primitives use ascending_after, chain, listed, narrow, text
-from Rattle.metrics_block.types use columns-Plain as Plain
+from Rattle.metrics_block.specs.Primitives use ascending_after, chain, listed, narrow, resume, text
+from Rattle.metrics_block.types use columns-Plain as Plain, dictionary-TextArena as TextArena
 from RattleLanguage.Target use address_space
 from native.List use drop, drop_of_length-le, get_elem?, get_elem?-eq-none, length, length-append, take, take_left, take_of_length-le
 from native.Nat use mod-eq_of_lt
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
-from std.Option use none, some
+from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleGenerated.Prelude use Ok
+from RattleGenerated.Prelude use Ok, false
 
 take-snoc : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
     → get_elem? xs i ≡ some x → take (i + 1) xs ≡ take i xs ++ [ x ]
@@ -199,10 +204,14 @@ dictionary-put_strings-returns known =
 
 pub dictionary-get_strings-returns-in_err-count {𝓁} : dictionary-get_strings-returns-in_err-count-goal {𝓁}
 unfolding arena_table plain_list listed
-dictionary-get_strings-returns-in_err-count known = grind formats
+dictionary-get_strings-returns-in_err-count known =
+    elim known.get-count.ensures.value [
+      | inl alloc ↦ inl (grind only (alloc, known.in_err-count.is))
+      | inr reads ↦ inr (λ arena rest eq. absurd (grind (formats, reads, eq)))
+    ]
 
 pub dictionary-get_strings-loop-input-init {𝓁} : dictionary-get_strings-loop-input-init-goal {𝓁}
-unfolding arena_items
+unfolding arena_items ascending_after
 dictionary-get_strings-loop-input-init known =
     let count = known.in_ok-count.field-0 in
     let whole : count - 0 ≡ count = omega in
@@ -210,6 +219,8 @@ dictionary-get_strings-loop-input-init known =
     let shrunk = narrow-shrinks known.args.input.old known.borrow-get.new count (grind only (known.get-count.ensures.value, known.in_ok-count.is)) in
     ( omega
     , omega only (ap (λ a. length a.bytes) empty, shrunk)
+    , grind only empty
+    , grind only empty
     , rw (whole, empty) (resume-start {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) count _) )
 
 pub dictionary-get_strings-returns-in_err-text {𝓁} : dictionary-get_strings-returns-in_err-text-goal {𝓁}
@@ -218,7 +229,44 @@ dictionary-get_strings-returns-in_err-text known =
     let now = known.loop-input in
     let left : known.in_ok-count.field-0 - now.for-counter ≡ suc (known.in_ok-count.field-0 - now.for-counter - 1) = omega only known.loop-input-test.is in
     let fails = resume-fails {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) (known.in_ok-count.field-0 - now.for-counter - 1) (texts now.arena) now.input in
-    grind (formats, left, fails)
+    elim known.read_str-text.ensures.value [
+      | inl alloc ↦ inl (grind only (alloc, known.in_err-text.is))
+      | inr reads ↦ inr (λ arena rest eq. absurd (grind (formats, left, fails, reads, eq)))
+    ]
+
+pub dictionary-get_strings-returns-then-not-eq {𝓁} : dictionary-get_strings-returns-then-not-eq-goal {𝓁}
+unfolding arena_table plain_list listed ◌>>=◌ return
+dictionary-get_strings-returns-then-not-eq known =
+    let now = known.loop-input in
+    let x = known.in_ok-text.field-0.now in
+    let count = known.in_ok-count.field-0 in
+    let left : count - now.for-counter ≡ suc (count - now.for-counter - 1) = omega only known.loop-input-test.is in
+    let read : text.read now.input ≡ some (x, known.borrow-read_str.new) = grind only (known.read_str-text.ensures.value, known.in_ok-text.is) in
+    let more = resume-more {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) (count - now.for-counter - 1) (texts now.arena) now.input known.borrow-read_str.new x read in
+    let step : (chain {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) count).read known.borrow-get.new
+        ≡ (resume {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) (count - now.for-counter - 1) (texts now.arena ++ [ x ])).read known.borrow-read_str.new =
+      now.invariant.4 ∙ ap (λ n. (resume {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) n (texts now.arena)).read now.input) left ∙ more in
+    let bad_prefix : ascending_after (list_cmp nat_cmp) (λ it. it) none (texts now.arena ++ [ x ]) ≡ false =
+      grind (ascending_after-snoc (list_cmp nat_cmp) (λ it. it) none (texts now.arena) x) in
+    inr (rw known.refused.ensures.value (λ arena rest eq. go arena rest ((plain_list text).read known.args.input.old) refl eq step bad_prefix))
+  where
+    go : (arena : TextArena) (rest : List ℕ) (got : Option (List (List ℕ) × List ℕ))
+        → (plain_list text).read known.args.input.old ≡ got
+        → and_then {B = TextArena × List ℕ} (λ (ss, r). some (pack_arena ss, r)) got ≡ some (arena, rest)
+        → (chain {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) known.in_ok-count.field-0).read known.borrow-get.new
+          ≡ (resume {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) (known.in_ok-count.field-0 - known.loop-input.for-counter - 1) (texts known.loop-input.arena ++ [ known.in_ok-text.field-0.now ])).read known.borrow-read_str.new
+        → ascending_after (list_cmp nat_cmp) (λ it. it) none (texts known.loop-input.arena ++ [ known.in_ok-text.field-0.now ]) ≡ false
+        → ascending_after (list_cmp nat_cmp) (λ it. it) none (texts arena) ≡ false
+    go _ _ none _ bad _ _ = absurd (grind only bad)
+    go arena rest (some (ss, r)) got_eq ok step bad_prefix =
+        let res_eq : (resume {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) (known.in_ok-count.field-0 - known.loop-input.for-counter - 1) (texts known.loop-input.arena ++ [ known.in_ok-text.field-0.now ])).read known.borrow-read_str.new ≡ some (ss, r) =
+          sym step ∙ grind (formats, got_eq) in
+        let (tail, ss_eq) = resume-extends {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) _ _ _ _ _ res_eq in
+        let a_eq : arena ≡ pack_arena ss = grind only ok in
+        let t_eq : texts arena ≡ (texts known.loop-input.arena ++ [ known.in_ok-text.field-0.now ]) ++ tail =
+          ap texts a_eq ∙ unpack-pack ss ∙ ss_eq in
+        let app = ascending_after-append (list_cmp nat_cmp) (λ it. it) none (texts known.loop-input.arena ++ [ known.in_ok-text.field-0.now ]) tail in
+        grind only (t_eq, app, bad_prefix)
 
 pub dictionary-get_strings-loop-input-preserved {𝓁} : dictionary-get_strings-loop-input-preserved-goal {𝓁}
 dictionary-get_strings-loop-input-preserved known =
@@ -232,9 +280,13 @@ dictionary-get_strings-loop-input-preserved known =
       (λ i. arena_items (pb i) 0 (pe i)) ∙ arena-push-items now.arena.bytes x 0 now.arena.ends known.ranges-loop-input.arena-invariant.valid in
     let read : text.read now.input ≡ some (x, known.borrow-read_str.new) = grind only (known.read_str-text.ensures.value, known.in_ok-text.is) in
     let more = resume-more {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) (count - now.for-counter - 1) (texts now.arena) now.input known.borrow-read_str.new x read in
+    let asc_snoc = ascending_after-snoc (list_cmp nat_cmp) (λ it. it) none (texts now.arena) x in
+    let last_snoc = last_key-snoc (λ it. it) none (texts now.arena) x in
     ( omega
     , omega only (known.loop-input.invariant.1, known.read_str-text.ensures.shrinks _ known.in_ok-text.is, ap length pb, length-append now.arena.bytes x)
-    , now.invariant.2 ∙ rw (left, less, pushed) more )
+    , grind (pushed, asc_snoc)
+    , grind (pushed, last_snoc)
+    , now.invariant.4 ∙ rw (left, less, pushed) more )
 
 pub dictionary-get_strings-returns {𝓁} : dictionary-get_strings-returns-goal {𝓁}
 unfolding arena_table plain_list listed
@@ -244,4 +296,4 @@ dictionary-get_strings-returns known =
     let left : count - now.for-counter ≡ 0 = omega only known.loop-input-test.is in
     let done = resume-end {S = Plain Unit} (λ _. text) (λ s _. s) (record { kind = record {} }) (texts now.arena) now.input in
     let packed = pack-unpack now.arena known.ranges-loop-input.arena-invariant.valid in
-    inr (grind (formats, left, done, packed))
+    inr (grind (formats, left, done, packed), now.invariant.2)

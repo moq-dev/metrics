@@ -250,54 +250,58 @@ impl Headers {
         item.samples.put(out)
     }
 
-    pub(crate) fn get_one(&self, offset: u32, input: &mut Reader<'_>, all_labels: &mut Vec<LabelId>) -> Result<Header, BlockError>
+    pub(crate) fn get_one(&self, offset: u32, input: &mut Reader<'_>, all_labels: &mut Vec<LabelId>) -> Result<(Header, bool), BlockError>
         requires { length all_labels.old ≡ offset }
         requires { length all_labels.old + length input.old < 2 ^ 32 }
         ensures {
             (result ≡ Err types.error-BlockError.Allocation)
             ⊎ ((specs.header_with self.now offset).read input.old ≡ elim result [
-                | Ok h ↦ Some ((h, drop offset all_labels.new), input.new)
+                | Ok pair ↦ Some ((pair.0, drop offset all_labels.new), input.new)
                 | Err _ ↦ None
               ])
         }
-        ensures keeps { (h : _) → result ≡ Ok h → take offset all_labels.new ≡ all_labels.old }
-        ensures span { (h : _) → result ≡ Ok h → (h.key.labels.start ≡ offset) × (h.key.labels.len ≡ length (drop offset all_labels.new)) }
-        ensures fits { (h : _) → result ≡ Ok h → length all_labels.new + length input.new ≤ length all_labels.old + length input.old }
+        ensures keeps { (pair : _) → result ≡ Ok pair → take offset all_labels.new ≡ all_labels.old }
+        ensures span { (pair : _) → result ≡ Ok pair → (pair.0.key.labels.start ≡ offset) × (pair.0.key.labels.len ≡ length (drop offset all_labels.new)) }
+        ensures folded { (pair : _) → result ≡ Ok pair → pair.1 ≡ specs.folded (drop offset all_labels.new) }
+        ensures fits { (pair : _) → result ≡ Ok pair → length all_labels.new + length input.new ≤ length all_labels.old + length input.old }
     {
         let scope = u32::get(input)?;
         let class = OverflowClass::get(input)?;
         let metric = u32::get(input)?;
-        let len = get_labels_into(self.strings, input, all_labels)?;
+        let (len, is_folded) = get_labels_into(self.strings, input, all_labels)?;
         let kind = SeriesKind::get(input)?;
         let first_ms = u64::get(input)?;
         let last_ms = u64::get(input)?;
         let samples = u32::get(input)?;
         if !self.allows(scope, metric, first_ms, last_ms) { return refused(BlockError::Invalid); }
-        Ok(Header { key: ChunkKey { scope, class, metric, labels: LabelSpan { start: offset, len }, kind, first_ms }, last_ms, samples })
+        Ok((Header { key: ChunkKey { scope, class, metric, labels: LabelSpan { start: offset, len }, kind, first_ms }, last_ms, samples }, is_folded))
     }
 }
 
-fn get_labels_into(strings: usize, input: &mut Reader<'_>, out: &mut Vec<LabelId>) -> Result<u32, BlockError>
+fn get_labels_into(strings: usize, input: &mut Reader<'_>, out: &mut Vec<LabelId>) -> Result<(u32, bool), BlockError>
     requires { length out.old + length input.old < 2 ^ 32 }
     ensures {
         (result ≡ Err types.error-BlockError.Allocation)
         ⊎ ((specs.labels strings).read input.old ≡ elim result [
-            | Ok count ↦ Some (drop (length out.old) out.new, input.new)
+            | Ok pair ↦ Some (drop (length out.old) out.new, input.new)
             | Err _ ↦ None
           ])
     }
-    ensures keeps { (count : _) → result ≡ Ok count → (take (length out.old) out.new ≡ out.old) × (length out.new ≡ length out.old + count) }
-    ensures fits { (count : _) → result ≡ Ok count → length out.new + length input.new ≤ length out.old + length input.old }
+    ensures keeps { (pair : _) → result ≡ Ok pair → (take (length out.old) out.new ≡ out.old) × (length out.new ≡ length out.old + pair.0) }
+    ensures folded { (pair : _) → result ≡ Ok pair → pair.1 ≡ specs.folded (drop (length out.old) out.new) }
+    ensures fits { (pair : _) → result ≡ Ok pair → length out.new + length input.new ≤ length out.old + length input.old }
 {
     let count = u32::get(input)?;
     let reserve = if count as usize <= input.len() / 3 { count as usize } else { 0 };
     out.try_reserve(reserve).map_err(|_| BlockError::Allocation)?;
     let mut column = LabelIds::new(strings);
+    let mut is_folded = false;
     for _ in 0..count {
         let label = column.get(input)?;
+        if label.is_folded { is_folded = true; }
         out.try_push(label).map_err(|_| BlockError::Allocation)?;
     }
-    Ok(count)
+    Ok((count, is_folded))
 }
 
 pub(crate) fn put_headers(state: Headers, headers: &[Header], header_labels: &[LabelId], out: &mut Vec<u8>) -> Result<(), BlockError>
@@ -315,25 +319,7 @@ pub(crate) fn put_headers(state: Headers, headers: &[Header], header_labels: &[L
 }
 
 /// Each encoded header takes at least 8 bytes (scope, class, metric, label count, kind, first_ms, last_ms, samples).
-const MIN_HEADER_BYTES: usize = 8;
-
-pub(crate) fn get_headers(state: Headers, input: &mut Reader<'_>) -> Result<(Vec<Header>, Vec<LabelId>), BlockError>
-    requires { length input.old < 2 ^ 32 }
-    ensures { Reads (specs.header_table state) result input.old input.new }
-    ensures packed { (pair : _) → result ≡ Ok pair → specs.labels_packed pair.0 0 (length pair.1) ≡ true }
-{
-    let count = u32::get(input)?;
-    let reserve = if count as usize <= input.len() / MIN_HEADER_BYTES { count as usize } else { 0 };
-    let mut headers = Vec::new();
-    headers.try_reserve_exact(reserve).map_err(|_| BlockError::Allocation)?;
-    let mut header_labels = Vec::new();
-    'headers: for _ in 0..count {
-        let offset = header_labels.len() as u32;
-        let header = state.get_one(offset, input, &mut header_labels)?;
-        headers.try_push(header).map_err(|_| BlockError::Allocation)?;
-    }
-    Ok((headers, header_labels))
-}
+pub(crate) const MIN_HEADER_BYTES: usize = 8;
 
 /// Chunks that follow each other, by their places among the headers.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]

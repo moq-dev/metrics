@@ -127,16 +127,32 @@ pub(crate) fn put_strings(strings: &TextArena, out: &mut Vec<u8>) -> Result<(), 
     Ok(())
 }
 
+#[inline(never)]
 pub(crate) fn get_strings(input: &mut Reader<'_>) -> Result<TextArena, BlockError>
     requires { length input.old < 2 ^ 32 }
-    ensures { Reads specs.arena_table result input.old input.new }
+    ensures {
+        (result ≡ Err types.error-BlockError.Allocation)
+        ⊎ elim result [
+            | Ok arena ↦
+                (specs.arena_table.read input.old ≡ Some (arena, input.new))
+                × (specs.ascending (list_cmp nat_cmp) (λ it. it) (specs.texts arena) ≡ true)
+            | Err _ ↦
+                (arena : _) → (rest : _) → specs.arena_table.read input.old ≡ Some (arena, rest)
+                → specs.ascending (list_cmp nat_cmp) (λ it. it) (specs.texts arena) ≡ false
+          ]
+    }
 {
     let count = u32::get(input)?;
     let reserve = if count as usize <= input.len() { count as usize } else { 0 };
     let mut arena = TextArena::with_capacity(reserve, 0)?;
+    let mut last: Option<&str> = None;
     for _ in 0..count {
         let text = read_str(input)?;
+        if let Some(prev) = last {
+            if prev.cmp(text) != Ordering::Less { return refused(BlockError::Invalid); }
+        }
         arena.push(text)?;
+        last = Some(text);
     }
     Ok(arena)
 }

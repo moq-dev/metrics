@@ -5,8 +5,8 @@ use crate::columns::{get_list, put_list};
 use crate::dictionary::{TextArena, get_strings, put_strings};
 use crate::error::BlockError;
 use crate::model::{
-    BlockHash, Codec, CursorSpan, EventSpan, EventSpans, Header, Headers, LabelId, LabelSpan, OverflowClass, Page, Posting, Postings, Qualities, Resolution, Tier, WriteSpan, ScopeQuality, Spans,
-    get_headers, put_headers,
+    BlockHash, Codec, CursorSpan, EventSpan, EventSpans, Header, Headers, LabelId, LabelSpan, MIN_HEADER_BYTES, OverflowClass, Page, Posting, Postings, Qualities, Resolution, Tier, WriteSpan, ScopeQuality, Spans,
+    put_headers,
 };
 use crate::wire::{Reader, Wire, ascending, get_listed, put_listed, refused};
 use metrics_core::{TimeRange, valid_scope};
@@ -171,6 +171,34 @@ pub(crate) fn make_granule_starts(granules: &[Page]) -> Result<Vec<usize>, Block
     Ok(starts)
 }
 
+fn valid_index_rest(
+    meta: &Meta,
+    strings: &TextArena,
+    qualities: &[ScopeQuality],
+    headers: &[Header],
+    postings: &[Posting],
+    spans: &[EventSpan],
+    pages: &[Page],
+) -> bool
+    ensures {
+        result ≡ specs.both (ltb (length pages.now) 4294967296)
+            (specs.both (specs.hashes_rise meta.now.import_batch_hashes)
+            (specs.both (specs.hashes_rise meta.now.replaces)
+            (specs.both (specs.ascending specs.label_cmp (λ it. it.label) postings.now)
+            (specs.both (leb (length spans.now) (length pages.now))
+            (specs.both (specs.adds_up (drop (length spans.now) pages.now) (length headers.now))
+            (specs.both (specs.qualities_scoped (specs.texts strings.now) qualities.now)
+            (specs.both (specs.spans_scoped (specs.texts strings.now) 0 spans.now)
+                (specs.lengths_match meta.now.codec pages.now))))))))
+    }
+{
+    pages.len() as u64 <= 0xffff_ffff && ascending(&meta.import_batch_hashes) && ascending(&meta.replaces)
+        && ascending(postings)
+        && spans.len() <= pages.len() && adds_up(cached_granules(spans.len(), pages), headers.len() as u64)
+        && qualities_scoped(strings, qualities)
+        && spans_scoped(strings, spans) && lengths_match(meta.codec, pages)
+}
+
 fn valid_index_parts(
     meta: &Meta,
     strings: &TextArena,
@@ -185,12 +213,9 @@ fn valid_index_parts(
         result ≡ specs.valid_index (specs.footer meta.now strings.now qualities.now headers.now header_labels.now postings.now spans.now pages.now)
     }
 {
-    pages.len() as u64 <= 0xffff_ffff && ascending(&meta.import_batch_hashes) && ascending(&meta.replaces)
-        && strings.is_ascending() && are_labels_packed(headers, header_labels.len())
-        && valid_headers(strings, header_labels, headers) && ascending(postings)
-        && spans.len() <= pages.len() && adds_up(cached_granules(spans.len(), pages), headers.len() as u64)
-        && qualities_scoped(strings, qualities)
-        && spans_scoped(strings, spans) && lengths_match(meta.codec, pages)
+    strings.is_ascending() && are_labels_packed(headers, header_labels.len())
+        && valid_headers(strings, header_labels, headers)
+        && valid_index_rest(meta, strings, qualities, headers, postings, spans, pages)
 }
 
 /// Whether the granules hold `count` chunks between them, and each holds one.
@@ -206,8 +231,9 @@ fn adds_up(granules: &[Page], count: u64) -> bool
     left == 0
 }
 
-fn precedes(header_labels: &[LabelId], a: &Header, b: &Header) -> bool
-    ensures { result ≡ specs.is_less (specs.chunk_cmp header_labels.now a.now.key b.now.key) }
+#[inline(always)]
+fn follows_and_apart(header_labels: &[LabelId], a: &Header, b: &Header) -> bool
+    ensures { result ≡ specs.both (specs.is_less (specs.chunk_cmp header_labels.now a.now.key b.now.key)) (specs.apart header_labels.now a.now b.now) }
 {
     if a.key.scope != b.key.scope { return a.key.scope < b.key.scope; }
     let class = a.key.class.cmp(&b.key.class);
@@ -217,7 +243,64 @@ fn precedes(header_labels: &[LabelId], a: &Header, b: &Header) -> bool
     if labels != Ordering::Equal { return labels == Ordering::Less; }
     let kind = a.key.kind.cmp(&b.key.kind);
     if kind != Ordering::Equal { return kind == Ordering::Less; }
-    a.key.first_ms < b.key.first_ms
+    a.key.first_ms < b.key.first_ms && a.last_ms < b.key.first_ms
+}
+
+/// Decode headers, validate key order, disjointness and scope membership, and build the uncertain directory in one walk.
+#[inline(never)]
+fn read_headers(
+    state: Headers,
+    strings: &TextArena,
+    input: &mut Reader<'_>,
+) -> Result<(Vec<Header>, Vec<LabelId>, Vec<usize>), BlockError>
+    requires { length input.old < 2 ^ 32 }
+    ensures {
+        (result ≡ Err types.error-BlockError.Allocation)
+        ⊎ elim result [
+            | Ok triple ↦
+                ((specs.header_table state).read input.old ≡ Some ((triple.0, triple.1), input.new))
+                × (specs.labels_packed triple.0 0 (length triple.1) ≡ true)
+                × (specs.headers_rise triple.1 triple.0 ≡ true)
+                × (specs.headers_scoped (specs.texts strings.now) triple.0 ≡ true)
+                × (specs.disjoint triple.1 None triple.0 ≡ true)
+                × (triple.2 ≡ specs.uncertain triple.1 triple.0 0)
+            | Err _ ↦
+                (pair : _) → (rest : _) → (specs.header_table state).read input.old ≡ Some (pair, rest)
+                → specs.both (specs.headers_rise pair.1 pair.0) (specs.both (specs.headers_scoped (specs.texts strings.now) pair.0) (specs.disjoint pair.1 None pair.0)) ≡ false
+          ]
+    }
+{
+    let count = u32::get(input)?;
+    let reserve = if count as usize <= input.len() / MIN_HEADER_BYTES { count as usize } else { 0 };
+    let mut headers = Vec::new();
+    headers.try_reserve_exact(reserve).map_err(|_| BlockError::Allocation)?;
+    let mut header_labels = Vec::new();
+    let mut uncertain = Vec::new();
+    let mut last_scope: Option<u32> = None;
+    'headers: for at in 0..count {
+        let offset = header_labels.len() as u32;
+        let (header, is_folded) = state.get_one(offset, input, &mut header_labels)?;
+        if let Some(before) = headers.last() {
+            if !follows_and_apart(&header_labels, before, &header) {
+                return refused(BlockError::Invalid);
+            }
+        }
+        let scope = header.key.scope;
+        if header.key.class != OverflowClass::Exact {
+            if !is_scope_or_root(strings, scope) { return refused(BlockError::Invalid); }
+            uncertain.try_push(at as usize).map_err(|_| BlockError::Allocation)?;
+        } else {
+            if last_scope != Some(scope) {
+                if !is_scope(strings, scope) { return refused(BlockError::Invalid); }
+                last_scope = Some(scope);
+            }
+            if is_folded {
+                uncertain.try_push(at as usize).map_err(|_| BlockError::Allocation)?;
+            }
+        }
+        headers.try_push(header).map_err(|_| BlockError::Allocation)?;
+    }
+    Ok((headers, header_labels, uncertain))
 }
 
 /// Whether an id stands for a scope.
@@ -253,8 +336,7 @@ fn valid_headers(strings: &TextArena, header_labels: &[LabelId], headers: &[Head
     let mut previous: Option<&Header> = None;
     for header in headers {
         if let Some(before) = previous {
-            if !precedes(header_labels, before, header) { return false; }
-            if !apart(header_labels, before, header) { return false; }
+            if !follows_and_apart(header_labels, before, header) { return false; }
         }
         previous = Some(header);
         let scope = header.key.scope;
@@ -274,15 +356,6 @@ fn qualities_scoped(strings: &TextArena, qualities: &[ScopeQuality]) -> bool
 {
     for quality in qualities { if !is_scope_or_root(strings, quality.scope) { return false; } }
     true
-}
-
-/// Adjacent chunks with the same series key must be disjoint, even across pages.
-fn apart(header_labels: &[LabelId], a: &Header, b: &Header) -> bool
-    ensures { result ≡ specs.apart header_labels.now a.now b.now }
-{
-    a.last_ms < b.key.first_ms || a.key.scope != b.key.scope || a.key.metric != b.key.metric
-        || a.key.kind.tag() != b.key.kind.tag() || a.key.class.cmp(&b.key.class) != Ordering::Equal
-        || labels_slice(header_labels, a.key.labels).cmp(labels_slice(header_labels, b.key.labels)) != Ordering::Equal
 }
 
 fn lengths_match(codec: Codec, pages: &[Page]) -> bool
@@ -436,16 +509,15 @@ impl Index {
         let meta = Meta::get(input)?;
         let strings = get_strings(input)?;
         let qualities = get_listed(Qualities::new(strings.len()), input)?;
-        let (headers, header_labels) = get_headers(Headers::new(strings.len(), meta.start_ms(), meta.end_ms()), input)?;
+        let (headers, header_labels, uncertain) = read_headers(Headers::new(strings.len(), meta.start_ms(), meta.end_ms()), &strings, input)?;
         let postings = get_listed(Postings::new(strings.len(), headers.len()), input)?;
         let spans = get_listed(EventSpans::new(strings.len(), meta.start_ms(), meta.end_ms()), input)?;
         let pages = get_list(input)?;
-        if !valid_index_parts(&meta, &strings, &qualities, &headers, &header_labels, &postings, &spans, &pages) {
+        if !valid_index_rest(&meta, &strings, &qualities, &headers, &postings, &spans, &pages) {
             return refused(BlockError::Invalid);
         }
         let page_offsets = make_page_offsets(&pages)?;
         let granule_starts = make_granule_starts(cached_granules(spans.len(), &pages)).map_err(|_| BlockError::Allocation)?;
-        let uncertain = make_uncertain(&header_labels, &headers)?;
         let index = Index { uncertain, meta, strings, qualities, headers, header_labels, postings, spans, pages, page_offsets, granule_starts };
         Ok(index)
     }

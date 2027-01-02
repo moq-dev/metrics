@@ -22,9 +22,15 @@ Supported gate platforms are `linux/x86_64`, `linux/aarch64`, and `macos/aarch64
 | `just test` | Fetch matching MIR and run the Rust (`mir2rs`) and wasm32 (`snek js`) contract tests for all translated crates on Linux or Apple silicon macOS. |
 | `just ci` | Check quest links and run gate checks affected by the diff. Pass `--all` for every gate check on this host, including public MIR availability (`snek upload --check`), or `--no-cache` to rerun cached tasks. |
 
+### Offline SDK tests
+
+Nix prepares the SDK dependencies from `js/metrics/package-lock.json`, and Quest fetches the committed MIR in the `sdk-mir` setup step. For a standalone run, enter `nix develop` and run `snek fetch metrics_sdk` once per MIR revision before going offline. Then run `quest gate just test-crate metrics_sdk metrics_sdk`. The bundle test needs only loopback. Each run builds under `.tmp/crates/metrics_sdk/` and removes its directory on exit.
+
+After a lockfile change, update `npmDepsHash` in `flake.nix` with the hash from `nix develop .#check --command prefetch-npm-deps js/metrics/package-lock.json`. The check shell works even when the old hash no longer matches.
+
 ### Hostile inputs and refused allocations
 
-Every crate suite includes the harness in [`tests/common/`](tests/common), which refuses each allocation of a call in turn, mutates golden inputs, and records Rust's answers in `.tmp/crates/<crate>/parity.bin` for wasm32 to match. The gate runs few mutations. Run more after changing a parser or the harness, or repeat one failing case by its seed:
+The harness in [`tests/common/`](tests/common) refuses each allocation of a call in turn, mutates golden inputs, and records Rust's answers in `parity.bin` beside the crate's `rs/` directory for wasm32 to match. The gate runs few mutations. Run more after changing a parser or the harness, or repeat one failing case by its seed. For the SDK, set `METRICS_FUZZ_SEED` on the standalone command above because the temporary binary is removed on exit.
 
 ```sh
 METRICS_FUZZ_ITERS=50000 nix develop --command quest gate just test-crate metrics_wire metrics_wire --include-tests
@@ -68,4 +74,4 @@ PRs target `main` and land as squash commits, so the PR title becomes the commit
 
 ## Landing
 
-PR branches run no CI. The merge queue checks each squashed pick and runs `nix develop .#check --command just ci --fail-fast` on ARM64 Linux against the combined diff of a protected candidate, using the reusable workflow on `main`. Tasks that ARM64 can't run carry the `x86_64` tag in `quest.toml` and run beside it on x86-64 Linux. Landing requires both.
+PR branches run no CI. The merge queue checks each squashed pick and runs `nix develop .#check --command just ci --fail-fast` on ARM64 Linux against the combined diff of a protected candidate, using the reusable workflow on `main`. The x86-64 Linux job runs tasks tagged `x86_64` in `quest.toml`, including the native server and the SDK. The SDK runs on both architectures. Landing requires both jobs.

@@ -103,8 +103,18 @@ the JavaScript and WASM files together. They use web ABI v2.
 
 ## Build
 
-From the repository development shell, run `npm run build` in this directory to
-compile the declarations and ESM output in `dist/`. Run `npm test` to also
-check the types, Node contracts and browser bundle. After a change to
-`rattle/metrics_sdk` or the crates below it, run `just generate-sdk` and commit
-`generated/`. The gate builds it again and refuses any difference.
+In a fresh checkout, run these commands in this directory from the repository
+development shell to compile the declarations and ESM output in `dist/`.
+
+```sh
+ln -sfn "$METRICS_SDK_NODE_MODULES" node_modules
+npm run build
+```
+
+Run `npm test` to also check the types, Node contracts and browser bundle.
+After a lockfile update, refresh the link from the new development shell.
+To test without writing to this directory, use the [offline SDK test](../../CONTRIBUTING.md#offline-sdk-tests).
+
+After a change to `rattle/metrics_sdk` or the crates below it, run
+`just generate-sdk` and commit `generated/`. The gate builds it again and
+refuses any difference.

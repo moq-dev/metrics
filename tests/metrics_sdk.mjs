@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { load } from "../.tmp/crates/metrics_sdk/wasm32/index.mjs";
 import { replay } from "./common/parity.mjs";
 
+const build = process.argv[2];
+const { load } = await import(`../.tmp/crates/${build}/wasm32/index.mjs`);
 const api = await load();
 const { metrics_sdk: sdk, metrics_wire: wireApi, types } = api;
 const encoder = new TextEncoder();
@@ -97,7 +98,7 @@ for (const line of readFileSync(new URL("../rattle/metrics_sdk/mir/cases.txt", i
 	const [name, input, answer] = line.split(" ");
 	assert.equal(api.arena(() => answers[name](bytes(input))), answer, line);
 }
-replay(api, "metrics_sdk", answers);
+replay(api, build, answers);
 
 const failure = (name, value) => {
 	const split = types[`Result_${name}_metrics_sdk_api_SdkError`].split(value);

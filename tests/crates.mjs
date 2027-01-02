@@ -1,6 +1,6 @@
 // Checks repository rules that need no toolchain. `--self-test` breaks a small valid repository once per rule.
 import { execFileSync } from "node:child_process";
-import { existsSync, globSync, readFileSync, statSync } from "node:fs";
+import { existsSync, globSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 // Crates that touch the OS declare syscalls with calls_named instead of defaulting to no_more. Each lists what was reviewed:
@@ -18,29 +18,44 @@ const OS_FACING = {
 			"store::impl-Store::health",
 		],
 		modules: ["compaction", "jobs", "serve", "soak", "store", "upkeep", "zstd"],
-		roots: ["Open::impl-Drop", "address", "given", "main", "open", "or_give_up", "prepare", "run", "sessions"],
+		roots: [
+			"Given::impl-Drop", "Refused::impl-Drop", "impl-Drop-for-Open",
+			"address", "given", "main", "open", "or_give_up", "prepare", "run", "sessions",
+		],
 	},
 };
 // Crates audited to hold unavoidable OS, crypto, compression, or network FFI seams (`ffi/` or `native_ffi/`).
 // Remove a crate once Rattle's stdlib absorbs its seam.
-const WITH_NATIVE_FFI = ["metrics_block", "metrics_server", "metrics_store"];
+// The number of foreign axioms may only shrink. Lower it in the change that removes one.
+const WITH_NATIVE_FFI = {
+	metrics_block: { directory: "ffi" },
+	metrics_server: { directory: "native_ffi", axioms: 13 },
+	metrics_store: { directory: "native_ffi" },
+};
+
+// Rattle also names specializations with an underscore, as in accept4_no_address.
+const FORBIDDEN_SYSCALL = /^(?:execve|execveat|fork|vfork|clone|clone3|ptrace|mount|umount2|setuid|setgid|setresuid|setresgid|unshare|setns|chroot|pivot_root)(?:_|$)/;
 // Shrink-only: drop a crate in the change that makes it pass. Never add one.
 const WITHOUT_NO_MORE_DEFAULT = [];
 const WITH_MODULE_ALLOWANCES = [];
 
-const INPUTS = [
-	"quest.toml",
-	"justfile",
-	"Cargo.toml",
-	"rattle/*/snek.toml",
-	"rattle/*/README.md",
-	"rattle/*/specs/Allows.antt",
-	"rattle/*/mir/cases.txt",
-	"rattle/*/src/**/*.rt",
-	"rattle/*/ffi/**",
-	"rattle/*/native_ffi/**",
-	"tests/*.{mjs,rs}",
-];
+// Axiom filenames come from manifests. Walk the whole tree, including hidden directories, so a new
+// source can't escape the audit by living outside a known directory or behind a symlink.
+function repositoryFiles() {
+	const files = new Map();
+	function visit(p) {
+		const stat = lstatSync(p);
+		if (stat.isDirectory()) {
+			for (const child of readdirSync(p)) visit(path.join(p, child));
+		} else if (stat.isFile()) {
+			files.set(p, readFileSync(p, "utf8"));
+		} else {
+			throw new Error(`${p} must be a regular file or directory`);
+		}
+	}
+	for (const p of globSync(["quest.toml", "justfile", "Cargo.toml", "rattle", "tests/*.{mjs,rs}"])) visit(p);
+	return files;
+}
 
 const parsed = new Map();
 function toml(text) {
@@ -57,7 +72,13 @@ function problems(
 	const found = [];
 	const crates = [...files.keys()].flatMap((p) => /^rattle\/([^/]+)\/snek\.toml$/.exec(p)?.[1] ?? []);
 
-	for (const [list, names] of Object.entries({ osFacing: Object.keys(osFacing), withNativeFfi, withoutNoMoreDefault, withModuleAllowances })) {
+	const lists = {
+		osFacing: Object.keys(osFacing),
+		withNativeFfi: Object.keys(withNativeFfi),
+		withoutNoMoreDefault,
+		withModuleAllowances,
+	};
+	for (const [list, names] of Object.entries(lists)) {
 		for (const name of names) {
 			if (!crates.includes(name)) found.push(`${name} no longer exists. Remove it from ${list} in tests/crates.mjs`);
 		}
@@ -82,7 +103,7 @@ function problems(
 		if (text === undefined) {
 			found.push(`Missing ${p}`);
 		} else if (Object.hasOwn(osFacing, name)) {
-			found.push(...osProblems(files, name, p, allowanceList(text), osFacing[name]));
+			found.push(...osProblems(files, name, p, text, osFacing[name]));
 		} else {
 			found.push(
 				...allowanceProblems(p, text, {
@@ -267,28 +288,50 @@ function ffiProblems(files, crates, withNativeFfi) {
 	const found = [];
 	const actual = new Set();
 	for (const p of files.keys()) {
-		const m = /^rattle\/([^/]+)\/(?:ffi|native_ffi)\//.exec(p);
-		if (m && crates.includes(m[1])) actual.add(m[1]);
+		if (!p.startsWith("rattle/")) continue;
+		const [, name, directory] = p.split("/");
+		if (directory === "ffi" || directory === "native_ffi") actual.add(name);
+		if (/\.(rs|c)$/.test(p) && (!Object.hasOwn(withNativeFfi, name) || directory !== withNativeFfi[name].directory)) {
+			found.push(`${p} is outside a reviewed FFI directory`);
+		}
 	}
 	for (const name of crates) {
-		const { foreign } = toml(files.get(`rattle/${name}/snek.toml`));
-		if (foreign === undefined) continue;
+		const manifest = `rattle/${name}/snek.toml`;
+		const { foreign } = toml(files.get(manifest));
+		const reviewed = withNativeFfi[name];
+		if (foreign === undefined) {
+			if (reviewed?.axioms !== undefined) found.push(`${manifest} no longer needs an axiom ceiling`);
+			continue;
+		}
 		actual.add(name);
 		// Foreign code anywhere else would escape the audit of these folders.
 		for (const source of [foreign.image, ...(foreign.sources ?? [])].filter((source) => source !== undefined)) {
-			if (path.posix.normalize(source) !== source || !new RegExp(`^rattle/${name}/(?:ffi|native_ffi)/`).test(source)) {
-				found.push(`rattle/${name}/snek.toml [foreign] has ${source}, which isn't in ffi or native_ffi of ${name}`);
+			if (!reviewed || path.posix.normalize(source) !== source || !source.startsWith(`rattle/${name}/${reviewed.directory}/`)) {
+				found.push(`${manifest} [foreign] has ${source}, which isn't in the reviewed FFI directory of ${name}`);
 			} else if (!files.has(source) && (source === foreign.image || ![...files.keys()].some((p) => p.startsWith(`${source}/`)))) {
-				found.push(`rattle/${name}/snek.toml [foreign] names missing ${source}`);
+				found.push(`${manifest} [foreign] names missing ${source}`);
 			}
+		}
+		// Unlike image and sources, snek resolves axioms relative to the crate.
+		const { axioms } = foreign;
+		const file = `rattle/${name}/${axioms}`;
+		if (typeof axioms !== "string" || !axioms || path.posix.normalize(file) !== file) {
+			found.push(`${manifest} [foreign].axioms must name a file inside the crate`);
+		} else if (!files.has(file)) {
+			found.push(`${manifest} [foreign].axioms names missing ${file}`);
+		} else {
+			const count = files.get(file).match(/^[ \t]*axiom\b/gm)?.length ?? 0;
+			const ceiling = reviewed?.axioms ?? 0;
+			if (count > ceiling) found.push(`${file} exceeds the reviewed axiom ceiling of ${ceiling} (found ${count})`);
+			if (count < ceiling) found.push(`${file} has ${count} axioms. Lower the ceiling of ${ceiling} in tests/crates.mjs`);
 		}
 	}
 	for (const name of actual) {
-		if (!withNativeFfi.includes(name)) {
+		if (!Object.hasOwn(withNativeFfi, name)) {
 			found.push(`${name} has foreign code. Keep core logic in Rattle or add ${name} to WITH_NATIVE_FFI in tests/crates.mjs`);
 		}
 	}
-	for (const name of withNativeFfi) {
+	for (const name of Object.keys(withNativeFfi)) {
 		if (crates.includes(name) && !actual.has(name)) {
 			found.push(`${name} has no foreign code. Remove it from withNativeFfi in tests/crates.mjs`);
 		}
@@ -300,8 +343,19 @@ function withoutComments(text) {
 	return text.replace(/--.*/g, "");
 }
 
-function allowanceList(text) {
-	return /^allowances\s*=\s*\[([\s\S]*)\]\s*$/m.exec(withoutComments(text))?.[1];
+// Consume the entire list, including separators. Skipping an unknown entry could hide a syscall.
+function allowanceEntries(text) {
+	const list = /(?:^|\n)allowances\s*=\s*\[([\s\S]*)\]\s*$/.exec(withoutComments(text))?.[1].trim();
+	if (list === undefined) return;
+	const entry = /\(\s*"([^"]*)"\s*,\s*(?:(no_more|fallible_allocations|allocations)|calls_named\s*\[\s*("\w+"(?:\s*,\s*"\w+")*)\s*\])\s*\)\s*(?:,\s*|$)/y;
+	const entries = [];
+	while (entry.lastIndex < list.length) {
+		const match = entry.exec(list);
+		if (!match) return;
+		const [, prefix, plain, calls] = match;
+		entries.push({ prefix, allowance: plain ?? "calls_named", calls: calls?.match(/\w+/g) ?? [] });
+	}
+	return entries;
 }
 
 // Each function of a source file, named as Allows.antt does, with where it starts in `code`, which has no comments.
@@ -309,15 +363,18 @@ function functionsOf(code) {
 	const found = [];
 	const impls = [];
 	let depth = 0;
-	for (const match of code.matchAll(/\bimpl\b([^{;]*)\{|\bfn\s+(\w+)|[{}]/g)) {
-		const [text, header, fn] = match;
-		if (header !== undefined) {
+	const item = /\bimpl\b([^{;]*)\{|\bfn\s+(\w+)|((?:#\s*\[[^\]]*\]\s*)+)(?:pub(?:\s*\([^)]*\))?\s+)?(?:struct|enum)\s+(\w+)|[{}]/g;
+	for (const match of code.matchAll(item)) {
+		const [text, header, fn, attributes, type] = match;
+		if (attributes !== undefined) {
+			if (/\[\s*derive\s*\([^)]*\bDrop\b/.test(attributes)) found.push({ name: `${type}::impl-Drop`, start: match.index });
+		} else if (header !== undefined) {
 			const words = header.replace(/<[^<>]*>/g, "").replace(/\bwhere\b[\s\S]*/, "").trim().split(/\s+for\s+/);
 			impls.push({ depth, type: words.at(-1).split("::").at(-1), trait: words.length > 1 ? words[0].split("::").at(-1) : undefined });
 			depth += 1;
 		} else if (fn !== undefined) {
 			const owner = impls.at(-1);
-			const name = !owner ? fn : owner.trait ? `${owner.type}::impl-${owner.trait}` : `impl-${owner.type}::${fn}`;
+			const name = !owner ? fn : owner.trait ? `impl-${owner.trait}-for-${owner.type}` : `impl-${owner.type}::${fn}`;
 			found.push({ name, start: match.index });
 		} else {
 			depth += text === "{" ? 1 : -1;
@@ -329,13 +386,9 @@ function functionsOf(code) {
 
 // A binary can have no default but no_more, as no list allows the start of a thread. So each module needs its own, and each
 // function of the roots is limited or reviewed.
-function osProblems(files, name, p, list, reviewed) {
-	const entry = /\(\s*"([^"]*)"\s*,\s*(?:(no_more|fallible_allocations|allocations)|(calls_named)\s*\[\s*"\w+"(?:\s*,\s*"\w+")*\s*\])\s*\)/g;
-	// Reject anything unexpected, so no other spelling can slip past the checks below.
-	if (list === undefined || !/^(\s*E\s*(,|$))*\s*$/.test(list.replace(entry, "E"))) {
-		return [`${p} must list only no_more, fallible_allocations, allocations and calls_named with names`];
-	}
-	const entries = [...list.matchAll(entry)].map(([, prefix, plain, calls]) => ({ prefix, allowance: plain ?? calls }));
+function osProblems(files, name, p, text, reviewed) {
+	const entries = allowanceEntries(text);
+	if (!entries) return [`${p} must list only no_more, fallible_allocations, allocations and calls_named with names`];
 	const named = new Set(entries.map(({ prefix }) => prefix));
 	const sources = new Map();
 	for (const [source, text] of files) {
@@ -346,6 +399,11 @@ function osProblems(files, name, p, list, reviewed) {
 	const modules = [...sources.keys()].filter((module) => !roots.includes(module));
 
 	const found = entries.some(({ allowance }) => allowance === "calls_named") ? [] : [`${p} must declare calls_named`];
+	for (const { prefix, calls } of entries) {
+		for (const syscall of calls) {
+			if (FORBIDDEN_SYSCALL.test(syscall)) found.push(`${p} must not allow forbidden syscall "${syscall}" for "${prefix}"`);
+		}
+	}
 	for (const module of modules) {
 		const parents = module.split("::").map((_, at, parts) => parts.slice(0, at + 1).join("::"));
 		if (!named.has("") && !parents.some((parent) => named.has(parent))) found.push(`${p} must limit all of "${module}"`);
@@ -394,13 +452,10 @@ function isConfined(sources) {
 }
 
 function allowanceProblems(p, text, { lacksDefault, hasModules }) {
-	const list = allowanceList(text);
-	// Reject anything unexpected, so no other spelling can slip past the checks below.
-	const entry = /\(\s*"([^"]*)"\s*,\s*(no_more|fallible_allocations)\s*\)/g;
-	if (list === undefined || !/^(\s*E\s*(,|$))*\s*$/.test(list.replace(entry, "E"))) {
+	const entries = allowanceEntries(text);
+	if (!entries || entries.some(({ allowance }) => allowance !== "no_more" && allowance !== "fallible_allocations")) {
 		return [`${p} must list only ("name", no_more) and ("name", fallible_allocations)`];
 	}
-	const entries = [...list.matchAll(entry)].map(([, prefix, allowance]) => ({ prefix, allowance }));
 	const defaults = entries.filter(({ prefix }) => prefix === "").map(({ allowance }) => allowance);
 	const isClosed = defaults.length === 1 && defaults[0] === "no_more";
 	if (lacksDefault) {
@@ -432,7 +487,11 @@ function repositoryProblems(files) {
 		if (task.os || task.arch) found.push(`[tests.${key}] must select hosts with platforms, not os or arch`);
 		const platforms = task.platforms ?? repo?.platforms ?? ["linux/aarch64"];
 		const isTagged = task.tags?.includes("x86_64") ?? false;
-		if (platforms.includes("linux/aarch64")) {
+		if (key === "test-sdk") {
+			if (!isTagged || !platforms.includes("linux/aarch64") || !platforms.includes("linux/x86_64")) {
+				found.push("[tests.test-sdk] must run on both Linux queue runners with the x86_64 tag");
+			}
+		} else if (platforms.includes("linux/aarch64")) {
 			if (isTagged) found.push(`[tests.${key}] runs on ARM64 in the queue. Remove its x86_64 tag`);
 		} else if (!isTagged || !platforms.includes("linux/x86_64")) {
 			found.push(`[tests.${key}] must run on linux/aarch64, or on linux/x86_64 with the x86_64 tag, to gate the queue`);
@@ -460,8 +519,8 @@ function repositoryProblems(files) {
 
 function selfTest() {
 	const lists = {
-		osFacing: { metrics_os: { allocations: ["a::key"], modules: ["b"], roots: ["Open::impl-Drop", "main"] } },
-		withNativeFfi: ["metrics_pure", "metrics_os"],
+		osFacing: { metrics_os: { allocations: ["a::key"], modules: ["b"], roots: ["impl-Drop-for-Open", "main"] } },
+		withNativeFfi: { metrics_pure: { directory: "ffi" }, metrics_os: { directory: "native_ffi", axioms: 1 } },
 		withoutNoMoreDefault: ["metrics_open"],
 		withModuleAllowances: ["metrics_mods"],
 	};
@@ -471,7 +530,7 @@ function selfTest() {
 		metrics_open: 'allowances = [("", fallible_allocations)]\n',
 		metrics_mods: allows('("", no_more),\n("a", fallible_allocations)'),
 		metrics_os: allows(
-			'("a", no_more),\n("a::confine", calls_named [ "landlock_restrict_self", "close" ]),\n("a::key", allocations),\n("b", calls_named ["read"]),\n("add", fallible_allocations),\n("start", no_more)',
+			'("a", no_more),\n("a::confine", calls_named [ "landlock_restrict_self", "close" ]),\n("a::key", allocations),\n("b", calls_named ["read"]),\n("add", fallible_allocations),\n("start", no_more),\n("Owned::impl-Drop", fallible_allocations)',
 		),
 	};
 	const valid = new Map([
@@ -510,12 +569,14 @@ function selfTest() {
 	const pure = "rattle/metrics_pure";
 	const os = "rattle/metrics_os";
 	valid.set(`${pure}/snek.toml`, 'deps = ["metrics_open"]\n[rs]\ninterpreted = ["metrics_pure::cases::golden"]\n');
-	valid.set(`${os}/snek.toml`, `[foreign]\nimage = "${os}/native_ffi/image.sh"\nsources = ["${os}/native_ffi/seam.c", "${os}/native_ffi/deps"]\n`);
+	valid.set(`${os}/snek.toml`, `[foreign]\naxioms = "review/verdict.axioms"\nimage = "${os}/native_ffi/image.sh"\nsources = ["${os}/native_ffi/seam.c", "${os}/native_ffi/deps"]\n`);
+	const verdict = `${os}/review/verdict.axioms`;
+	valid.set(verdict, "axiom metrics_os::foreign::read, of the symbol `read`\n  // axiom explanation\n");
 	for (const source of ["image.sh", "seam.c", "deps/a.c"]) valid.set(`${os}/native_ffi/${source}`, "");
 	valid.delete(`${os}/src/lib.rt`);
 	valid.set(
 		`${os}/src/main.rt`,
-		"#![never_panics]\nmod a;\nmod b;\nstruct Open { a: u8 }\nimpl Drop for Open { fn drop(&mut self); }\nfn add() { if true {} }\nfn main() { start(); }\nfn start() { a::confine(); }\n",
+		"#![never_panics]\nmod a;\nmod b;\n#[derive(Clone, Drop)]\npub struct Owned {}\nstruct Open { a: u8 }\nimpl Drop for Open { fn drop(&mut self); }\nfn add() { if true {} }\nfn main() { start(); }\nfn start() { a::confine(); }\n",
 	);
 	valid.set(`${os}/src/a.rt`, "pub fn confine() { linux::landlock_restrict_self(0, 0); }\nfn key() {}\n");
 	valid.set(`${os}/src/b/mod.rt`, "");
@@ -551,6 +612,7 @@ function selfTest() {
 		[editTask("test-pure", 'tags = ["crate"]', 'tags = ["crate"]\nplatforms = ["linux/x86_64"]'), "[tests.test-pure] must run on linux/aarch64"],
 		[(files) => files.set("quest.toml", `[repo]\nplatforms = ["linux/x86_64"]\n${files.get("quest.toml")}`), ...["pure", "open", "mods"].map((name) => `[tests.test-${name}] must run on linux/aarch64`)],
 		[editTask("test-pure", 'tags = ["crate"]', 'tags = ["crate"]\nos = ["linux"]\narch = ["x86_64"]'), "must select hosts with platforms"],
+		[append("quest.toml", '[tests.test-sdk]\ntier = "gate"\npaths = ["flake.lock"]\n'), "must run on both Linux queue runners"],
 		[editTask("test-os", '"crate","x86_64"', '"crate"'), "[tests.test-os] must run on linux/aarch64"],
 		[editTask("test-os", 'platforms = ["linux/x86_64"]', 'platforms = ["macos/aarch64"]'), "[tests.test-os] must run on linux/aarch64"],
 		[editTask("test-os", 'platforms = ["linux/x86_64"]', ""), "[tests.test-os] runs on ARM64 in the queue"],
@@ -559,11 +621,20 @@ function selfTest() {
 			"Missing rattle/metrics_gone/snek.toml",
 			"paths must include rattle/metrics_gone/**",
 		],
-		[append(`${pure}/specs/Allows.antt`, "alias = unrestricted\n"), "must not use unrestricted"],
+		[append(`${pure}/specs/Allows.antt`, "alias = unrestricted\n"), "must not use unrestricted", "must list only"],
 		[edit(`${os}/specs/Allows.antt`, "\n]\n", ', ("c", unrestricted)\n]\n'), "must not use unrestricted", "must list only"],
 		[edit("rattle/metrics_open/specs/Allows.antt", "allowances", "from M use unrestricted\nallowances"), "must not use unrestricted"],
+		[edit(`${os}/specs/Allows.antt`, "\n]\n", ", E\n]\n"), "must list only"],
+		[append(`${os}/specs/Allows.antt`, "  ++ more_calls\n"), "must list only"],
 		[edit(`${os}/specs/Allows.antt`, '["read"]', '["read"])'), "must list only"],
 		[edit(`${os}/specs/Allows.antt`, '"read"', '"*"'), "must list only"],
+		...[
+			"execve", "execveat", "fork", "vfork", "clone", "clone3", "clone_thread", "ptrace", "mount", "umount2",
+			"setuid", "setgid", "setresuid", "setresgid", "unshare", "setns", "chroot", "pivot_root", "pivot_root_at",
+		].map((name) => [
+			edit(`${os}/specs/Allows.antt`, '"read"', `"read", -- comment\n "${name}", "close"`),
+			`forbidden syscall "${name}" for "b"`,
+		]),
 		[edit(`${os}/specs/Allows.antt`, 'calls_named ["read"]', "calls_named []"), "must list only"],
 		[edit(`${os}/specs/Allows.antt`, 'calls_named ["read"]', "may_call"), "must list only"],
 		[
@@ -582,6 +653,10 @@ function selfTest() {
 		[edit(`${os}/specs/Allows.antt`, '("b", calls_named ["read"])', '("b", no_more)'), 'need "b" any more'],
 		[edit(`${os}/specs/Allows.antt`, '"a::confine", calls_named [ "landlock_restrict_self", "close" ]', '"a::confine", allocations'), 'must not let "a::confine" abort'],
 		[edit(`${os}/specs/Allows.antt`, '("a::key", allocations)', '("a::key", fallible_allocations)'), 'need "a::key" any more'],
+		[append(`${os}/src/main.rt`, "impl Drop for Handle { fn drop(&mut self); }\n"), 'must limit "impl-Drop-for-Handle"'],
+		[append(`${os}/src/main.rt`, "impl core::fmt::Debug for Thing { fn fmt() {} }\n"), 'must limit "impl-Debug-for-Thing"'],
+		[edit(`${os}/specs/Allows.antt`, "Owned::impl-Drop", "impl-Drop-for-Owned"), 'must limit "Owned::impl-Drop"'],
+		[append(`${os}/src/main.rt`, "#[derive(Drop)]\n#[repr(u8)]\npub(crate) enum Other { A }\n"), 'must limit "Other::impl-Drop"'],
 		[append(`${os}/src/main.rt`, "fn more() {}\n"), 'must limit "more"'],
 		[append(`${os}/src/main.rt`, "impl<T> Wide<T> { fn more() {} }\nfn add() {}\n"), 'must limit "impl-Wide::more"'],
 		[edit(`${os}/specs/Allows.antt`, '("add", fallible_allocations)', '("add", fallible_allocations), ("main", no_more)'), 'need "main" any more'],
@@ -615,7 +690,7 @@ function selfTest() {
 			"Missing rattle/metrics_os/src/lib.rt",
 			"Missing rattle/metrics_os/src/main.rt",
 			'need "main" any more',
-			'need "Open::impl-Drop" any more',
+			'need "impl-Drop-for-Open" any more',
 		],
 		[remove(`${pure}/README.md`), "must have a <!-- proven --> table"],
 		[edit(`${pure}/README.md`, "<!-- /proven -->", ""), "must have a <!-- proven --> table"],
@@ -634,11 +709,22 @@ function selfTest() {
 		[append(`${pure}/src/table.rt`, "fn g(t: &T) { for _ in &t.map {} }\n"), 'iterates over BTreeMap/BTreeSet "map"'],
 		[append(`${pure}/src/table.rt`, "fn g(m: &mut BTreeMap<u64, u64>) { m.retain(|_, _| true); }\n"), 'calls "m.retain"'],
 		[append(`${pure}/src/table.rt`, "fn g(m: &mut BTreeMap<u64, u64>) { BTreeMap::iter(m); }\n"), "uses BTreeMap/BTreeSet::iter"],
-		[append("rattle/metrics_open/native_ffi/disk.rs", ""), "metrics_open has foreign code"],
+		[append("rattle/metrics_open/native_ffi/disk.rs", ""), "metrics_open has foreign code", "outside a reviewed FFI directory"],
 		[remove(`${pure}/ffi/zstd.rs`), "metrics_pure has no foreign code"],
-		[append("rattle/metrics_open/snek.toml", "[foreign]\nstack = 1\n"), "metrics_open has foreign code"],
-		[edit(`${os}/snek.toml`, "native_ffi/seam.c", "src/seam.c"), "isn't in ffi or native_ffi"],
-		[edit(`${os}/snek.toml`, "native_ffi/seam.c", "native_ffi/../seam.c"), "isn't in ffi or native_ffi"],
+		[append("rattle/metrics_open/snek.toml", "[foreign]\nstack = 1\n"), "metrics_open has foreign code", "must name a file inside the crate"],
+		[append(`${pure}/src/stray.rs`, ""), "stray.rs is outside a reviewed FFI directory"],
+		[append(`${os}/.hidden/ffi/stray.c`, ""), "stray.c is outside a reviewed FFI directory"],
+		[append(`${os}/ffi/other.rs`, ""), "other.rs is outside a reviewed FFI directory"],
+		[append("rattle/stray.c", ""), "stray.c is outside a reviewed FFI directory"],
+		[edit(`${os}/snek.toml`, '[foreign]', '[retired]'), "no longer needs an axiom ceiling"],
+		[remove(verdict), `[foreign].axioms names missing ${verdict}`],
+		[edit(`${os}/snek.toml`, "review/verdict.axioms", "../metrics_pure/ffi/zstd.rs"), "must name a file inside the crate"],
+		[edit(`${os}/snek.toml`, "review/verdict.axioms", "/tmp/outside"), "must name a file inside the crate"],
+		[append(verdict, "  axiom metrics_os::foreign::extra\n"), "exceeds the reviewed axiom ceiling of 1 (found 2)"],
+		[edit(verdict, "axiom metrics_os", "// axiom metrics_os"), "0 axioms. Lower the ceiling of 1"],
+		[(_, lists) => delete lists.withNativeFfi.metrics_os.axioms, "exceeds the reviewed axiom ceiling of 0 (found 1)"],
+		[edit(`${os}/snek.toml`, "native_ffi/seam.c", "src/seam.c"), "isn't in the reviewed FFI directory"],
+		[edit(`${os}/snek.toml`, "native_ffi/seam.c", "native_ffi/../seam.c"), "isn't in the reviewed FFI directory"],
 		[remove(`${os}/native_ffi/image.sh`), "names missing rattle/metrics_os/native_ffi/image.sh"],
 		[remove(`${os}/native_ffi/deps/a.c`), "names missing rattle/metrics_os/native_ffi/deps"],
 		[append("Cargo.toml", ""), "Remove the root Cargo.toml"],
@@ -650,7 +736,7 @@ function selfTest() {
 		[append("justfile", "tool:\n    #!/usr/bin/env -S nix shell nixpkgs#tool\n"), "must not run nix build"],
 		...Object.keys(lists).map((list) => [
 			(_, lists) => {
-				if (list === "osFacing") lists.osFacing.metrics_gone = {};
+				if (list === "osFacing" || list === "withNativeFfi") lists[list].metrics_gone = {};
 				else lists[list].push("metrics_gone");
 			},
 			`metrics_gone no longer exists. Remove it from ${list}`,
@@ -674,13 +760,8 @@ function selfTest() {
 if (process.argv[2] === "--self-test") {
 	selfTest();
 } else {
-	const files = new Map(
-		globSync(INPUTS)
-			.filter((p) => statSync(p).isFile())
-			.map((p) => [p, readFileSync(p, "utf8")]),
-	);
 	const found = problems(
-		files,
+		repositoryFiles(),
 		{
 			osFacing: OS_FACING,
 			withNativeFfi: WITH_NATIVE_FFI,

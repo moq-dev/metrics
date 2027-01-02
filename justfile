@@ -42,7 +42,18 @@ test-crate crate test_base mode="":
         MOQ_METRICS_BIN="$out/moq-metrics" node "tests/$base.mjs"
         exit 0
     fi
-    snek fetch "$crate"
+    mode=${3:-}
+    if [[ $crate == metrics_sdk ]]; then
+        # Quest fetches MIR in setup. Keep even the Rust/WASM parity files private to this run.
+        export SNEK_NO_DOWNLOAD=1
+        mode=${mode:---include-tests}
+        mkdir -p "$out"
+        out=$(mktemp -d "$out/run.XXXXXXXX")
+        trap 'rm -rf "$out"' EXIT
+        export TMPDIR="$PWD/$out"
+    else
+        snek fetch "$crate"
+    fi
     # snek replaces its entire output directory. Keep rustc artifacts outside it.
     snek rs emit "$crate" --out "$out/rs/src"
     rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$out/rs/src/lib.rs" --out-dir "$out/rs"
@@ -67,24 +78,26 @@ test-crate crate test_base mode="":
     rm -f "$out/parity.bin"
     "$out/rs/test"
     if [[ ${3:-} == --native-only ]]; then exit 0; fi
-    snek js --size --out "$out/wasm32" ${3:+"$3"} "$crate"
-    node "tests/$base.mjs"
+    snek js --size --out "$out/wasm32" ${mode:+"$mode"} "$crate"
+    node "tests/$base.mjs" "${out#.tmp/crates/}"
     if [[ "$crate" == metrics_sdk ]]; then
-        # What ships has no cases to replay, so a suite that replays some tests another build.
-        package="$out/wasm32"
-        if [[ ${3:-} == --include-tests ]]; then
-            package="$out/package"
-            snek js --size --out "$package" "$crate"
-        fi
-        if ! diff -r js/metrics/generated "$package"; then
+        # The shipped package has no test exports. Recreate its layout for the SDK's relative fixture imports.
+        sdk="$out/js/metrics"
+        mkdir -p "$sdk" "$out/tests/fixtures"
+        snek js --size --out "$sdk/generated" "$crate"
+        if ! diff -r js/metrics/generated "$sdk/generated"; then
             echo "js/metrics/generated is stale. Run just generate-sdk and commit it" >&2
             exit 1
         fi
-        npm ci --ignore-scripts --prefix js/metrics
-        rm -rf js/metrics/dist
-        tsc -p js/metrics/tsconfig.build.json
-        tsc -p js/metrics/tsconfig.contract.json
-        node js/metrics/test/metrics.mjs
+        cp -R js/metrics/{package.json,tsconfig*.json,src,test} "$sdk/"
+        cp tests/fixtures/{metrics_sdk_batch,metrics_serve_timed_group}.hex "$out/tests/fixtures/"
+        ln -s "$METRICS_SDK_NODE_MODULES" "$sdk/node_modules"
+        (
+            cd "$sdk"
+            node_modules/.bin/tsc -p tsconfig.build.json
+            node_modules/.bin/tsc -p tsconfig.contract.json
+            node test/metrics.mjs
+        )
     fi
 
 # Replace the committed browser build of metrics_sdk, which test-crate compares with a new one.
@@ -131,7 +144,7 @@ bench-block:
     snek fetch metrics_block
     snek rs emit metrics_block --out "$out/src"
     rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_block "$out/src/lib.rs" --out-dir "$out"
-    rustc --edition=2024 -C opt-level=3 rattle/metrics_block/bench/block.rs --extern "metrics_block=$out/libmetrics_block.rlib" -o "$out/bench"
+    rustc --edition=2024 -C opt-level=3 tests/bench/block.rs --extern "metrics_block=$out/libmetrics_block.rlib" -o "$out/bench"
     "$out/bench"
 
 # Measure what a sample and a tick cost with 10,000 series and 20 live views.
@@ -142,5 +155,5 @@ bench-live:
     snek fetch metrics_live
     snek rs emit metrics_live --out "$out/src"
     rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_live "$out/src/lib.rs" --out-dir "$out"
-    rustc --edition=2024 -C opt-level=3 rattle/metrics_live/bench/live.rs --extern "metrics_live=$out/libmetrics_live.rlib" -o "$out/bench"
+    rustc --edition=2024 -C opt-level=3 tests/bench/live.rs --extern "metrics_live=$out/libmetrics_live.rlib" -o "$out/bench"
     "$out/bench"

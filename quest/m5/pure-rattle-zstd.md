@@ -19,7 +19,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
   - Delete `rattle/metrics_block/ffi/zstd.rs` and remove `"metrics_block"` from `WITH_NATIVE_FFI` in `tests/crates.mjs`.
   - Remove `metrics_zstd_bound`, `metrics_zstd_compress`, `metrics_zstd_decompress`, and `#include <zstd.h>` from `rattle/metrics_server/native_ffi/seam.c`, `rattle/metrics_server/src/foreign.rt`, `rattle/metrics_server/metrics_server.verdict.axioms`, and the `-lzstd` / `zstd.dev` flags from `flake.nix` (`imageCc` and `pkgs.zstd`).
   - If `kixel-ai/rattle#244` (`LANDLOCK_CREATE_RULESET_VERSION`) has also landed in the pinned Rattle toolchain, drop the Landlock version probe helper from `seam.c` in the same cleanup.
-  - Update `tests/metrics_block.mjs` to exercise pure-WASM Zstd block round-trips directly without `node:zlib`, and update any still-present Rust callers (`tests/metrics_block.rs`, `tests/metrics_store/world.rs`, `rattle/metrics_block/bench/block.rs` if this quest lands before their `m5` native-Rattle rewrites) to call the pure-Rattle `metrics_block` Zstd API instead of `ffi/zstd.rs`.
+  - Update `tests/metrics_block.mjs` to exercise pure-WASM Zstd block round-trips directly without `node:zlib`, and update any still-present Rust callers (`tests/metrics_block.rs`, `tests/metrics_store/world.rs`, `tests/bench/block.rs` if this quest lands before their `m5` native-Rattle rewrites) to call the pure-Rattle `metrics_block` Zstd API instead of `ffi/zstd.rs`.
 - **Verification:**
   - Verify bit-exact wire compatibility with reference `libzstd` frames (existing golden fixtures and hostile/corrupt/oversized/unknown-size zstd frames).
   - Run `just bench-block` and `just soak` before and after to record compression ratio and scan throughput honestly.

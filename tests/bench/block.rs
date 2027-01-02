@@ -4,7 +4,7 @@ use metrics_block::*;
 use std::hint::black_box;
 use std::time::Instant;
 
-#[path = "../ffi/zstd.rs"]
+#[path = "../../rattle/metrics_block/ffi/zstd.rs"]
 mod zstd;
 
 const START: u64 = 1_700_000_000_000;

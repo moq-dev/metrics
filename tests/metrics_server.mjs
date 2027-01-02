@@ -16,11 +16,13 @@ import { dashboard, encodeFrames, lossMarks, wideHistogram } from "./metrics_ser
 import { storage } from "./metrics_server/storage.mjs";
 
 import { isolation } from "./metrics_server/isolation.mjs";
+import { remoteWrite } from "./metrics_server/remote-write.mjs";
 
 before(prepare);
 after(clean);
 describe("storage", storage);
 describe("admission", isolation);
+describe("remote write", { concurrency: true }, remoteWrite);
 
 const QUICK = ["--flush-ms", "1000", "--hot-ms", "120000", "--compact-every-ms", "700"];
 
@@ -111,7 +113,7 @@ describe("moq-metrics", { concurrency: true }, () => {
 			["POST", "/v1/metrics", { token: "reader", body: "x" }, 403],
 			["GET", "/health", { token: "reader" }, 403],
 			["POST", "/v1/query", { token: "writer", body: own }, 403],
-			["POST", "/api/v1/write", { token: "writer", body: "x" }, 501],
+			["POST", "/api/v1/write", { token: "writer", body: "x" }, 415],
 			["POST", "/v1/query", { token: "lost", body: own }, 403],
 			["GET", "/health", { token: "operator" }, 200],
 			["POST", "/v1/query", { client: "relay", body: other }, 200],

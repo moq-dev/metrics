@@ -12,9 +12,10 @@ HTTP/1.1. The native query API uses JSON both ways. Its errors are `{"error": "<
 | `POST /v1/ingest` | `push` | Native `metrics_wire` v4 frames, optionally bounded `zstd` |
 | `GET` or `POST` on [Prometheus read endpoints](../metrics_server/README.md#prometheus-reads) | `subscribe` | URL or form parameters, Prometheus JSON responses |
 | `GET /health` | role `system` | The state of the server and its counts |
-| `POST /api/v1/write`, `/api/v1/import/prometheus`, `/v1/metrics` | `push` | Nothing is here yet, so the answer is 501 |
+| `POST /api/v1/write` | `push` | [Prometheus Remote Write 2.0](../metrics_server/README.md#prometheus-remote-write-20), Snappy or native zstd |
+| `POST /api/v1/import/prometheus`, `/v1/metrics` | `push` | Nothing is here yet, so the answer is 501 |
 
-Whatever two readers of HTTP could take for different requests is refused: bodies in chunks, two lengths, two hosts, two credentials, or names with odd characters. A request has at most 16 KiB before its body, with the empty line, 128 KiB for query bodies, and 1 MiB for a native ingest frame.
+Whatever two readers of HTTP could take for different requests is refused: bodies in chunks, two lengths, two hosts, two credentials, or names with odd characters. A request has at most 16 KiB before its body, with the empty line, 128 KiB for query bodies, 1 MiB for a native ingest frame and 8 MiB for Remote Write.
 
 ### A question
 
@@ -104,7 +105,9 @@ Every 10 seconds the numbers of `/health` go into the same store as `server.*` a
 | While the clock is in doubt nothing is admitted, and `resume` needs agreement with the old clock or a candidate after at least three readings with retention frozen. | **Proven** for `admit`, `prepare`, `observe`, `is_steady` and `resume`. That all is stored before is **tested**. |
 | Retention requires an open gate and an unfrozen clock. | **Proven** for `retention_time`. The latch stays set across `observe` and `resume`. A two-year wall step and a confirmed two-year pause are **tested** against stored blocks. |
 | Default Landlock policy always handles both TCP rights. | **Proven** for `landlock`. ABI masks and opt-in are **tested** for versions 0–7. |
-| A request never has more bytes than came, and whoever waits for the rest of one has less than 1 MiB plus 16 KiB of it. | **Proven** for `parse`. |
+| A successful raw Snappy decode returns at most the caller’s byte limit. | **Proven** by the `bounded` contract on [decode](src/snappy.rt). |
+| Snappy byte accuracy, peak allocation, truncation and allocation refusal. | **Tested** with a [libsnappy capture and mutations](../../tests/metrics_server_core/snappy.rs). |
+| A request never has more bytes than came, and whoever waits for the rest of one has less than 8 MiB plus 16 KiB of it. | **Proven** for `parse`. |
 | Answers are those of a plain list of all samples, over blocks and the window, for each rate, aggregate, grouping and `topk`. | **Tested** in Rust with random samples. No theorem says it. |
 | A folded group never merges with one that a peer named `__other__`. | **Tested**. |
 | If samples were shed, the answer has `cardinality_shed` at the scope that lost them, and isn't exact. | **Tested**. |
@@ -117,7 +120,7 @@ Every 10 seconds the numbers of `/health` go into the same store as `server.*` a
 | Rust and wasm32 decide and answer the same. | **Tested** in [Node.js](../../tests/metrics_server_core.mjs), which repeats whole conversations and hostile input. |
 <!-- /proven -->
 
-The simulator checks Prometheus authorization and parameters, then returns 501 for a valid request. Only the native server links the PromQL evaluator.
+The simulator accepts Snappy Remote Write. For Prometheus reads it checks authorization and parameters, then returns 501 for a valid request. Only the native server links the PromQL evaluator.
 
 The proof ends at MIR. `mir2rs`, `snek js` and `rustc` are tested, not proven.
 

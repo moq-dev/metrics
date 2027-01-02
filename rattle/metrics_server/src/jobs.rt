@@ -6,7 +6,7 @@ use metrics_server_core::auth::ReadAuthority;
 use metrics_server_core::admission::Admission;
 use metrics_core::{Grant, PrincipalRole};
 use metrics_query::QueryError;
-use metrics_server_core::http::{Encoding, MAX_BODY, Response, failure};
+use metrics_server_core::http::{Encoding, Format, MAX_BODY, Response, failure};
 use metrics_server_core::text::MAX_ANSWER;
 use metrics_server_core::prom::Parameters;
 use metrics_live::order::Order;
@@ -36,14 +36,14 @@ pub struct Peer { pub worker: usize, pub at: usize, pub session: u64 }
 pub enum Work<'a> {
     Upload(&'a str, usize),
     Query { authority: ReadAuthority, params: Option<Parameters>, deadline: u64, body: &'a [u8] },
-    Ingest { grant: Grant, role: PrincipalRole, encoding: Encoding, principal_id: u64, emitter: Option<&'a str>, content_type: Option<&'a str>, upload: u64, body: &'a [u8] },
+    Ingest { grant: Grant, role: PrincipalRole, encoding: Encoding, principal_id: u64, emitter: Option<&'a str>, format: Format, upload: u64, body: &'a [u8] },
 }
 
 #[derive(Copy, Clone, Drop)]
 pub enum Reservation { Upload(u64), Job(u64) }
 
 #[derive(Drop)]
-enum Kind { Query(ReadAuthority), Ingest { grant: Grant, role: PrincipalRole, encoding: Encoding, content_type: Option<String>, emitter: Option<String>, principal_id: u64 } }
+enum Kind { Query(ReadAuthority), Ingest { grant: Grant, role: PrincipalRole, encoding: Encoding, format: Format, emitter: Option<String>, principal_id: u64 } }
 
 #[derive(Drop)]
 struct Job { ticket: u64, upload: u64, peer: Peer, revision: u64, params: Option<Parameters>, deadline: u64, body: Vec<u8>, kind: Kind }
@@ -105,18 +105,13 @@ impl Pool {
                 return ticket.ok_or(NO_MEMORY);
             }
             Work::Query { authority, params, deadline, body } => (Kind::Query(authority), 0, params, deadline, body),
-            Work::Ingest { grant, role, encoding, principal_id, emitter, content_type, upload, body } => {
-                let content_type = if let Some(value) = content_type {
-                    let mut copy = String::new();
-                    copy.try_push_str(value).map_err(|_| NO_MEMORY)?;
-                    Some(copy)
-                } else { None };
+            Work::Ingest { grant, role, encoding, principal_id, emitter, format, upload, body } => {
                 let emitter = if let Some(value) = emitter {
                     let mut copy = String::new();
                     copy.try_push_str(value).map_err(|_| NO_MEMORY)?;
                     Some(copy)
                 } else { None };
-                (Kind::Ingest { grant, role, encoding, content_type, emitter, principal_id }, upload, None, u64::MAX, body)
+                (Kind::Ingest { grant, role, encoding, format, emitter, principal_id }, upload, None, u64::MAX, body)
             }
         };
         let mut bytes = Vec::new();
@@ -219,8 +214,8 @@ pub fn run(shared: &Shared, pool: &Pool) -> Result<(), Errno> {
                 Err(Fault::Query(error)) => Response::refused(error, prom),
                 Err(fault) => { shared.store.note(fault); failure(prom, 503, "store_unavailable") }
             },
-            Kind::Ingest { grant, role, encoding, content_type, emitter, principal_id } => {
-                let result = crate::serve::ingest(shared, body.as_slice(), encoding, content_type.as_deref(), emitter.as_deref(), grant, role, principal_id, shared.store.health().0.now_ms);
+            Kind::Ingest { grant, role, encoding, format, emitter, principal_id } => {
+                let result = crate::serve::ingest(shared, body.as_slice(), encoding, format, emitter.as_deref(), grant, role, principal_id, shared.store.health().0.now_ms);
                 match result {
                     Ok(response) if current(shared, revision) => Ok(response),
                     Ok(_) => Response::error(503, "credentials_changed"),

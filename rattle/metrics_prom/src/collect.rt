@@ -90,6 +90,8 @@ pub struct Decoded {
     quality: Vec<ScopeQuality>,
     drops: DropCounts,
     starts_discarded: u64,
+    histograms: u64,
+    exemplars: u64,
 }
 
 impl Decoded {
@@ -97,6 +99,9 @@ impl Decoded {
     pub fn into_batches(self) -> Vec<Batch> { self.batches }
     pub fn batch_count(&self) -> u32 { count(self.batches.len()) }
     pub fn batch(&self, index: u32) -> Option<&Batch> { self.batches.get(index as usize) }
+    /// Remote Write counts native histogram messages separately, including their stale markers.
+    pub fn histograms(&self) -> u64 { self.histograms }
+    pub fn exemplars(&self) -> u64 { self.exemplars }
     pub fn drops(&self) -> DropCounts { self.drops }
     /// Samples that were kept as of an unknown start, since the one that was sent is later than the sample or no time.
     pub fn starts_discarded(&self) -> u64 { self.starts_discarded }
@@ -134,7 +139,7 @@ pub(crate) struct Collector<'a> {
 
 impl<'a> Collector<'a> {
     pub(crate) fn new(context: &'a Context<'a>) -> Collector<'a> {
-        let out = Decoded { batches: Vec::new(), quality: Vec::new(), drops: DropCounts::none(), starts_discarded: 0 };
+        let out = Decoded { batches: Vec::new(), quality: Vec::new(), drops: DropCounts::none(), starts_discarded: 0, histograms: 0, exemplars: 0 };
         Collector { context, out, bytes: 0, samples: 0, strings: 0, referred: 0, incomplete: 0 }
     }
 
@@ -158,6 +163,9 @@ impl<'a> Collector<'a> {
     pub(crate) fn authorize<'s>(&self, series: &Series<'_>, last: &'s mut Option<Scope>) -> Result<&'s Scope, PromError> {
         series.authorized(self.context.grant, self.context.role, self.context.scope, last)
     }
+
+    pub(crate) fn histogram(&mut self) { self.out.histograms = self.out.histograms.saturating_add(1); }
+    pub(crate) fn exemplar(&mut self) { self.out.exemplars = self.out.exemplars.saturating_add(1); }
 
     pub(crate) fn discard_start(&mut self) { self.out.starts_discarded = self.out.starts_discarded.saturating_add(1); }
 

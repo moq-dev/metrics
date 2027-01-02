@@ -1,0 +1,271 @@
+// Exercise the authenticated writer over TLS. All protobuf field numbers here
+// are from io.prometheus.write.v2, independently of the server's decoder.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { test } from "node:test";
+import { connect } from "node:tls";
+import { zstdCompressSync } from "node:zlib";
+import { answer, call, fresh, health, read, start, stop } from "./host.mjs";
+
+const path = "/api/v1/write";
+const media = "application/x-protobuf;proto=io.prometheus.write.v2.Request";
+const version = "x-prometheus-remote-write-version";
+const headers = { "content-type": media, "content-encoding": "snappy", [version]: "2.0.0" };
+const send = (server, body, extra = {}, token = "writer") => call(server, "POST", path, { token, body, headers: { ...headers, ...extra } });
+const write = (server, data, token) => send(server, zstdCompressSync(data), { "content-encoding": "zstd" }, token);
+const capture = (name) => Buffer.from(readFileSync(new URL(`../metrics_prom/${name}.hex`, import.meta.url), "utf8").trim(), "hex");
+
+function written(reply, status, samples, histograms = 0) {
+	assert.equal(reply.status, status, reply.text);
+	for (const [what, n] of Object.entries({ samples, histograms, exemplars: 0 })) {
+		assert.equal(reply.headers[`x-prometheus-remote-write-${what}-written`], String(n), reply.text);
+	}
+	if (status === 204) assert.equal(reply.text, "");
+}
+
+function varint(n) {
+	const bytes = [];
+	for (; n >= 128; n = Math.floor(n / 128)) bytes.push(128 + n % 128);
+	return [...bytes, n];
+}
+const bytes = (field, data) => [field * 8 + 2, ...varint(data.length), ...data];
+const number = (field, n) => [field * 8, ...varint(n)];
+const fixed = (value) => {
+	const data = Buffer.alloc(8);
+	if (typeof value === "bigint") data.writeBigUInt64LE(value);
+	else data.writeDoubleLE(value);
+	return [9, ...data];
+};
+function request(...series) {
+	const names = ["", "__name__", "moq_scope"];
+	const records = series.flatMap(({ name, scope, points, kind = 2, exemplars = false }) => {
+		const labels = [1, names.push(name) - 1];
+		if (scope) labels.push(2, names.push(scope) - 1);
+		const data = points.flatMap(([time, value, start]) => kind === 3
+			? bytes(3, [...number(1, value), ...number(6, value), ...number(15, time)])
+			: bytes(2, [...fixed(value), ...number(2, time), ...number(3, start ?? 0)]));
+		return bytes(5, [...bytes(1, labels), ...data, ...bytes(5, number(1, kind)), ...exemplars ? bytes(4, []) : []]);
+	});
+	return Buffer.from([...names.flatMap((s) => bytes(4, Buffer.from(s))), ...records]);
+}
+
+// Inspect only trusted output from the pinned Prometheus, before forwarding it.
+function inspect(block) {
+	let at = 0;
+	const read = () => {
+		let n = 0;
+		for (let weight = 1; ; weight *= 128) {
+			const byte = block.readUInt8(at++);
+			n += weight * (byte & 127);
+			if (byte < 128) return n;
+		}
+	};
+	const size = read();
+	const out = [];
+	while (at < block.length) {
+		const tag = block[at++];
+		let n = tag >> 2;
+		if (!(tag & 3)) {
+			if (n >= 60) {
+				const width = n - 59;
+				n = block.readUIntLE(at, width);
+				at += width;
+			}
+			out.push(...block.subarray(at, at + n + 1));
+			at += n + 1;
+		} else {
+			const width = [0, 1, 2, 4][tag & 3];
+			const offset = block.readUIntLE(at, width) + (width === 1 ? (tag & 224) << 3 : 0);
+			at += width;
+			for (let i = width === 1 ? (n & 7) + 4 : n + 1; i; i--) out.push(out.at(-offset));
+		}
+	}
+	assert.equal(out.length, size);
+	return Buffer.from(out);
+}
+
+async function listen(server) {
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	return `127.0.0.1:${server.address().port}`;
+}
+
+// A single OpenMetrics counter, with a start that is observable separately
+// from the scrape time. The receiver forwards the actual remote-write body.
+async function prometheus() {
+	const server = await start("serve", fresh("live"));
+	const created = Math.floor((await health(server)).now_ms / 1000) - 10;
+	const target = createServer((_, res) => {
+		res.setHeader("Content-Type", "application/openmetrics-text;version=1.0.0;charset=utf-8");
+		res.end(`# TYPE demo counter\ndemo_total 42\ndemo_created ${created}\n# EOF\n`);
+	});
+	const address = await listen(target);
+	const { promise, resolve, reject } = Promise.withResolvers();
+	const receiver = createServer(async (req, res) => {
+		try {
+			const chunks = [];
+			for await (const part of req) chunks.push(part);
+			const block = Buffer.concat(chunks);
+			assert.equal(req.url, path);
+			assert.equal(req.method, "POST");
+			assert.equal(req.headers[version], "2.0.0");
+			assert.equal(req.headers["content-type"], media);
+			assert.equal(req.headers["content-encoding"], "snappy");
+			assert.equal(req.headers.authorization, "Bearer writer");
+			const data = inspect(block);
+			assert.ok(data.includes(Buffer.from("demo_total")));
+			assert.ok(data.includes(Buffer.from(number(3, created * 1000))), "counter start");
+			assert.ok(data.includes(Buffer.from(bytes(5, number(1, 1)))), "counter metadata");
+			const reply = await call(server, req.method, req.url, { body: block, headers: req.headers });
+			written(reply, 204, 1);
+			res.writeHead(reply.status, reply.headers).end();
+			resolve(data);
+		} catch (error) {
+			res.writeHead(400).end();
+			reject(error);
+		}
+	});
+	const endpoint = await listen(receiver);
+	const config = fresh("prometheus");
+	writeFileSync(config, `global:
+  scrape_interval: 1s
+  scrape_timeout: 1s
+scrape_configs:
+  - job_name: test
+    static_configs:
+      - targets: ['${address}']
+remote_write:
+  - url: http://${endpoint}${path}
+    authorization: {credentials: writer}
+    protobuf_message: io.prometheus.write.v2.Request
+    queue_config: {batch_send_deadline: 10ms, max_shards: 1}
+    write_relabel_configs:
+      - {source_labels: [__name__], regex: demo_total, action: keep}
+`);
+	const child = spawn("prometheus", ["--enable-feature=st-storage,metadata-wal-records", "--web.listen-address=127.0.0.1:0", "--storage.tsdb.path=" + fresh("tsdb"), "--config.file=" + config]);
+	let logs = "";
+	child.stderr.on("data", (s) => logs += s);
+	child.on("error", reject);
+	const closed = once(child, "close");
+	closed.then(() => reject(new Error(logs)));
+	let raw;
+	try {
+		raw = await promise;
+	} finally {
+		child.kill("SIGKILL");
+		await closed;
+		receiver.close();
+		target.close();
+	}
+	written(await write(server, raw), 204, 1);
+	const now = (await health(server)).now_ms;
+	const result = await answer(server, "metrics('soak0', 'demo_total') | increase(1m) | sum | every 1s", created * 1000, now + 1001);
+	assert.ok(result.series.flatMap((s) => s.points).some(([, n]) => n === 42), JSON.stringify(result));
+	await stop(server);
+}
+
+export function remoteWrite() {
+	test("two maximum PRW2 uploads leave other namespaces available", async () => {
+		const server = await start("serve", fresh("uploads"), "--workers", "1");
+		const peers = [];
+		for (const token of ["writer", "sub-writer"]) {
+			const socket = connect({ host: "127.0.0.1", port: server.port, ca: read("root.pem"), servername: "localhost" });
+			await once(socket, "secureConnect");
+			socket.write(`POST ${path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nContent-Type: ${media}\r\nContent-Encoding: snappy\r\n${version}: 2.0.0\r\nContent-Length: ${8 << 20}\r\n\r\nx`);
+			peers.push(socket);
+		}
+		const t = (await health(server)).now_ms;
+		const data = request({ name: "allowed", points: [[t, 1]] });
+		assert.equal((await write(server, data)).status, 503);
+		written(await write(server, data, "other-writer"), 204, 1);
+		for (const socket of peers) socket.destroy();
+		await stop(server);
+	});
+	test("Prometheus 3.x sends Snappy, metadata and a start. A zstd replay counts once", prometheus);
+	test("negotiation, limits, authorization and PRW1 refuse before writing", async () => {
+		const server = await start("serve", fresh("negative"));
+		const data = capture("vmagent");
+		for (const value of ["0.1.0", "1.0.0", "2.0", "2.0.0, 2.0.0", "", "3.0.0"]) {
+			assert.equal((await send(server, data, { [version]: value })).status, 415);
+		}
+		assert.equal((await call(server, "POST", path, { token: "writer", body: data, headers: { "content-type": media, "content-encoding": "snappy" } })).status, 415);
+		assert.equal((await write(server, data)).status, 415);
+		for (const type of ["application/x-protobuf", media + ";proto=bad", "text/plain"]) {
+			assert.equal((await send(server, data, { "content-type": type })).status, 415);
+		}
+		assert.equal((await send(server, data, { "content-encoding": "gzip" })).status, 415);
+		assert.equal((await send(server, Buffer.from(varint((8 << 20) + 1)))).status, 413);
+		assert.equal((await write(server, Buffer.alloc((8 << 20) + 1))).status, 413);
+		written(await send(server, Buffer.from([4, 1, 0])), 400, 0);
+		for (const [scope, name] of [["soak1", "hits"], [".self", "hits"], ["soak0", "moq.hits"]]) {
+			const points = [[Date.now(), 1]];
+			written(await write(server, request({ name: "valid", points }, { name, scope, points })), 403, 0);
+		}
+		assert.equal((await health(server)).samples, 0);
+		await stop(server);
+	});
+	test("non-finite values and negative counters are counted, stale markers end the series", async () => {
+		const server = await start("serve", fresh("drops"));
+		const t = Math.floor((await health(server)).now_ms / 1000) * 1000;
+		const points = [[t - 2000, 3], [t - 1000, 0x7ff0000000000002n]];
+		const reply = await write(server, request({ name: "g", points }, { name: "bad", kind: 1, points: [[t, NaN], [t, Infinity], [t, -Infinity], [t, -1]] }));
+		written(reply, 400, 0);
+		assert.equal(reply.body.drops.rolled_back, 2);
+		assert.equal((await health(server)).samples, 0);
+		written(await write(server, request({ name: "g", points })), 204, 2);
+		assert.equal(reply.body.drops.invalid_value, 3);
+		assert.equal(reply.body.drops.negative_counter, 1);
+		const gauge = await answer(server, "metrics('soak0', 'g') | raw | sum | every 1s | stale 30s", t - 2000, t + 1);
+		assert.deepEqual(gauge.series.flatMap((s) => s.points), [[t - 2000, 3]]);
+		const histogram = request({ name: "latency", kind: 3, points: [[t, 2]], exemplars: true });
+		for (const reply of [await write(server, histogram), await write(server, histogram)]) {
+			written(reply, 400, 0);
+			assert.equal(reply.body.drops.exemplars, 1);
+		}
+		written(await write(server, request({ name: "latency", kind: 3, points: [[t, 2]] })), 204, 0, 1);
+		const future = await write(server, request({ name: "future", points: [[t + 3600000, 4]] }));
+		written(future, 400, 0);
+		assert.equal(future.body.drops.future, 1);
+		const bad = await write(server, request({ name: "negative", kind: 1, points: [[t, -1]] }));
+		written(bad, 400, 0);
+		assert.equal(bad.body.drops.negative_counter, 1);
+		await stop(server);
+	});
+	test("mixed history and live data roll back together, then survive a lost reply and restart", async () => {
+		const dir = fresh("atomic");
+		let server = await start("serve", dir, "--max-series-per-scope", "1");
+		const t = Math.floor((await health(server)).now_ms / 1000) * 1000 - 1000;
+		const raw = request(
+			{ name: "old", kind: 1, points: [[t - 3601000, 100], [t - 3600000, 107]] },
+			{ name: "level", points: Array.from({ length: 1050 }, (_, i) => [t - 1050 + i, i]) },
+			{ name: "last", kind: 1, points: [[t - 1000, 101], [t, 106]] },
+		);
+		const refused = await write(server, raw);
+		written(refused, 429, 0);
+		assert.ok(refused.body.drops.cardinality > 0);
+		assert.equal((await health(server)).samples, 0);
+		const increases = async (name, when) => (await answer(server, `metrics('soak0', '${name}') | increase(5s) | sum | every 1s`, when, when + 1)).series.flatMap((s) => s.points);
+		assert.deepEqual(await increases("old", t - 3600000), []);
+		await stop(server);
+		server = await start("serve", dir);
+		// Break the connection once a response is buffered, without consuming it.
+		const lost = connect({ host: "127.0.0.1", port: server.port, ca: read("root.pem"), servername: "localhost" });
+		await once(lost, "secureConnect");
+		const body = zstdCompressSync(raw);
+		lost.write(`POST ${path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer writer\r\nContent-Type: ${media}\r\nContent-Encoding: zstd\r\n${version}: 2.0.0\r\nContent-Length: ${body.length}\r\n\r\n`);
+		lost.write(body);
+		await once(lost, "readable");
+		lost.destroy();
+		assert.deepEqual(await increases("last", t), [[t, 5]]);
+		server.child.kill("SIGKILL");
+		await server.ended;
+		server = await start("serve", dir);
+		written(await write(server, raw), 204, 1054);
+		assert.deepEqual(await increases("old", t - 3600000), [[t - 3600000, 7]]);
+		assert.deepEqual(await increases("last", t), [[t, 5]]);
+		await stop(server);
+	});
+}

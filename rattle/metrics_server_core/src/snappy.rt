@@ -1,0 +1,117 @@
+//! Raw Snappy blocks (not the framed stream format). The varint is a u32.
+//! Allocate exactly once, then decode into a fixed slice.
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum DecodeError { Invalid, Limit, Allocation }
+
+use DecodeError::Invalid;
+
+fn size(input: &[u8]) -> Result<(usize, usize), DecodeError> {
+    let mut n = 0usize;
+    for i in 0..5usize {
+        let byte = *input.get(i).ok_or(Invalid)?;
+        if i == 4 && byte > 15 { return Err(Invalid); }
+        n |= ((byte & 127) as usize) << (i * 7);
+        if byte < 128 { return Ok((n, i + 1)); }
+    }
+    Err(Invalid)
+}
+
+/// A back reference may repeat a short prefix. Double the initialized
+/// part on each pass, never reading the as-yet unwritten suffix.
+fn repeat(out: &mut [u8], at: usize, distance: usize, len: usize) -> Result<(), DecodeError> {
+    let start = at.checked_sub(distance).ok_or(Invalid)?;
+    if distance == 0 || len > out.len().saturating_sub(at) { return Err(Invalid); }
+    // Most matches are short and disjoint. Use a single fixed-width move
+    // when there is room. The next tag overwrites any bytes past len.
+    if len <= 16 && distance >= 16 && at <= out.len() && out.len() - at >= 16 && at >= 16 && start <= at - 16 {
+        out.copy_within(start..start + 16, at);
+        return Ok(());
+    }
+    let mut written = at;
+    let mut left = len;
+    for _ in 0..len {
+        let count = left.min(written.saturating_sub(start));
+        let end = start.checked_add(count).ok_or(Invalid)?;
+        if start > end || end > written || written > out.len() || count > out.len() - written { return Err(Invalid); }
+        out.copy_within(start..end, written);
+        if count == left { return Ok(()); }
+        left = left.saturating_sub(count);
+        written = written.saturating_add(count);
+    }
+    Err(Invalid)
+}
+
+fn little(input: &[u8], at: usize, width: usize) -> Result<usize, DecodeError> {
+    let mut bytes = [0u8; 4];
+    let source = input.get(at..at.saturating_add(width)).ok_or(Invalid)?;
+    if source.len() > 4 { return Err(Invalid); }
+    bytes.split_at_mut(source.len()).0.copy_from_slice(source);
+    Ok(u32::from_le_bytes(bytes) as usize)
+}
+
+fn fill(input: &[u8], out: &mut [u8]) -> Result<(), DecodeError> {
+    let mut at = 0usize;
+    let mut written = 0usize;
+    for _ in 0..input.len() {
+        let Some(&tag) = input.get(at) else { break; };
+        at = at.saturating_add(1);
+        let code = (tag >> 2) as usize;
+        let len = match tag & 3 {
+            0 => {
+                let minus_one = if code < 60 { code } else {
+                    let width = code - 59;
+                    let n = little(input, at, width)?;
+                    at = at.saturating_add(width);
+                    n
+                };
+                let len = minus_one.checked_add(1).ok_or(Invalid)?;
+                let source = input.get(at..at.saturating_add(len)).ok_or(Invalid)?;
+                let target = out.get_mut(written..written.saturating_add(len)).ok_or(Invalid)?;
+                if source.len() != target.len() { return Err(Invalid); }
+                target.copy_from_slice(source);
+                at = at.saturating_add(len);
+                len
+            }
+            1 => {
+                let offset = ((tag as usize & 224) << 3) | *input.get(at).ok_or(Invalid)? as usize;
+                at = at.saturating_add(1);
+                let len = 4 + (code & 7);
+                repeat(out, written, offset, len)?;
+                len
+            }
+            kind => {
+                let width = if kind == 2 { 2 } else { 4 };
+                let source = input.get(at..at.saturating_add(width)).ok_or(Invalid)?;
+                let offset = if width == 2 {
+                    u16::from_le_bytes(source.try_into().map_err(|_| Invalid)?) as usize
+                } else {
+                    u32::from_le_bytes(source.try_into().map_err(|_| Invalid)?) as usize
+                };
+                at = at.saturating_add(width);
+                let len = code.saturating_add(1);
+                repeat(out, written, offset, len)?;
+                len
+            }
+        };
+        written = written.saturating_add(len);
+    }
+    if written != out.len() || at != input.len() { return Err(Invalid); }
+    Ok(())
+}
+
+pub fn decode(input: &[u8], limit: usize) -> Result<Vec<u8>, DecodeError>
+    ensures bounded { (bytes : _) → result ≡ Ok bytes → length bytes ≤ limit }
+{
+    let (len, header) = size(input)?;
+    if len > limit { return Err(DecodeError::Limit); }
+    let data = input.get(header..).ok_or(Invalid)?;
+    // The densest tag copies 64 bytes with three input bytes.
+    if len.saturating_mul(3) > data.len().saturating_mul(64) { return Err(Invalid); }
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| DecodeError::Allocation)?;
+    out.try_resize(len, 0).map_err(|_| DecodeError::Allocation)?;
+    fill(data, out.as_mut_slice())?;
+    if out.len() != len || out.len() > limit { return Err(Invalid); }
+    Ok(out)
+}

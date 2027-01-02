@@ -11,13 +11,14 @@ use metrics_core::{Grant, SeededState, TimeRange};
 use metrics_ring::CommitSummary;
 use metrics_query::parse::parse_authorized;
 use metrics_server_core::health;
+use metrics_server_core::http::PreparedIngest;
 use metrics_server_core::clock::Reading;
 use metrics_server_core::config::{ConfigError, ServerConfig};
 use metrics_server_core::engine::{Engine, Gate, Refusal};
 use metrics_store::engine::RangeReader;
 use metrics_store::RawScan;
 use metrics_server_core::question::{Asked, Question};
-use metrics_store::{BlockCache, Fetch, PageSpan, Envelope, Journal, Persist, Recovery, Reload, RangeFrame, StoreError, StreamId};
+use metrics_store::{BlockCache, Fetch, PageSpan, Journal, Persist, Recovery, Reload, RangeFrame, StoreError, StreamId};
 use metrics_block::{BlockHash, Codec};
 use crate::disk::{Log, Objects, join};
 use crate::fault::{Fault, disk, query, store};
@@ -155,9 +156,9 @@ impl Store {
     /// without a log.
     #[partial]
     #[unconfined]
-    pub fn push(&self, envelope: &Envelope, samples: u64) -> Result<CommitSummary, Refusal> {
+    pub fn push(&self, prepared: &PreparedIngest) -> Result<CommitSummary, Refusal> {
         let mut held = self.take();
-        let result = held.push(self, envelope, samples);
+        let result = held.push(self, prepared);
         if result.is_err() { held.engine.totals.refused = held.engine.totals.refused.saturating_add(1); }
         self.give(held);
         result
@@ -499,10 +500,11 @@ impl Held {
 
     #[partial]
     #[unconfined]
-    fn push(&mut self, store_of: &Store, envelope: &Envelope, samples: u64) -> Result<CommitSummary, Refusal> {
+    fn push(&mut self, store_of: &Store, prepared: &PreparedIngest) -> Result<CommitSummary, Refusal> {
         if self.engine.is_open() && !self.is_steady() { return Err(Refusal::ClockJump); }
         // A record that nobody knows the end of has to be gone before the log goes on.
         if let Err(fault) = self.mend() { self.error = Some(fault); return Err(Refusal::Backpressure); }
+        let envelope = &prepared.envelope;
         let record = if let Some(record) = self.engine.prepare_or_flush(envelope)? { record } else {
             if let Err(fault) = self.flush(store_of) {
                 self.error = Some(fault);
@@ -510,6 +512,7 @@ impl Held {
             }
             self.engine.prepare(envelope)?
         };
+        prepared.check(&mut self.engine)?;
         if self.engine.store().has_log() {
             if let Err(fault) = self.write(record.as_slice()) {
                 self.engine.abort_append();
@@ -518,7 +521,7 @@ impl Held {
                 return Err(Refusal::Backpressure);
             }
         }
-        self.engine.commit_append(samples)
+        self.engine.commit_append(prepared.samples)
     }
 
     #[partial]

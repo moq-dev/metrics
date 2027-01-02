@@ -93,6 +93,7 @@
             ]
             # The server is an x86-64 program. Other hosts check its proofs without its foreign half.
             ++ pkgs.lib.optionals (system == "x86_64-linux") [
+              pkgs.prometheus
               imageCc
               pkgs.strace
             ];

@@ -4,6 +4,8 @@ mod admission;
 mod alloc;
 #[path = "common/fuzz.rs"]
 mod fuzz;
+#[path = "metrics_server_core/snappy.rs"]
+mod snappy;
 
 use fuzz::{Parity, Rng, cases, mutate, mutate_text};
 use metrics_server_core::{self as core, Gate, Refusal, Server};
@@ -167,10 +169,14 @@ fn asked(query: &str, start_ms: u64, end_ms: Option<u64>) -> String {
 fn read(response: &[u8]) -> (u16, String) {
     let text = std::str::from_utf8(response).unwrap();
     let (head, body) = text.split_once("\r\n\r\n").unwrap();
-    assert!(
-        head.contains(&format!("\r\ncontent-length: {}", body.len())),
-        "{head}"
-    );
+    if head.starts_with("HTTP/1.1 204 ") {
+        assert!(body.is_empty() && !head.contains("content-length:"));
+    } else {
+        assert!(
+            head.contains(&format!("\r\ncontent-length: {}", body.len())),
+            "{head}"
+        );
+    }
     (
         head.strip_prefix("HTTP/1.1 ").unwrap()[..3]
             .parse()
@@ -796,7 +802,7 @@ fn each_route_takes_only_who_may_have_it() {
         ("POST", write, "", "x", 401),
         ("POST", write, "read", "x", 403),
         ("POST", write, "gone", "x", 403),
-        ("POST", write, "write", "x", 501),
+        ("POST", write, "write", "x", 415),
         ("POST", "/api/v1/import/prometheus", "read", "x", 403),
         ("POST", "/v1/metrics", "read", "x", 403),
         ("GET", "/", "", "", 401),
@@ -807,9 +813,9 @@ fn each_route_takes_only_who_may_have_it() {
         Json::parse(&body);
     }
     let refused_write = send(&mut server, "POST", write, "write", "x");
-    assert_eq!(refused_write.0, 501);
+    assert_eq!(refused_write.0, 415);
     assert!(
-        refused_write.1.contains("\"status\":\"error\""),
+        refused_write.1.contains("unsupported_media_type"),
         "{}",
         refused_write.1
     );
@@ -1633,6 +1639,45 @@ fn ingest_allocation_refusal_can_only_commit_once_or_halt() {
     let duplicate = clean.respond(&bytes).unwrap().unwrap();
     assert!(read(&duplicate).1.contains("\"duplicate\":true"));
 
+    sweep_ingest(bytes, count, accepted, duplicate);
+}
+
+// io.prometheus.write.v2.Request with one unscoped counter, encoded
+// as a single literal. Exercise both the parser and durable append.
+fn remote_request() -> Vec<u8> {
+    let mut data =
+        b"\x22\x00\x22\x08__name__\x22\x04hits\x2a\x1a\x0a\x02\x01\x02\x12\x10\x09".to_vec();
+    data.extend(7f64.to_le_bytes());
+    data.push(16);
+    data.extend(fuzz::varint(NOW));
+    data.extend([42, 2, 8, 1]);
+    let mut bytes = format!(
+        "POST /api/v1/write HTTP/1.1\r\nhost: x\r\nauthorization: Bearer write\r\n\
+         content-encoding: snappy\r\nx-prometheus-remote-write-version: 2.0.0\r\n\
+         content-type: application/x-protobuf;proto=io.prometheus.write.v2.Request\r\n\
+         content-length: {}\r\n\r\n",
+        data.len() + 2
+    )
+    .into_bytes();
+    bytes.extend([data.len() as u8, (data.len() as u8 - 1) << 2]);
+    bytes.extend(data);
+    bytes
+}
+
+#[test]
+fn remote_allocation_refusal_can_only_commit_once_or_halt() {
+    let bytes = remote_request();
+    let mut clean = server(SETTINGS);
+    let before = alloc::allocations();
+    let accepted = clean.respond(&bytes).unwrap().unwrap();
+    let count = alloc::allocations() - before;
+    assert_eq!(read(&accepted).0, 204, "{:?}", read(&accepted));
+    let duplicate = clean.respond(&bytes).unwrap().unwrap();
+    assert_eq!(accepted, duplicate);
+    sweep_ingest(bytes, count, accepted, duplicate);
+}
+
+fn sweep_ingest(bytes: Vec<u8>, count: u64, accepted: Vec<u8>, duplicate: Vec<u8>) {
     for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
         for after in 0..count {
             let _step = alloc::Step::new("ingest", "refused allocation", after);
@@ -2083,6 +2128,7 @@ fn floats_are_short_and_come_back() {
 #[test]
 fn hostile_input_is_the_same_everywhere() {
     let mut parity = Parity::new();
+    snappy::parity(&mut parity);
     admission::parity(&mut parity);
     let show = |value: Option<String>| value.unwrap_or("nothing".to_owned());
     let asked = asked(
@@ -2093,6 +2139,8 @@ fn hostile_input_is_the_same_everywhere() {
     let requests = [
         mixed_native_request(),
         mixed_native_request(),
+        remote_request(),
+        remote_request(),
         request("GET", "/health", "root", ""),
         request("POST", "/v1/query", "root", &asked),
         request("POST", "/v1/query", "read", &asked),

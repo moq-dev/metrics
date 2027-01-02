@@ -163,17 +163,18 @@ fn append(root: &Directory) -> Result<(), Errno> {
     let held = store.take();
     let before = held.engine.store().ring_bytes();
     store.give(held);
-    if store.push(&envelope, load.series).is_err() {
+    let prepared = metrics_server_core::http::PreparedIngest::native(envelope, load.series);
+    if store.push(&prepared).is_err() {
         let held = store.take();
         let engine = held.engine.store();
         let clean = engine.logged() == 0 && engine.covered() == 0 && engine.ring_bytes() == before &&
-            held.engine.totals.samples == 0 && held.engine.totals.batches == 0 && held.engine.admit(&envelope).is_ok();
+            held.engine.totals.samples == 0 && held.engine.totals.batches == 0 && held.engine.admit(&prepared.envelope).is_ok();
         store.give(held);
         if !clean { return Err(INVALID); }
         // Even a lost sync reply may leave a complete record. Force repair before checking the files.
         store.finish().map_err(|_| INVALID)?;
         if root.child("log")?.list()?.len() != 1 || !store.objects().list("", None)?.is_empty() { return Err(INVALID); }
-        store.push(&envelope, load.series).map_err(|_| INVALID)?;
+        store.push(&prepared).map_err(|_| INVALID)?;
         tell::report(&["aborted and retried"]);
     }
     let held = store.take();
@@ -266,7 +267,7 @@ pub fn populate(store: &crate::store::Store, data: &Directory) -> Result<(), Err
             rest = next;
             samples = samples.saturating_add(length(&mut rest)? as u64);
         }
-        store.push(&envelope, samples).map_err(|_| INVALID)?;
+        store.push(&metrics_server_core::http::PreparedIngest::native(envelope, samples)).map_err(|_| INVALID)?;
     }
     Ok(())
 }

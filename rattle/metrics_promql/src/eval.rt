@@ -608,6 +608,7 @@ fn window_value(item: &Series, points: &[(u64, Datum)], f: Function, now: u64, w
             if matches!(point, Datum::End) { continue; }
             let Datum::Histogram(next) = point else { return Err(QueryError::TypeMismatch); };
             let next = item.histograms.get(*next).ok_or(QueryError::Invalid)?;
+            charge(work, 1)?;
             histogram::merge(&mut h, next, work)?;
         }
         let per = if f == Function::Rate { window } else { vector::PLAIN_MS };
@@ -796,20 +797,27 @@ fn recent_bounds(item: &Series, now: u64, stale: u64, window: Option<u64>) -> Re
 // Range time is monotone. Each endpoint crosses a timestamp at most
 // once per leaf. The initial searches also skip any pre-window history.
 fn advance(item: &Series, cursor: &mut (usize, usize), now: u64, stale: u64,
-           window: Option<u64>, work: &mut usize) -> Result<(usize, usize), QueryError> {
+           window: Option<u64>, work: &mut usize, charge_points: bool) -> Result<(usize, usize), QueryError> {
     if cursor.1 == 0 {
+        *cursor = recent_bounds(item, now, stale, window)?;
+        return Ok(*cursor);
+    }
+    // Cached histograms and exact integer runs derive their values from the
+    // window fold or its endpoints. Recompute both bounds by binary search
+    // instead of charging a second linear walk over the same points.
+    if !charge_points {
         *cursor = recent_bounds(item, now, stale, window)?;
         return Ok(*cursor);
     }
     for (at, _) in item.points.get(cursor.1..).ok_or(QueryError::Invalid)? {
         if *at > now { break; }
-        charge(work, 1)?;
+        if charge_points { charge(work, 1)?; }
         cursor.1 = cursor.1.saturating_add(1);
     }
     if let Some(width) = window {
         for (at, _) in item.points.get(cursor.0..cursor.1).ok_or(QueryError::Invalid)? {
             if now.saturating_sub(*at) < width { break; }
-            charge(work, 1)?;
+            if charge_points { charge(work, 1)?; }
             cursor.0 = cursor.0.saturating_add(1);
         }
     } else {
@@ -832,6 +840,12 @@ fn sample(item: &Series, name: &str, value: Value, at: u64, work: &mut usize) ->
 // membership here. Values still fold in the order of the live samples.
 #[derive(Drop)]
 struct Grouping<'a> { f: Function, keys: &'a [String], ids: Vec<usize>, join: Option<Join> }
+
+// A batched histogram query can fold each raw series directly into its
+// persistent per-step group. This avoids retaining a raw matrix while keeping
+// the encounter order of every floating-point addition across batches.
+#[derive(Drop)]
+struct Fold<'a> { groups: &'a mut Groups, ids: &'a [usize], keys: &'a [String] }
 
 #[derive(Drop)]
 struct Join { op: Op, pairs: Vec<(usize, usize)>, quality: DataQuality }
@@ -923,9 +937,9 @@ fn groupings<'a>(expr: &'a Expression, node_limit: usize, selected: &[Option<Sca
     for (index, node) in expr.nodes().iter().take(node_limit).enumerate() {
         let mut plan = None;
         if let Node::Leaf(leaf) = node {
-            let join = if leaf.window.is_none() { plan_join(expr, selected, index, series, state, work)? } else { None };
+            let join = if leaf.window.is_none() && index.saturating_add(3) < node_limit { plan_join(expr, selected, index, series, state, work)? } else { None };
             let after = index.saturating_add(if join.is_some() { 3 } else if leaf.window.is_some() { 2 } else { 1 });
-            if let Some(Node::Call(f, keys)) = expr.nodes().get(after) {
+            if after < node_limit && let Some(Node::Call(f, keys)) = expr.nodes().get(after) {
                 if matches!(f, Function::TopK(_)) && keys.is_empty() && leaf.window.is_none() {
                     plan = Some(Grouping { f: *f, keys, ids: Vec::new(), join: None });
                 } else if matches!(f, Function::Sum | Function::Avg | Function::Count | Function::Min | Function::Max) {
@@ -950,7 +964,7 @@ fn groupings<'a>(expr: &'a Expression, node_limit: usize, selected: &[Option<Sca
 }
 
 fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, plan: Option<&Grouping>, state: SeededState, series: &[Series], leaf_index: usize,
-        now: u64, stale: u64, work: &mut usize, mut cache: Option<&mut RangeCache>) -> Result<Vector, QueryError> {
+        now: u64, stale: u64, work: &mut usize, mut cache: Option<&mut RangeCache>, mut fold: Option<&mut Fold>) -> Result<Vector, QueryError> {
     let mut out = Vector::new(false);
     let mut groups = Groups::new();
     let mut best = Vec::new();
@@ -972,9 +986,11 @@ fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, plan: Option<&Grou
         out.quality = out.quality.union(item.quality);
         // A series of the right kind counts even while it has no points here.
         if item.kinds & readable(call) != 0 { usable = true; }
+        let cached_histogram = cache.is_some() && leaf.window.is_some() && call.is_some() && item.kinds == HISTOGRAM;
+        let exact_series = exact_window(&item.points);
         let (from, to) = if let Some(range) = cache.as_mut() {
             let cursor = range.cursors.get_mut(leaf_index).and_then(|v| v.get_mut(series_pos)).ok_or(QueryError::Invalid)?;
-            advance(item, cursor, now, stale, leaf.window, work)?
+            advance(item, cursor, now, stale, leaf.window, work, !cached_histogram && !exact_series)?
         } else { recent_bounds(item, now, stale, leaf.window)? };
         let points = item.points.get(from..to).ok_or(QueryError::Invalid)?;
         let exact = cache.is_some() && leaf.window.is_some() && call.is_some() && exact_window(points);
@@ -990,10 +1006,10 @@ fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, plan: Option<&Grou
                 }
             }
         }
-        let cached_histogram = cache.is_some() && leaf.window.is_some() && call.is_some() && item.kinds == HISTOGRAM;
         if cached_histogram { kinds = HISTOGRAM; }
         if exact {
-            charge(work, 1usize.saturating_add(points.len().min(2)))?;
+            // The exact integer-run path reads only the two endpoints. The
+            // cursor already charged any points it crossed above.
             if !points.is_empty() { kinds = COUNTER; }
         } else if cached.is_none() && !cached_histogram {
             charge(work, points.len().saturating_add(1))?;
@@ -1020,7 +1036,11 @@ fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, plan: Option<&Grou
             if (leaf.name.is_empty() || scan.ambiguous) && seen.insert(item.key(""), *index, work)?.is_some() {
                 return Err(QueryError::Invalid);
             }
-            if let Some(plan) = plan {
+            if let Some(fold) = fold.as_deref_mut() {
+                let id = *fold.ids.get(series_pos).ok_or(QueryError::Invalid)?;
+                let metric = if fold.keys.iter().any(|key| key.as_str() == "__name__") { item.name() } else { "" };
+                fold.groups.add(Function::Sum, fold.keys, id, &item.labels, metric, value, now, work)?;
+            } else if let Some(plan) = plan {
                 let id = plan.ids.get(series_pos).ok_or(QueryError::Invalid)?;
                 groups.add(plan.f, plan.keys, *id, &item.labels, "", value, now, work)?;
             } else { out.append(sample(item, "", value, now, work)?)?; }
@@ -1040,7 +1060,11 @@ fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, plan: Option<&Grou
                 continue;
             }
             let value = point_value(item, point, work)?;
-            if let Some(plan) = plan {
+            if let Some(fold) = fold.as_deref_mut() {
+                let id = *fold.ids.get(series_pos).ok_or(QueryError::Invalid)?;
+                let metric = if fold.keys.iter().any(|key| key.as_str() == "__name__") { item.name() } else { "" };
+                fold.groups.add(Function::Sum, fold.keys, id, &item.labels, metric, value, at, work)?;
+            } else if let Some(plan) = plan {
                 let id = plan.ids.get(series_pos).ok_or(QueryError::Invalid)?;
                 groups.add(plan.f, plan.keys, *id, &item.labels, &item.name, value, at, work)?;
             } else { out.append(sample(item, &item.name, value, at, work)?)?; }
@@ -1080,7 +1104,7 @@ fn scans(expr: &Expression, node_limit: usize, grant: &Grant, scope: Option<&Sco
 }
 
 fn instant(expr: &Expression, node_limit: usize, selected: &[Option<Scan>], plans: &[Option<Grouping>], state: SeededState, series: &[Series],
-           at: u64, stale: u64, work: &mut usize, mut cache: Option<&mut RangeCache>) -> Result<Vector, QueryError> {
+           at: u64, stale: u64, work: &mut usize, mut cache: Option<&mut RangeCache>, mut fold: Option<&mut Fold>) -> Result<Vector, QueryError> {
     let mut stack: Vec<Vector> = Vec::new();
     // The stack holds at most one answer's worth of live intermediate rows.
     // A single operator separately bounds its operands, scratch and result.
@@ -1103,10 +1127,10 @@ fn instant(expr: &Expression, node_limit: usize, selected: &[Option<Scan>], plan
                 let result = if let Some(range_cache) = cache.as_mut() {
                     let range_cache = &mut **range_cache;
                     read(leaf, function, selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?,
-                        plan, state, series, index, at, stale, work, Some(range_cache))?
+                        plan, state, series, index, at, stale, work, Some(range_cache), fold.as_deref_mut())?
                 } else {
                     read(leaf, function, selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?,
-                        plan, state, series, index, at, stale, work, None)?
+                        plan, state, series, index, at, stale, work, None, fold.as_deref_mut())?
                 };
                 result
             },
@@ -1140,7 +1164,7 @@ pub fn evaluate_instant(expr: &Expression, grant: &Grant, scope: Option<&ScopeSe
     if stale_ms == 0 || stale_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
     let mut work = MAX_WORK;
     let selected = scans(expr, expr.node_count(), grant, scope, state, series, &mut work)?;
-    instant(expr, expr.node_count(), &selected, &[], state, series, at, stale_ms, &mut work, None)
+    instant(expr, expr.node_count(), &selected, &[], state, series, at, stale_ms, &mut work, None, None)
 }
 
 fn build_range_cache(expr: &Expression, node_limit: usize, selected: &[Option<Scan>], series: &[Series]) -> Result<RangeCache, QueryError> {
@@ -1269,7 +1293,7 @@ pub(crate) fn evaluate_range_with_work(expr: &Expression, node_limit: usize, gra
     for _ in 0..MAX_STEPS {
         charge(work, 1)?;
         // A step without a usable kind fails the query only if every step is like that.
-        let row = instant(expr, node_limit, &selected, &plans, state, series, at, stale_ms, work, Some(&mut cache));
+        let row = instant(expr, node_limit, &selected, &plans, state, series, at, stale_ms, work, Some(&mut cache), None);
         match row {
             Ok(row) => {
                 usable = usable || row.usable || !row.samples.is_empty();
@@ -1319,7 +1343,9 @@ pub struct BatchedRange<'a> {
     inner_nodes: usize,
     group_keys: &'a [String],
     work: usize,
-    merged: Option<Matrix>,
+    groups: Vec<Groups>,
+    group_index: Index,
+    group_count: usize,
     quality: DataQuality,
     skipped: bool,
     usable: bool,
@@ -1339,7 +1365,8 @@ impl<'a> BatchedRange<'a> {
         }
         authorize(grant, scope)?;
         Ok(Some(BatchedRange { expr, grant, scope, state, start, end, step, stale, q: *q,
-            inner_nodes: sum_index, group_keys, work: MAX_WORK, merged: None, quality: DataQuality::EXACT,
+            inner_nodes: sum_index, group_keys, work: MAX_WORK, groups: Vec::new(), group_index: Index::new(state), group_count: 0,
+            quality: DataQuality::EXACT,
             skipped: false, usable: false }))
     }
 
@@ -1350,17 +1377,50 @@ impl<'a> BatchedRange<'a> {
         }
     {
         authorize(self.grant, self.scope)?;
-        let frame = evaluate_range_with_work(self.expr, self.inner_nodes, self.grant, self.scope, self.state, series,
-            self.start, self.end, self.step, self.stale, &mut self.work);
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(QueryError::TypeMismatch) => { self.skipped = true; return Ok(()); },
-            Err(error) => return Err(error),
-        };
-        self.usable = self.usable || !frame.columns.is_empty();
-        self.quality = self.quality.union(quality).union(frame.quality);
-        if self.merged.is_none() { self.merged = Some(Matrix::new()); }
-        self.merged.as_mut().ok_or(QueryError::Invalid)?.merge_group_sum(frame, self.group_keys, self.state, &mut self.work)?;
+        // Keep the divisor fact local to this entry point as well as the
+        // constructor.  This makes every batch call total if a value is
+        // reconstructed across an FFI boundary.
+        if self.step == 0 { return Err(QueryError::Invalid); }
+        self.quality = self.quality.union(quality);
+        if self.groups.is_empty() {
+            let steps = self.end.checked_sub(self.start).ok_or(QueryError::Invalid)?.checked_div(self.step).ok_or(QueryError::Invalid)?.saturating_add(1);
+            if steps > MAX_STEPS as u64 { return Err(QueryError::Limit); }
+            for _ in 0..steps { self.groups.try_push(Groups::new()).map_err(|_| QueryError::Allocation)?; }
+        }
+        let selected = scans(self.expr, self.inner_nodes, self.grant, self.scope, self.state, series, &mut self.work)?;
+        let leaf_index = if matches!(self.expr.nodes().get(self.inner_nodes.saturating_sub(1)), Some(Node::Call(Function::Rate | Function::Increase, _))) {
+            self.inner_nodes.saturating_sub(2)
+        } else { self.inner_nodes.saturating_sub(1) };
+        let scan = selected.get(leaf_index).and_then(|entry| entry.as_ref()).ok_or(QueryError::Invalid)?;
+        let keep_name = self.group_keys.iter().any(|key| key.as_str() == "__name__");
+        let mut ids = Vec::new();
+        for row in &scan.indices {
+            let item = series.get(*row).ok_or(QueryError::Invalid)?;
+            let name = if keep_name { item.name() } else { "" };
+            let id = match self.group_index.insert(index::key(&item.labels, self.group_keys, true, name, None), self.group_count, &mut self.work)? {
+                Some(id) => id,
+                None => { let id = self.group_count; self.group_count = self.group_count.checked_add(1).ok_or(QueryError::Limit)?; id },
+            };
+            ids.try_push(id).map_err(|_| QueryError::Allocation)?;
+        }
+        let mut cache = build_range_cache(self.expr, self.inner_nodes, &selected, series)?;
+        let mut at = self.start;
+        let steps = self.groups.len();
+        for step_index in 0..steps {
+            let group = self.groups.get_mut(step_index).ok_or(QueryError::Invalid)?;
+            let mut fold = Fold { groups: group, ids: &ids, keys: self.group_keys };
+            let row = instant(self.expr, self.inner_nodes, &selected, &[], self.state, series, at, self.stale,
+                &mut self.work, Some(&mut cache), Some(&mut fold));
+            match row {
+                Ok(row) => {
+                    self.quality = self.quality.union(row.quality);
+                    self.usable = self.usable || row.usable || !row.samples.is_empty();
+                },
+                Err(QueryError::TypeMismatch) => self.skipped = true,
+                Err(error) => return Err(error),
+            }
+            if self.end.saturating_sub(at) >= self.step { at = at.checked_add(self.step).ok_or(QueryError::Overflow)?; }
+        }
         Ok(())
     }
 
@@ -1372,8 +1432,31 @@ impl<'a> BatchedRange<'a> {
     {
         authorize(self.grant, self.scope)?;
         if self.skipped && !self.usable { return Err(QueryError::TypeMismatch); }
-        let mut merged = self.merged.take().unwrap_or_else(Matrix::new);
-        merged.quality = merged.quality.union(self.quality);
-        merged.quantile(self.q, self.state, self.start, self.end, self.step, &mut self.work)
+        let mut out = Matrix::new();
+        let mut output_index = Index::new(self.state);
+        let mut skipped = self.skipped;
+        let mut usable = self.usable;
+        let quality = self.quality;
+        for groups in self.groups {
+            let values = match groups.finish(Function::Sum, quality) {
+                Ok(values) => values,
+                Err(QueryError::TypeMismatch) => { skipped = true; continue; },
+                Err(error) => return Err(error),
+            };
+            usable = usable || values.usable || !values.samples.is_empty();
+            let values = match vector::classic_quantile(self.q, values, self.state, &mut self.work) {
+                Ok(values) => values,
+                Err(QueryError::TypeMismatch) => { skipped = true; continue; },
+                Err(error) => return Err(error),
+            };
+            out.quality = out.quality.union(values.quality);
+            for sample in values.samples { out.append(&mut output_index, sample, &mut self.work)?; }
+        }
+        if skipped {
+            if !usable { return Err(QueryError::TypeMismatch); }
+            out.quality = out.quality.union(DataQuality::TYPE_MISMATCH_SKIPPED);
+        }
+        out.quality = out.quality.union(quality);
+        Ok(out)
     }
 }
